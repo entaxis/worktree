@@ -6,7 +6,7 @@ delivery:
 repository:
   displayName: Worktree
   id: worktree
-  url: https://github.com/beyond10x/worktree
+  url: https://github.com/entaxis/worktree
 schema: b10x-docs/v3
 surfaces:
 - accent: '#6aa8ff'
@@ -52,7 +52,7 @@ surfaces:
     url: https://beyond10x.github.io/docs/worktree/#use
   - kind: source
     label: Source
-    url: https://github.com/beyond10x/worktree
+    url: https://github.com/entaxis/worktree
   source:
     documents:
       include:

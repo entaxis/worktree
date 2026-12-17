@@ -13,7 +13,7 @@ version = "0.21.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/beyond10x/worktree"
+repository = "https://github.com/entaxis/worktree"
 authors = ["Beyond10x contributors"]
 publish = false
 

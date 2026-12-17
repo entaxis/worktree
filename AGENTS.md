@@ -255,43 +255,22 @@ Anything executable in this repository is Rust. Releases use bare SemVer tags fr
 writes `SHA256SUMS`, and publishes them on the GitHub Release; a release is complete when those five
 assets are there.
 
-<!-- b10x-docs-operations:start -->
-## Public documentation operations
+## Forge
 
-This repository owns the public source and presentation allowlist in `b10x.docs.yaml`. The generated credential-free `.github/workflows/b10x-docs-bundle.yml` passively packages only those declared files for the exact successful `main` commit; it must never run repository code. The generated `.github/workflows/b10x-docs-check.yml` runs the publisher's per-source checks on every pull request and main push, with read-only contents and no credentials; it is deliberately separate from the shared gate, which runs on `pull_request_target` with a secret and never reads candidate source. Atlas selects the latest successful bundle with every other catalog source, and Website plus Docs System own rendering, shared components, search, and feeds. Do not add a standalone docs deployer or put App credentials in this public repository. If Atlas catalogs a former Pages workflow, that file remains repository-owned validation: preserve its bespoke checks while keeping exact read-only permissions, an unconditional pull-request trigger, and no deployment primitives. Project Pages at `/worktree/` is only the generated stable redirect façade in `.github/workflows/b10x-docs-pages.yml`; content-only publication never rebuilds it.
+`entaxis/worktree` is the Entaxis fork of `beyond10x/worktree`, taken at 0.21.0. Every GitHub
+interaction (fetch, push, tag, release, API call, workflow run) is the entaxis-bot's, never a
+person's account; a branch lands on `main` by a fast-forward the bot pushes. The bot pushes the
+annotated release tag, then creates the GitHub Release with the tag's dated `CHANGELOG.md` section
+as its notes; `release.yml` keeps those notes and attaches the five assets.
 
-From the complete organization workspace, verify the contract with a clean Atlas checkout at the current remote `main`. Set `B10X_ATLAS_CHECKOUT` to a managed Atlas worktree when the primary checkout is dirty or stale; never infer command availability from the primary alone.
+The fork carries only `gate.yml` and `release.yml`. The upstream's shared source gate
+(`pull_request_target` with a secret), its documentation bundle and check workflows and its
+Pages redirect façade need beyond10x infrastructure and were removed in 0.22.0. `b10x.docs.yaml`
+and `changes/` remain upstream data that nothing in this repository reads.
 
-```bash
-atlas_checkout="${B10X_ATLAS_CHECKOUT:-atlas}"
-atlas_head="$(git -C "$atlas_checkout" rev-parse HEAD)"
-atlas_main="$(git -C "$atlas_checkout" ls-remote origin refs/heads/main | awk '{print $1}')"
-test -z "$(git -C "$atlas_checkout" status --porcelain)"
-test "$atlas_head" = "$atlas_main"
-cargo run --manifest-path "$atlas_checkout/Cargo.toml" --locked -q -- \
-  --store "$atlas_checkout/catalog/store" docs reconcile --workspace . --check
-```
-
-Keep internal plans, stories, ADRs, decisions, worklogs, security material, and research out of the public allowlist unless a repository authority explicitly declares them public.
-<!-- b10x-docs-operations:end -->
-
-<!-- b10x-release-operations:start -->
 ## Release completion
 
 An ordinary release completes after this repository's exact tag, required source checks,
 published release and required artifacts are verified. A pushed tag with unfinished checks or
-uploads is queued; report it as released only after those requirements succeed.
-
-Atlas reconciliation and public documentation publication run asynchronously. Do not wait for
-Atlas or Website, update Website source locks or bootstrap snapshots, promote consumer pins,
-release shared docs tooling, or redeploy documentation façades as part of an ordinary source
-release. Report documentation as pending unless its publication was actually verified. A background
-documentation failure does not invalidate a successful source release.
-
-Keep this repository's provenance, correctness, security, compatibility and artifact verification
-requirements. Shared rendering, routing or delivery-control changes still require their relevant
-integration gates. A release request does not authorize deployment or downstream releases.
-Repositories without a release unit retain their existing publication policy. This completion
-boundary supersedes older instructions that attach synchronous documentation ceremony to each
-source release.
-<!-- b10x-release-operations:end -->
+uploads is queued; report it as released only after those requirements succeed. A release request
+does not authorize deployment or downstream releases.

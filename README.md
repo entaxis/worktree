@@ -8,17 +8,19 @@ The binary is one adapter over the public `b10x-worktree` façade. Applications 
 Git runner, registry and clock; the shipped CLI composes the process-backed Git adapter with an
 XDG-state SQLite registry.
 
+This repository, `entaxis/worktree`, is the Entaxis fork of
+[`beyond10x/worktree`](https://github.com/beyond10x/worktree), taken at 0.21.0. Releases from
+0.22.0 on are published here.
+
 ## Install
 
-Prebuilt, from the [latest release](https://github.com/beyond10x/worktree/releases/latest):
+Prebuilt, from the [latest release](https://github.com/entaxis/worktree/releases/latest):
 `worktree-<version>-<target>.tar.gz` for `x86_64`/`aarch64` Linux and macOS, checked against
 `SHA256SUMS`. Or build it:
 
 ```bash
-cargo install --git https://github.com/beyond10x/worktree --tag 0.7.0 b10x-worktree-cli
+cargo install --git https://github.com/entaxis/worktree --tag 0.22.0 b10x-worktree-cli
 ```
-
-[`b10x`](https://github.com/beyond10x/agentplugins) installs either way and keeps it current.
 
 It needs Git 2.31 or later on `PATH`: the oldest that has `rev-parse --path-format=absolute`,
 `log --diff-merges=off` and `bundle create --stdin`.
@@ -468,8 +470,6 @@ See [docs/architecture.md](docs/architecture.md) for the dependency direction an
 - `b10x-worktree-state`: SQLite registry and XDG configuration.
 - `b10x-worktree-cli`: `worktree` binary, hook protocol and skill renderer.
 
-<!-- b10x-docs:start -->
 ## Documentation
 
-[Worktree documentation](https://beyond10x.github.io/docs/worktree/) · [Start](https://beyond10x.github.io/) · [Ecosystem](https://beyond10x.github.io/ecosystem/) · [Impact](https://beyond10x.github.io/changes/) · [Releases](https://beyond10x.github.io/releases/)
-<!-- b10x-docs:end -->
+[Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/entaxis/worktree/releases)
