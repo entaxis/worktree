@@ -317,6 +317,27 @@ pub trait RegistryPort: Send + Sync {
     }
     /// Find a record by managed path.
     fn find_by_path(&self, path: &Path) -> Result<Option<WorktreeRecord>, Refusal>;
+    /// Find a record by id, removed ones included.
+    fn find_by_id(&self, id: &str) -> Result<Option<WorktreeRecord>, Refusal> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .find(|record| record.id.as_str() == id))
+    }
+    /// Atomically replace the removed record `removed` with the reservation `record` of the
+    /// same id: only while that record is still removed with the same repository, path and
+    /// creation time and holds no removal or relocation intent. The removed tree's leases and
+    /// target seed go with it; the record itself is kept as an event. The default refuses: a
+    /// registry that cannot do this atomically must not be asked to.
+    fn supersede(&self, removed: &WorktreeRecord, _record: &WorktreeRecord) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "registry-supersede-unsupported",
+            format!(
+                "this registry cannot reuse the id of the removed record {}",
+                removed.id.as_str()
+            ),
+        ))
+    }
     /// Return all records.
     fn list(&self) -> Result<Vec<WorktreeRecord>, Refusal>;
     /// Mark activity after an observation or heartbeat.
@@ -989,7 +1010,7 @@ where
         let base = self
             .git
             .resolve_revision(&repository.root, request.base.as_str())?;
-        Ok(CreatePlan {
+        let plan = CreatePlan {
             id: request.id,
             repository_root: repository.root,
             path,
@@ -997,7 +1018,41 @@ where
             purpose: request.purpose,
             owner: request.owner,
             planned_at: self.clock.now(),
-        })
+        };
+        self.reservation(&plan)?;
+        Ok(plan)
+    }
+
+    /// How `plan` takes its id and path in the registry: as a new record, or over the removed
+    /// record of the same id, whose tree is gone and whose work was proven recoverable or
+    /// abandoned when it was removed. Any other record holding the id or the path refuses,
+    /// naming that record and the command that retires it.
+    fn reservation(&self, plan: &CreatePlan) -> Result<Reservation, Refusal> {
+        let id = plan.id.as_str();
+        if let Some(holder) = self.registry.find_by_path(&plan.path)?
+            && holder.id != plan.id
+        {
+            return Err(registered_refusal(
+                "worktree-path-registered",
+                &format!("tree path {}", plan.path.display()),
+                &holder,
+            )?);
+        }
+        match self.registry.find_by_id(id)? {
+            None => Ok(Reservation::New),
+            Some(record)
+                if record.lifecycle == Lifecycle::Removed
+                    && self.registry.removal(id)?.is_none()
+                    && self.registry.relocation(id)?.is_none() =>
+            {
+                Ok(Reservation::Supersede(Box::new(record)))
+            }
+            Some(record) => Err(registered_refusal(
+                "worktree-id-registered",
+                &format!("tree id {id}"),
+                &record,
+            )?),
+        }
     }
 
     /// Reserve and create one detached worktree.
@@ -1068,7 +1123,14 @@ where
             head: None,
             seed: None,
         };
-        self.registry.reserve(&record)?;
+        let reserved = match self.reservation(plan)? {
+            Reservation::New => self.registry.reserve(&record),
+            Reservation::Supersede(removed) => self.registry.supersede(&removed, &record),
+        };
+        if let Err(refusal) = reserved {
+            // Another create may have taken the id or path since: name the record that did.
+            return Err(self.reservation(plan).err().unwrap_or(refusal));
+        }
         if let Err(refusal) = self.git.create_detached(plan) {
             let _ = self.registry.fail(plan.id.as_str(), self.clock.now());
             return Err(refusal);
@@ -3006,6 +3068,70 @@ fn select_archive<'a>(
             ),
         )),
     }
+}
+
+/// How a create takes its id in the registry.
+enum Reservation {
+    /// No record holds the id or the path.
+    New,
+    /// The removed record of the same id, which the new tree's reservation replaces.
+    Supersede(Box<WorktreeRecord>),
+}
+
+/// Refuse a create because `record` holds `subject`, naming that record and how to retire it.
+fn registered_refusal(
+    code: &str,
+    subject: &str,
+    record: &WorktreeRecord,
+) -> Result<Refusal, Refusal> {
+    let id = record.id.as_str();
+    let repository = record.repository_root.display();
+    let present = !path_absent(&record.path)?;
+    let reconcile = format!(
+        "`worktree reconcile --repo {repository} --dry-run --id {id}`, then \
+         `worktree reconcile --repo {repository} --apply --id {id}`"
+    );
+    let gc = format!(
+        "`worktree gc --repo {repository} --dry-run --id {id}`, then \
+         `worktree gc --repo {repository} --apply --id {id}`"
+    );
+    let release = match (record.lifecycle, present) {
+        (Lifecycle::Removed, _) => {
+            "a removed record keeps its path while another id or a pending removal or relocation \
+             intent holds it"
+                .to_owned()
+        }
+        (_, false) => format!(
+            "retire the record with {reconcile}, which marks it removed once its recorded commit \
+             is recoverable (the dry-run says what blocks it)"
+        ),
+        (Lifecycle::Active, true) => {
+            format!("retire the tree with `worktree finish {id}`, then {gc}")
+        }
+        (Lifecycle::Finished, true) => format!("retire the tree with {gc}"),
+        (Lifecycle::Provisioning | Lifecycle::Failed | Lifecycle::Relocating, true) => format!(
+            "recover the tree with {reconcile}, then retire it with `worktree finish {id}` and \
+             {gc}"
+        ),
+    };
+    let head = record
+        .head
+        .as_deref()
+        .map_or_else(String::new, |head| format!(", HEAD {head}"));
+    let gone = if present {
+        ""
+    } else {
+        ", which no longer exists"
+    };
+    Ok(Refusal::new(
+        code,
+        format!(
+            "{subject} is held by the {} record {id} of {repository}{head}, path {}{gone}; \
+             {release}; or pass another --id",
+            record.lifecycle.as_str(),
+            record.path.display()
+        ),
+    ))
 }
 
 fn path_absent(path: &Path) -> Result<bool, Refusal> {

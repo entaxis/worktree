@@ -1609,7 +1609,7 @@ Use the `worktree` CLI as the sole owner of linked-worktree lifecycle. It keeps 
 
 ## Start repository work
 
-1. Invoke `$worktree`, then from a primary checkout run `worktree create --purpose <short-purpose>`. Add `--repo <path>`, `--base <revision>`, or `--id <stable-id>` when needed. In a Cargo workspace, `--seed-target` copies the dependency artifacts of the repository's newest built checkout into the new tree's `target/`, so the first build compiles only the workspace's own crates; one line on standard error (`seed` in the JSON) says what was copied or why nothing was, and the tree is created either way.
+1. Invoke `$worktree`, then from a primary checkout run `worktree create --purpose <short-purpose>`. Add `--repo <path>`, `--base <revision>`, or `--id <stable-id>` when needed. An id is free again once its record is removed; while another record holds the id or the tree path, `create` refuses as `worktree-id-registered` or `worktree-path-registered`, naming that record and the command that retires it. In a Cargo workspace, `--seed-target` copies the dependency artifacts of the repository's newest built checkout into the new tree's `target/`, so the first build compiles only the workspace's own crates; one line on standard error (`seed` in the JSON) says what was copied or why nothing was, and the tree is created either way.
 2. Treat the printed path as the task checkout and do all changes there.
 3. If already inside a managed tree, reuse it; do not nest another worktree.
 4. For automation, add `--json` and consume the versioned output.

@@ -338,6 +338,73 @@ impl RegistryPort for SqliteRegistry {
             .map_err(database_error)
     }
 
+    fn find_by_id(&self, id: &str) -> Result<Option<WorktreeRecord>, Refusal> {
+        self.connection()?
+            .query_row(
+                "SELECT id,repository_root,path,purpose,owner,lifecycle,created_at,last_seen_at,finished_at,head,(SELECT seed_json FROM target_seeds WHERE worktree_id=worktrees.id) FROM worktrees WHERE id=?1",
+                [id],
+                row_record,
+            )
+            .optional()
+            .map_err(database_error)
+    }
+
+    fn supersede(&self, removed: &WorktreeRecord, record: &WorktreeRecord) -> Result<(), Refusal> {
+        if removed.id != record.id {
+            return Err(Refusal::new(
+                "invalid-lifecycle-transition",
+                "a record can only supersede the removed record of its own id",
+            ));
+        }
+        let superseded = serde_json::to_string(removed)
+            .map_err(|error| Refusal::new("registry-record-invalid", error.to_string()))?;
+        let id = record.id.as_str();
+        let connection = self.connection()?;
+        let transaction = connection.unchecked_transaction().map_err(database_error)?;
+        changed(
+            transaction.execute(
+                "UPDATE worktrees
+                 SET repository_root=?2,path=?3,purpose=?4,owner=?5,lifecycle=?6,created_at=?7,
+                     last_seen_at=?8,finished_at=?9,head=?10
+                 WHERE id=?1 AND lifecycle='removed'
+                   AND repository_root=?11 AND path=?12 AND created_at=?13
+                   AND NOT EXISTS (SELECT 1 FROM removal_intents WHERE worktree_id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM relocations WHERE worktree_id=?1)",
+                params![
+                    id,
+                    path_text(&record.repository_root)?,
+                    path_text(&record.path)?,
+                    record.purpose,
+                    record.owner,
+                    record.lifecycle.as_str(),
+                    record.created_at,
+                    record.last_seen_at,
+                    record.finished_at,
+                    record.head,
+                    path_text(&removed.repository_root)?,
+                    path_text(&removed.path)?,
+                    removed.created_at,
+                ],
+            ),
+            "supersede",
+        )?;
+        for statement in [
+            "DELETE FROM leases WHERE worktree_id=?1",
+            "DELETE FROM target_seeds WHERE worktree_id=?1",
+        ] {
+            transaction
+                .execute(statement, [id])
+                .map_err(database_error)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO events(worktree_id,operation,recorded_at,payload) VALUES(?1,'supersede',?2,?3)",
+                params![id, record.created_at, superseded],
+            )
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)
+    }
+
     fn list(&self) -> Result<Vec<WorktreeRecord>, Refusal> {
         let connection = self.connection()?;
         let mut statement = connection
@@ -1016,6 +1083,96 @@ mod tests {
         };
         registry.adopt(&record).unwrap();
         assert_eq!(registry.list().unwrap(), vec![record]);
+    }
+
+    #[test]
+    fn a_reservation_supersedes_only_the_removed_record_of_its_id() {
+        let temporary = tempdir().unwrap();
+        let path = temporary.path().join("registry.sqlite3");
+        let registry = SqliteRegistry::open(&path).unwrap();
+        let old = WorktreeRecord {
+            id: WorktreeId::new("again").unwrap(),
+            repository_root: "/repo".into(),
+            path: "/trees/again".into(),
+            purpose: "first".into(),
+            owner: "test".into(),
+            lifecycle: Lifecycle::Provisioning,
+            created_at: 1,
+            last_seen_at: 1,
+            finished_at: None,
+            head: None,
+            seed: None,
+        };
+        let new = WorktreeRecord {
+            repository_root: "/other".into(),
+            path: "/trees/other/again".into(),
+            purpose: "second".into(),
+            created_at: 9,
+            last_seen_at: 9,
+            ..old.clone()
+        };
+        registry.reserve(&old).unwrap();
+        registry
+            .record_seed("again", &TargetSeed::copied("/repo".into(), 1, 2))
+            .unwrap();
+        registry.activate("again", "abc", 2).unwrap();
+        registry.acquire_lease("again", "stale", 2).unwrap();
+        // A record that is not removed keeps its id.
+        assert_eq!(
+            registry.supersede(&old, &new).unwrap_err().code,
+            "invalid-lifecycle-transition"
+        );
+        // The lease has expired by the time the tree is finished, and its row stays.
+        registry.mark_finished("again", "abc", 1000, 60).unwrap();
+        registry
+            .mark_removed(&OperationEvidence {
+                operation: "remove".into(),
+                id: old.id.clone(),
+                path: old.path.clone(),
+                head: Some("abc".into()),
+                recovery: None,
+                recorded_at: 1001,
+            })
+            .unwrap();
+        let removed = registry.find_by_id("again").unwrap().unwrap();
+        assert_eq!(removed.lifecycle, Lifecycle::Removed);
+        // Only the removed record as it was observed is replaced.
+        let changed = WorktreeRecord {
+            created_at: 0,
+            ..removed.clone()
+        };
+        assert_eq!(
+            registry.supersede(&changed, &new).unwrap_err().code,
+            "invalid-lifecycle-transition"
+        );
+
+        registry.supersede(&removed, &new).unwrap();
+
+        assert_eq!(registry.list().unwrap(), vec![new.clone()]);
+        assert_eq!(registry.find_by_id("again").unwrap(), Some(new));
+        // The new tree records its own seed; the removed record is kept as an event.
+        registry
+            .record_seed("again", &TargetSeed::copied("/other".into(), 3, 4))
+            .unwrap();
+        drop(registry);
+        let connection = Connection::open(&path).unwrap();
+        let leases: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM leases WHERE worktree_id='again'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leases, 0);
+        let payload: String = connection
+            .query_row(
+                "SELECT payload FROM events WHERE worktree_id='again' AND operation='supersede'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let kept: WorktreeRecord = serde_json::from_str(&payload).unwrap();
+        assert_eq!(kept, removed);
     }
 
     #[test]

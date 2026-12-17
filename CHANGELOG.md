@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- `worktree create --id <id>` takes an id whose record is removed: the new tree's reservation
+  replaces that record in one registry transaction, keeps the removed record as a `supersede`
+  event, and drops the removed tree's leases and target seed. Before, every record stayed in
+  the registry for good and its id and path stayed unique, so creating a tree under the id of a
+  removed one failed as `registry-reservation-failed` with SQLite's raw `UNIQUE constraint
+  failed: worktrees.path`.
+- An id or tree path that any other record holds refuses `create` (and its plan) as
+  `worktree-id-registered` or `worktree-path-registered`. The message names the record's id,
+  lifecycle, repository, HEAD and path, says when that path no longer exists, and names the
+  command that retires it: `reconcile --dry-run` then `--apply --id` when the tree is gone or
+  its creation failed, `gc --dry-run` then `--apply --id` for a finished tree, `finish` first
+  for an active one. A create that loses a race for the id gets the same refusal. The registry
+  schema stays at version 3 and CLI JSON at version 4.
+
 ## 0.23.0 — 2026-12-17
 
 - `archive`, `finish --archive` and `sweep` image a directory holding a `.git` directory that Git
