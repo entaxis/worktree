@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- This release publishes the changes of 0.24.0, whose release has no assets: `create` and
+  `repo adopt` take the id of a removed record, and refuse an id or tree path any other record
+  holds as `worktree-id-registered` or `worktree-path-registered`, naming that record and the
+  command that retires it, instead of `registry-reservation-failed` with SQLite's raw
+  `UNIQUE constraint failed`. The 0.24.0 section below has the details.
+- The `aarch64-apple-darwin` archive is cross-compiled on the Intel macOS runner
+  (`macos-15-intel`) that already builds `x86_64-apple-darwin`, and checked with `lipo -archs`
+  to hold only `arm64`. GitHub's standard macOS arm64 runners (`macos-15`, and `macos-26`
+  alike) often acquire no machine: the job is cancelled after 15 minutes without running a step
+  (actions/runner-images#15291). That cancelled the 0.24.0 package on three attempts, so its
+  release has no assets, and 0.23.0's on two. The Intel runner cannot run an arm64 binary, so
+  that archive's binary is no longer run for `--version`; the gate job still holds the workspace
+  version to the tag, and the three other archives still run theirs.
+
 ## 0.24.0 — 2026-12-17
 
 - `worktree create --id <id>` takes an id whose record is removed: the new tree's reservation

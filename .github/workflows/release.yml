@@ -50,7 +50,8 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
+            cross_arch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -64,14 +65,23 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          CROSS_ARCH: ${{ matrix.cross_arch }}
         run: |
           set -euo pipefail
           cargo build --locked --release --bin worktree --target "$TARGET"
           bin="target/$TARGET/release/worktree"
-          printed=$("$bin" --version | awk '{print $NF}')
-          if [ "$printed" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the built binary reports $printed, but the release tag is $GITHUB_REF_NAME" >&2
-            exit 1
+          if [ -n "$CROSS_ARCH" ]; then
+            archs=$(lipo -archs "$bin")
+            if [ "$archs" != "$CROSS_ARCH" ]; then
+              echo "::error::the cross-built binary holds $archs, not $CROSS_ARCH" >&2
+              exit 1
+            fi
+          else
+            printed=$("$bin" --version | awk '{print $NF}')
+            if [ "$printed" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::the built binary reports $printed, but the release tag is $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
           fi
           package="worktree-$GITHUB_REF_NAME-$TARGET"
           mkdir -p "dist/$package"
