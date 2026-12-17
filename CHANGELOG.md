@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 — 2026-12-17
 
 - `worktree create --id <id>` takes an id whose record is removed: the new tree's reservation
   replaces that record in one registry transaction, keeps the removed record as a `supersede`
