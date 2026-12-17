@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.1 — 2026-12-17
 
 - This release publishes the changes of 0.24.0, whose release has no assets: `create` and
   `repo adopt` take the id of a removed record, and refuse an id or tree path any other record
