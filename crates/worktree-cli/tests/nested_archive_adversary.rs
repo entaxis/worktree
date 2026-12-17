@@ -447,23 +447,31 @@ fn a_tampered_image_refuses_removal_before_anything_is_deleted() {
 }
 
 /// A `.git` Git does not take for a repository, created beside an imaged root after archiving,
-/// changes no fingerprint; hidden state still refuses it. The image covers its own root only,
-/// not that root's ancestors such as `evidence/`.
+/// changes no file Git lists. As a directory it makes `evidence/other` a nested root the archive
+/// does not image, so the archive is stale; as a file it is no root, and hidden state refuses it.
+/// The image covers its own root only, not that root's ancestors such as `evidence/`.
 #[test]
 fn an_uncovered_dot_git_beside_an_imaged_root_still_refuses_removal() {
-    let fixture = Fixture::new();
-    fixture.finish_archive();
-    let stray = fixture.tree.join("evidence/other/.git");
-    std::fs::create_dir_all(&stray).unwrap();
-    std::fs::write(stray.join("only-here.txt"), "not a repository\n").unwrap();
-    let before = listing(&fixture.tree);
+    for (directory, code) in [(true, "archive-stale"), (false, "worktree-hidden-state")] {
+        let fixture = Fixture::new();
+        fixture.finish_archive();
+        let stray = fixture.tree.join("evidence/other/.git");
+        if directory {
+            std::fs::create_dir_all(&stray).unwrap();
+            std::fs::write(stray.join("only-here.txt"), "not a repository\n").unwrap();
+        } else {
+            std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+            std::fs::write(&stray, "not a gitfile\n").unwrap();
+        }
+        let before = listing(&fixture.tree);
 
-    let applied = fixture.gc("--apply");
-    assert_eq!(refusal(&applied), "worktree-hidden-state", "{applied}");
-    assert_eq!(
-        differences(&before, &listing(&fixture.tree)),
-        Vec::<String>::new()
-    );
+        let applied = fixture.gc("--apply");
+        assert_eq!(refusal(&applied), code, "{applied}");
+        assert_eq!(
+            differences(&before, &listing(&fixture.tree)),
+            Vec::<String>::new()
+        );
+    }
 }
 
 /// A nested root, or its parent, moved out of the tree and replaced by a symlink to the moved

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `archive`, `finish --archive` and `sweep` image a directory holding a `.git` directory that Git
+  does not take for a repository (an empty `.git` a test made, one holding only `config`, a
+  repository whose `HEAD` is gone) as a nested repository, `nested-<n>.tar`. Git skips every entry
+  named `.git`, so before no archive held those bytes and `gc` refused the tree as
+  `worktree-hidden-state` even after `finish --discard-cache --archive`. A root below another root
+  is held by the outer image, and no file at or below a root is in `dirty.patch`. The rules for an
+  image are unchanged: a `.git` that is a file or symbolic link, `commondir`, non-empty
+  `objects/info/alternates`, `worktrees/` entries, a symlink inside a `.git`, or anything HEAD or the
+  index tracks at or below the root refuses as `archive-unsupported-entry`. An archive written
+  before for a tree holding such a directory no longer matches it and refuses as `archive-stale`;
+  `worktree archive --replace` writes one that does. The manifest formats are unchanged, and
+  `prune-archives` keeps refusing an archive with an image as `nested-repositories`.
+
 ## 0.22.0 — 2026-12-17
 
 - This is the first release from `entaxis/worktree`, the Entaxis fork of `beyond10x/worktree`

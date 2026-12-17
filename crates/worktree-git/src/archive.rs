@@ -900,7 +900,9 @@ pub(crate) fn covered_roots(worktree: &Path, archive: &Path) -> Result<Vec<PathB
 }
 
 /// Every file below the worktree, tracked or not, ignored or not, and separately every nested
-/// repository root Git lists as `<path>/` (without the slash), sorted by path bytes.
+/// repository root, sorted by path bytes: each directory Git lists as `<path>/` (without the
+/// slash), and each directory holding a `.git` directory Git does not take for a repository
+/// ([`unlisted_roots`]). No file at or below a root is listed, and no root below another root.
 fn list_files(
     worktree: &Path,
     scratch: &Scratch,
@@ -933,8 +935,78 @@ fn list_files(
             None => paths.push(path.to_vec()),
         }
     }
-    roots.sort();
-    Ok((paths, roots))
+    let unlisted = unlisted_roots(worktree, &roots);
+    if unlisted.is_empty() {
+        roots.sort();
+        return Ok((paths, roots));
+    }
+    roots.extend(unlisted);
+    let all = roots.into_iter().collect::<PathSet>();
+    let outermost = all
+        .iter()
+        .filter(|root| !below_any(root, &all))
+        .cloned()
+        .collect::<PathSet>();
+    paths.retain(|path| !outermost.contains(path) && !below_any(path, &outermost));
+    Ok((paths, outermost.into_iter().collect()))
+}
+
+/// Whether `path` lies strictly below one of `roots`.
+fn below_any(path: &[u8], roots: &PathSet) -> bool {
+    path.iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'/' && roots.contains(&path[..index]))
+}
+
+/// The directories below the worktree root that hold a `.git` directory, other than those Git
+/// lists as nested repositories (`listed`), found by one walk that follows no symbolic link.
+///
+/// Git skips every entry named `.git` when it lists files, and lists a directory as a nested
+/// repository only when that `.git` is a Git directory it can open, so the bytes below any other
+/// `.git` directory (an empty one a test made, one holding only `config`, a repository whose
+/// `HEAD` is gone) reach neither the patch nor an image. Imaging the directory that holds it
+/// keeps them. The walk does not descend below such a directory or a listed root: its image holds
+/// everything below it. A `.git` that is a file or a symbolic link makes no root, and a directory
+/// the walk cannot read adds none; [`crate::hidden`] refuses removal for either.
+fn unlisted_roots(worktree: &Path, listed: &[Vec<u8>]) -> NestedRoots {
+    fn walk(worktree: &Path, relative: &[u8], listed: &PathSet, found: &mut NestedRoots) {
+        let directory = worktree.join(OsStr::from_bytes(relative));
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == ".git" {
+                if relative.is_empty() {
+                    continue;
+                }
+                found.push(relative.to_vec());
+                return;
+            }
+            let mut child = relative.to_vec();
+            if !child.is_empty() {
+                child.push(b'/');
+            }
+            child.extend_from_slice(name.as_bytes());
+            if !listed.contains(&child) {
+                children.push(child);
+            }
+        }
+        for child in children {
+            walk(worktree, &child, listed, found);
+        }
+    }
+    let listed = listed.iter().cloned().collect::<PathSet>();
+    let mut found = Vec::new();
+    walk(worktree, b"", &listed, &mut found);
+    found
 }
 
 /// Hash each file's raw bytes, without filters, as Git would store it. `write` keeps the blobs.
@@ -1360,8 +1432,9 @@ fn observe_layout(
 /// `leave_out` excludes, its entries, those roots, and the build layout left out.
 ///
 /// Every file is read from disk, so neither index flags nor attributes decide what is seen.
-/// A nested repository is held by its image, never by this tree. Files below any other nested
-/// `.git` stay invisible here; [`crate::hidden`] refuses removal for them.
+/// A nested repository, or a directory holding any other `.git` directory, is held by its image,
+/// never by this tree. Files below a `.git` file or symbolic link stay invisible here;
+/// [`crate::hidden`] refuses removal for them.
 fn capture(
     worktree: &Path,
     scratch: &Scratch,

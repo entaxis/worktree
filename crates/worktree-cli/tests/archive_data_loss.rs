@@ -160,6 +160,27 @@ impl Fixture {
             .unwrap_or_default()
     }
 
+    /// The bytes at `relative` that one of the nested images the manifest names restores with
+    /// `tar -xpf`, as README.md documents; none when no image holds it.
+    fn imaged_file(&self, relative: &str) -> Option<Vec<u8>> {
+        let archive = self.archive_dir();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(archive.join("manifest.json")).ok()?).unwrap();
+        let restored = self.root.path().join("restored-images");
+        std::fs::create_dir_all(&restored).unwrap();
+        for image in manifest["nested_repositories"].as_array()? {
+            let extracted = Command::new("tar")
+                .arg("-xpf")
+                .arg(archive.join(image["image"]["file"].as_str().unwrap()))
+                .arg("-C")
+                .arg(&restored)
+                .output()
+                .unwrap();
+            assert!(extracted.status.success(), "{extracted:?}");
+        }
+        std::fs::read(restored.join(relative)).ok()
+    }
+
     /// Restore exactly as README.md documents: fetch the bundle, switch, apply the patch.
     fn restore(&self) -> PathBuf {
         let clone = self.root.path().join("restore");
@@ -333,7 +354,10 @@ fn a_file_below_a_non_repository_dot_git_directory_is_archived_or_the_removal_is
     let (removed, assessment) = fixture.archive_and_retire();
 
     assert!(
-        !removed || fixture.patch_text().contains("under-dot-git-line"),
+        !removed
+            || fixture.patch_text().contains("under-dot-git-line")
+            || fixture.imaged_file("junk/.git/data.txt").as_deref()
+                == Some(b"under-dot-git-line\n".as_slice()),
         "the tree was removed although junk/.git/data.txt held bytes that no archive file \
          holds: {assessment}"
     );

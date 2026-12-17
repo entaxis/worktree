@@ -250,10 +250,13 @@ fingerprint, and re-reads every digest. An existing archive is refused as `archi
 `--replace` moves it to `<id>.superseded-<time>` and never deletes it.
 
 A directory Git lists only as `<path>/`, whose `.git` is a real directory, is a nested repository,
-typically a test fixture kept in an ignored evidence directory. The patch cannot hold it, so the
-archive writes a tar image of it. Its fingerprint is the SHA-256 of a canonical listing of the
-root and every entry below it (kind, permission bits, size, the SHA-256 of a file's content or a
-symlink's target, path), sorted by path bytes. The image read back, and the directory on disk
+typically a test fixture kept in an ignored evidence directory. So is a directory holding a `.git`
+directory Git does not take for a repository (an empty one, one holding only `config`, one whose
+`HEAD` is gone), since Git skips every entry named `.git`. The patch cannot hold either, so the
+archive writes a tar image of each; a repository below another root is held by the outer image.
+Its fingerprint is the SHA-256 of a canonical listing of the root and every entry below it (kind,
+permission bits, size, the SHA-256 of a file's content or a symlink's target, path), sorted by
+path bytes. The image read back, and the directory on disk
 before and after writing, must all give that fingerprint, or nothing is published. A nested
 repository that depends on state outside its directory is refused as `archive-unsupported-entry`:
 a `.git` that is a file or symlink (submodule or linked worktree), `commondir`, non-empty

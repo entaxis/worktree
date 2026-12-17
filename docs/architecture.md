@@ -101,6 +101,16 @@ writes its canonical listing as a GNU tar image with the `tar` crate, reads the 
 compares the listing, and records the listing's SHA-256 as the root's fingerprint. `worktree_tree`
 and `dirty.patch` cover everything outside the imaged roots and the build layout left out.
 
+Git also skips every entry named `.git`, and takes a directory for a nested repository only when
+its `.git` is a Git directory it can open, so the bytes below any other `.git` directory (an empty
+one a test made, one holding only `config`, a repository whose `HEAD` is gone) reach neither the
+scratch index nor an image of a listed root. One walk of the tree that follows no symbolic link
+and enters no listed root (`unlisted_roots`) finds each directory holding such a `.git` directory,
+and that directory is a root as well, imaged and verified like a listed one. A root below another
+root is held by the outer image, and no file at or below a root reaches the scratch index. A `.git`
+file or symbolic link makes no root, and a directory the walk cannot read adds none; hidden state
+refuses removal for either.
+
 Cargo build layout is decided in the domain, I/O-free: `is_build_layout` and `layout_target` take
 a path below a target, the target's `TargetFacts` (a Cargo-signed tag; a profile, which `tmp/`
 needs) and an injected "is this prefix a profile directory" observation. The Git adapter
