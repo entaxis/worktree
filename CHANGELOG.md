@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.22.0 — 2026-12-17
+
+- This is the first release from `entaxis/worktree`, the Entaxis fork of `beyond10x/worktree`
+  taken at 0.21.0. The library, the CLI and their behaviour are those of 0.21.0. Crate and
+  binary names stay `b10x-worktree*` and `worktree`. CLI JSON stays at version 4, the registry
+  at schema version 3, and every other surface version is unchanged.
+- The release archives, `SHA256SUMS` and the GitHub Release are published on
+  `entaxis/worktree`. Its releases, its tags and every push are the entaxis-bot's.
+- Moved to `entaxis/worktree`: the Cargo `repository` field, the README's latest-release link and `cargo install --git https://github.com/entaxis/worktree
+  --tag 0.22.0 b10x-worktree-cli`, the README's documentation links, and the repository and
+  source URLs in `b10x.docs.yaml`.
+- The fork keeps the `gate` and `Release` workflows. It drops four workflows that need
+  beyond10x infrastructure:
+  - the shared source gate, on `pull_request_target` with a beyond10x secret
+  - the documentation bundle and documentation check, both beyond10x docs-system actions
+  - the project Pages redirect façade, which only the beyond10x GitHub App may run
+
 ## 0.21.0 — 2026-11-22
 
 - `worktree create --seed-target` copies the dependency artifacts of a built checkout of the
