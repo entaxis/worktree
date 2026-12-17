@@ -324,7 +324,7 @@ pub trait RegistryPort: Send + Sync {
             .into_iter()
             .find(|record| record.id.as_str() == id))
     }
-    /// Atomically replace the removed record `removed` with the reservation `record` of the
+    /// Atomically replace the removed record `removed` with the new record `record` of the
     /// same id: only while that record is still removed with the same repository, path and
     /// creation time and holds no removal or relocation intent. The removed tree's leases and
     /// target seed go with it; the record itself is kept as an event. The default refuses: a
@@ -1019,22 +1019,21 @@ where
             owner: request.owner,
             planned_at: self.clock.now(),
         };
-        self.reservation(&plan)?;
+        self.reservation(plan.id.as_str(), &plan.path)?;
         Ok(plan)
     }
 
-    /// How `plan` takes its id and path in the registry: as a new record, or over the removed
+    /// How a new record takes `id` and `path` in the registry: anew, or over the removed
     /// record of the same id, whose tree is gone and whose work was proven recoverable or
     /// abandoned when it was removed. Any other record holding the id or the path refuses,
     /// naming that record and the command that retires it.
-    fn reservation(&self, plan: &CreatePlan) -> Result<Reservation, Refusal> {
-        let id = plan.id.as_str();
-        if let Some(holder) = self.registry.find_by_path(&plan.path)?
-            && holder.id != plan.id
+    fn reservation(&self, id: &str, path: &Path) -> Result<Reservation, Refusal> {
+        if let Some(holder) = self.registry.find_by_path(path)?
+            && holder.id.as_str() != id
         {
             return Err(registered_refusal(
                 "worktree-path-registered",
-                &format!("tree path {}", plan.path.display()),
+                &format!("tree path {}", path.display()),
                 &holder,
             )?);
         }
@@ -1053,6 +1052,22 @@ where
                 &record,
             )?),
         }
+    }
+
+    /// Register `record` as [`Self::reservation`] allows: `insert` writes a new record, a
+    /// removed record of its id is superseded. A write that loses a race for the id or path
+    /// refuses naming the record that won it.
+    fn register(
+        &self,
+        record: &WorktreeRecord,
+        insert: impl FnOnce(&R, &WorktreeRecord) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let (id, path) = (record.id.as_str(), record.path.as_path());
+        let written = match self.reservation(id, path)? {
+            Reservation::New => insert(&self.registry, record),
+            Reservation::Supersede(removed) => self.registry.supersede(&removed, record),
+        };
+        written.map_err(|refusal| self.reservation(id, path).err().unwrap_or(refusal))
     }
 
     /// Reserve and create one detached worktree.
@@ -1123,14 +1138,7 @@ where
             head: None,
             seed: None,
         };
-        let reserved = match self.reservation(plan)? {
-            Reservation::New => self.registry.reserve(&record),
-            Reservation::Supersede(removed) => self.registry.supersede(&removed, &record),
-        };
-        if let Err(refusal) = reserved {
-            // Another create may have taken the id or path since: name the record that did.
-            return Err(self.reservation(plan).err().unwrap_or(refusal));
-        }
+        self.register(&record, R::reserve)?;
         if let Err(refusal) = self.git.create_detached(plan) {
             let _ = self.registry.fail(plan.id.as_str(), self.clock.now());
             return Err(refusal);
@@ -1772,7 +1780,7 @@ where
             head: Some(snapshot.head.clone()),
             seed: None,
         };
-        self.registry.adopt(&record)?;
+        self.register(&record, R::adopt)?;
         Ok(OperationEvidence {
             operation: "adopt".into(),
             id,

@@ -15,6 +15,10 @@
   its creation failed, `gc --dry-run` then `--apply --id` for a finished tree, `finish` first
   for an active one. A create that loses a race for the id gets the same refusal. The registry
   schema stays at version 3 and CLI JSON at version 4.
+- `worktree repo adopt --id <id>` follows the same rule: it takes the id of a removed record,
+  and refuses an id or path another record holds as `worktree-id-registered` or
+  `worktree-path-registered`, where before it failed as `registry-reservation-failed` with the
+  raw `UNIQUE constraint failed`.
 
 ## 0.23.0 — 2026-12-17
 

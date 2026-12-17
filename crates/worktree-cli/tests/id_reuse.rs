@@ -396,3 +396,59 @@ fn a_finished_tree_still_on_disk_names_gc_as_its_release() {
     fixture.remove(&fixture.alpha);
     assert_eq!(fixture.create(&fixture.alpha, "again"), path);
 }
+
+#[test]
+fn adopt_takes_a_removed_id_and_names_the_record_holding_a_live_one() {
+    let fixture = Fixture::new();
+    let managed = fixture.create(&fixture.alpha, "managed");
+    let legacy = std::fs::canonicalize(fixture.root.path())
+        .unwrap()
+        .join("legacy")
+        .join("tree");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    git(
+        &fixture.alpha,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            legacy.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let (repository, path) = (fixture.alpha.to_str().unwrap(), legacy.to_str().unwrap());
+    let adopt = |id| {
+        [
+            "repo",
+            "adopt",
+            "--repo",
+            repository,
+            "--path",
+            path,
+            "--id",
+            id,
+            "--purpose",
+            "legacy",
+        ]
+    };
+
+    // A live record keeps its id.
+    let refusal = fixture.refused(&adopt(ID));
+    assert_names_record(&refusal, "active", &fixture.alpha, &managed);
+
+    // Once that record is removed, adopting takes its id over.
+    fixture.finish_and_remove(&fixture.alpha);
+    let adopted = fixture.ok(&adopt(ID));
+    assert_eq!(adopted["evidence"]["path"], legacy.to_str().unwrap());
+    let record = fixture.record();
+    assert_eq!(record["lifecycle"], "active", "{record}");
+    assert_eq!(record["path"], legacy.to_str().unwrap(), "{record}");
+
+    // The adopted path is registered; another id cannot take it.
+    let refusal = fixture.refused(&adopt("other"));
+    assert_eq!(refusal["code"], "worktree-path-registered", "{refusal}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(!message.contains("UNIQUE"), "{message}");
+    assert!(message.contains(&format!("record {ID}")), "{message}");
+    assert!(message.contains(legacy.to_str().unwrap()), "{message}");
+}
