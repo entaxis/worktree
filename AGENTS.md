@@ -144,8 +144,9 @@ independent policy: every decision must come from the public façade.
   directory without recursion. No flag, environment variable or configuration makes a refused
   archive removable, and files below the archive root that are not archive directories are never
   deleted.
-- A nested repository (Git lists it only as `<path>/`, and its `.git` is a real directory) is
-  archived as a byte image, `nested-<n>.tar`, whose canonical listing's SHA-256 is recorded; the
+- A nested repository (Git lists it only as `<path>/`, and its `.git` is a real directory), or a
+  directory holding a `.git` directory Git does not take for a repository, found by one walk that
+  follows no symbolic link and enters no listed root, is archived as a byte image, `nested-<n>.tar`, whose canonical listing's SHA-256 is recorded; the
   image read back, and the root on disk before and after writing, must give that fingerprint.
   Removal deletes an imaged root bottom-up, re-observing each entry against the image's listing
   immediately before deleting it. A gitfile or symlinked `.git`, `commondir`, non-empty
