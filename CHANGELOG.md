@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.0 — 2026-12-17
 
 - `archive`, `finish --archive` and `sweep` image a directory holding a `.git` directory that Git
   does not take for a repository (an empty `.git` a test made, one holding only `config`, a
