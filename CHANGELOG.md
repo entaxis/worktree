@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.2 — 2026-12-18
 
 - `worktree prune-archives` finds an archive that images a nested repository `Removable`
   when a remote that repository names holds all of it, under the rule the tree's own commits
