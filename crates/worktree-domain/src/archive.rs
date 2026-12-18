@@ -7,8 +7,8 @@
 //! directory instead. The values here are I/O-free; the Git adapter writes and verifies the files.
 
 use crate::{
-    ARCHIVE_FORMAT_V3, BuildOutput, LocalRefusal, Refusal, WorktreeId, WorktreeRecord,
-    relative_path, require_local,
+    ARCHIVE_FORMAT_V3, BuildOutput, LocalRefusal, NestedObservation, Refusal, WorktreeId,
+    WorktreeRecord, relative_path, require_local,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -322,15 +322,17 @@ impl ArchiveManifest {
 #[serde(rename_all = "kebab-case")]
 pub enum PruneVerdict {
     /// HEAD and every unique commit are ancestors of a freshly advertised ref, the manifest
-    /// records no patch and no nested repository image, the registered tree path is absent, and
-    /// the directory holds only the files the manifest names.
+    /// records no patch, a remote of its own holds every nested repository it images
+    /// ([`NestedObservation::Held`]), the registered tree path is absent, and the directory
+    /// holds only the files the manifest names.
     Removable,
     /// Some recorded commit is an ancestor of no freshly advertised ref; patch equivalence does
     /// not count.
     CommitsNotOnRemote,
     /// The manifest records a patch: the tree's content differed from HEAD.
     UncommittedState,
-    /// The manifest records at least one nested repository image.
+    /// The manifest records a nested repository image that no remote of that repository is
+    /// proven to hold; the reason names the image and what is missing ([`crate::NestedGap`]).
     NestedRepositories,
     /// The registered tree path exists; the archive may be its recovery proof.
     TreeStillPresent,
@@ -433,11 +435,13 @@ pub struct PruneDecision {
 /// [`PruneVerdict::CommitsNotOnRemote`], else [`PruneVerdict::Removable`].
 ///
 /// The observations are injected: `tree_present` reports whether the manifest's registered tree
-/// path exists (an inspection failure is an `Err` and refuses as present), and `remote` is asked
-/// only once every local check has passed.
+/// path exists (an inspection failure is an `Err` and refuses as present), `nested` is asked
+/// only of a manifest that records an image and reports whether a remote of its own holds each
+/// imaged repository, and `remote` is asked only once every other check has passed.
 pub fn decide_archive_prune(
     contents: &ArchiveContents,
     tree_present: impl FnOnce(&ArchiveManifest) -> Result<bool, String>,
+    nested: impl FnOnce(&ArchiveManifest) -> NestedObservation,
     remote: impl FnOnce(&ArchiveManifest) -> RemoteObservation,
 ) -> PruneDecision {
     let decision = |verdict, reason: String| PruneDecision {
@@ -456,15 +460,13 @@ pub fn decide_archive_prune(
             return decision(verdict, reason);
         }
     };
-    if !manifest.nested_repositories.is_empty() {
-        let paths = manifest
-            .nested_repositories
-            .iter()
-            .map(|image| image.path.as_str())
-            .collect::<Vec<_>>();
+    let images = manifest.nested_repositories.len();
+    if images > 0
+        && let NestedObservation::NotHeld { path, gap } = nested(manifest)
+    {
         return decision(
             PruneVerdict::NestedRepositories,
-            format!("images nested repositories {}", paths.join(", ")),
+            format!("images nested repository {path}, which {}", gap.describe()),
         );
     }
     if manifest.patch.is_some() {
@@ -479,7 +481,14 @@ pub fn decide_archive_prune(
         }
         RemoteObservation::Observed { not_on_remote } if not_on_remote.is_empty() => decision(
             PruneVerdict::Removable,
-            "every recorded commit is an ancestor of a freshly advertised ref".into(),
+            if images == 0 {
+                "every recorded commit is an ancestor of a freshly advertised ref".into()
+            } else {
+                format!(
+                    "every recorded commit is an ancestor of a freshly advertised ref, and \
+                     each nested repository imaged ({images}) is held by a remote of its own"
+                )
+            },
         ),
         RemoteObservation::Observed { not_on_remote } => PruneDecision {
             verdict: PruneVerdict::CommitsNotOnRemote,
@@ -809,17 +818,25 @@ mod tests {
         }
     }
 
+    fn not_held() -> NestedObservation {
+        NestedObservation::NotHeld {
+            path: "evidence/a".into(),
+            gap: crate::NestedGap::NoRemote,
+        }
+    }
+
     #[test]
     fn prune_verdicts_are_checked_in_the_specified_order() {
         let absent = |_: &ArchiveManifest| Ok(false);
         let unasked = |_: &ArchiveManifest| -> RemoteObservation { panic!("remote asked") };
+        let unread = |_: &ArchiveManifest| -> NestedObservation { panic!("images read") };
 
         let invalid = ArchiveContents {
             manifest: Err("missing".into()),
             entries: vec![file("stray")],
         };
         let verdict = |contents: &ArchiveContents| {
-            decide_archive_prune(contents, |_| Ok(true), unasked).verdict
+            decide_archive_prune(contents, |_| Ok(true), unread, unasked).verdict
         };
         assert_eq!(verdict(&invalid), PruneVerdict::InvalidManifest);
 
@@ -844,40 +861,103 @@ mod tests {
             decide_archive_prune(
                 &contents(everything.clone()),
                 |_| Err("denied".into()),
+                unread,
                 unasked
             )
             .verdict,
             PruneVerdict::TreeStillPresent
         );
+        let kept = decide_archive_prune(
+            &contents(everything.clone()),
+            absent,
+            |_| not_held(),
+            unasked,
+        );
+        assert_eq!(kept.verdict, PruneVerdict::NestedRepositories);
         assert_eq!(
-            decide_archive_prune(&contents(everything.clone()), absent, unasked).verdict,
-            PruneVerdict::NestedRepositories
+            kept.reason,
+            "images nested repository evidence/a, which names no remote"
+        );
+        // Images a remote holds do not stand in for anything else the archive records.
+        assert_eq!(
+            decide_archive_prune(
+                &contents(everything.clone()),
+                absent,
+                |_| NestedObservation::Held,
+                unasked
+            )
+            .verdict,
+            PruneVerdict::UncommittedState
         );
         everything.nested_repositories.clear();
         everything.format = ARCHIVE_FORMAT.into();
         assert_eq!(
-            decide_archive_prune(&contents(everything.clone()), absent, unasked).verdict,
+            decide_archive_prune(&contents(everything.clone()), absent, unread, unasked).verdict,
             PruneVerdict::UncommittedState
         );
         everything.patch = None;
         assert_eq!(
-            decide_archive_prune(&contents(everything.clone()), absent, |_| {
+            decide_archive_prune(&contents(everything.clone()), absent, unread, |_| {
                 RemoteObservation::Unavailable("offline".into())
             })
             .verdict,
             PruneVerdict::RemoteProofUnavailable
         );
-        let missing = decide_archive_prune(&contents(everything.clone()), absent, |manifest| {
-            RemoteObservation::Observed {
-                not_on_remote: manifest.recorded_commits(),
-            }
-        });
+        let missing =
+            decide_archive_prune(&contents(everything.clone()), absent, unread, |manifest| {
+                RemoteObservation::Observed {
+                    not_on_remote: manifest.recorded_commits(),
+                }
+            });
         assert_eq!(missing.verdict, PruneVerdict::CommitsNotOnRemote);
         assert_eq!(missing.commits_not_on_remote, 1);
         assert_eq!(
-            decide_archive_prune(&contents(everything), absent, |_| held()).verdict,
+            decide_archive_prune(&contents(everything), absent, unread, |_| held()).verdict,
             PruneVerdict::Removable
         );
+    }
+
+    #[test]
+    fn an_archive_with_images_is_removable_only_when_a_remote_holds_each() {
+        let absent = |_: &ArchiveManifest| Ok(false);
+        let imaged = contents(with_images(vec![
+            image(1, "evidence/a"),
+            image(2, "evidence/b"),
+        ]));
+
+        let removable =
+            decide_archive_prune(&imaged, absent, |_| NestedObservation::Held, |_| held());
+        assert_eq!(removable.verdict, PruneVerdict::Removable);
+        assert!(removable.reason.contains("nested"), "{}", removable.reason);
+
+        // Held images leave the tree's own commits to its own remotes.
+        let missing = decide_archive_prune(
+            &imaged,
+            absent,
+            |_| NestedObservation::Held,
+            |manifest| RemoteObservation::Observed {
+                not_on_remote: manifest.recorded_commits(),
+            },
+        );
+        assert_eq!(missing.verdict, PruneVerdict::CommitsNotOnRemote);
+
+        let commit = "c".repeat(40);
+        let kept = decide_archive_prune(
+            &imaged,
+            absent,
+            |_| NestedObservation::NotHeld {
+                path: "evidence/b".into(),
+                gap: crate::NestedGap::NotOnRemote(vec![(
+                    commit.clone(),
+                    vec!["HEAD".into(), "refs/heads/main".into()],
+                )]),
+            },
+            |_| -> RemoteObservation { panic!("remote asked") },
+        );
+        assert_eq!(kept.verdict, PruneVerdict::NestedRepositories);
+        assert!(kept.reason.contains("evidence/b"), "{}", kept.reason);
+        assert!(kept.reason.contains(&commit), "{}", kept.reason);
+        assert!(kept.reason.contains("refs/heads/main"), "{}", kept.reason);
     }
 
     #[test]

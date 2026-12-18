@@ -4,12 +4,13 @@ use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchivePruneAssessment, ArchivePruneReport,
     ArchiveReference, ArchiveRequest, ArchiveStateCheck, ArchiveStripAssessment,
     ArchiveStripReport, CacheClassification, CacheDiscard, CleanupAssessment, CreatePlan,
-    CreateRequest, DiscoveredWorktree, GitRevision, Lifecycle, OperationEvidence, PatchStripPlan,
-    PruneVerdict, ReconciliationAction, ReconciliationAssessment, RecoveryEvidence, RecoveryKind,
-    RecoveryProof, Refusal, RelocationIntent, RemoteObservation, RemovalIntent, RepositorySnapshot,
-    ScannedPatch, SeedSkip, SkippedArchiveEntry, StripVerdict, SweepItem, TargetSeed,
-    WorkspacePolicy, WorktreeId, WorktreeRecord, WorktreeSnapshot, contents_after_strip,
-    decide_archive_prune, decide_archive_strip, require_child,
+    CreateRequest, DiscoveredWorktree, GitRevision, Lifecycle, NestedGap, NestedObservation,
+    OperationEvidence, PatchStripPlan, PruneVerdict, ReconciliationAction,
+    ReconciliationAssessment, RecoveryEvidence, RecoveryKind, RecoveryProof, Refusal,
+    RelocationIntent, RemoteObservation, RemovalIntent, RepositorySnapshot, ScannedPatch, SeedSkip,
+    SkippedArchiveEntry, StripVerdict, SweepItem, TargetSeed, WorkspacePolicy, WorktreeId,
+    WorktreeRecord, WorktreeSnapshot, contents_after_strip, decide_archive_prune,
+    decide_archive_strip, require_child,
 };
 use std::path::{Path, PathBuf};
 
@@ -252,6 +253,26 @@ pub trait GitPort: Send + Sync {
     /// not followed. The default refuses.
     fn read_archive_contents(&self, archive: &Path) -> Result<ArchiveContents, Refusal> {
         Err(archive_unsupported(archive))
+    }
+    /// Observe whether a remote holds every nested repository `manifest` images in `archive`,
+    /// reading each image as recorded and asking afresh the remotes that repository names: its
+    /// refs and HEAD by ancestry of an advertised ref, with replacement objects and grafts
+    /// disabled, every object reachable from those refs, working files exactly HEAD's, and no
+    /// `.git` state besides Git's bookkeeping. Reports the first image of which that is not
+    /// proven and what is missing. Writes nothing to the archive. The default proves nothing.
+    fn nested_repositories_held(
+        &self,
+        archive: &Path,
+        manifest: &ArchiveManifest,
+    ) -> NestedObservation {
+        NestedObservation::NotHeld {
+            path: manifest
+                .nested_repositories
+                .first()
+                .map(|image| image.path.clone())
+                .unwrap_or_default(),
+            gap: NestedGap::Unreadable(archive_unsupported(archive).to_string()),
+        }
     }
     /// Delete an archive assessed removable: each file `manifest` names, then the manifest, then
     /// the empty directory, never recursively. The manifest on disk must still be `manifest`, and
@@ -818,7 +839,8 @@ where
                     let rewritten = self.read_archive(&directory.path);
                     assessment.applied = true;
                     assessment.freed_bytes = assessment.bytes.saturating_sub(rewritten.bytes());
-                    assessment.prune_verdict_after = Some(self.prune_decision(&rewritten).verdict);
+                    assessment.prune_verdict_after =
+                        Some(self.prune_decision(&directory.path, &rewritten).verdict);
                 }
                 Err(refusal) => {
                     if refusal.code == "archive-patch-unusable" {
@@ -829,12 +851,17 @@ where
             }
             return assessment;
         }
-        assessment.prune_verdict_after = Some(self.prune_decision(&after).verdict);
+        assessment.prune_verdict_after = Some(self.prune_decision(&directory.path, &after).verdict);
         assessment
     }
 
-    /// The prune decision for one observation of an archive directory.
-    fn prune_decision(&self, contents: &ArchiveContents) -> b10x_worktree_domain::PruneDecision {
+    /// The prune decision for one observation of the archive directory `archive`. The nested
+    /// repository images are read from the directory itself, which stripping never touches.
+    fn prune_decision(
+        &self,
+        archive: &Path,
+        contents: &ArchiveContents,
+    ) -> b10x_worktree_domain::PruneDecision {
         decide_archive_prune(
             contents,
             |manifest| {
@@ -842,6 +869,7 @@ where
                     .map(|absent| !absent)
                     .map_err(|error| error.message)
             },
+            |manifest| self.git.nested_repositories_held(archive, manifest),
             |manifest| self.remote_observation(manifest),
         )
     }
@@ -912,7 +940,7 @@ where
         apply: bool,
     ) -> Result<ArchivePruneAssessment, Refusal> {
         let contents = self.read_archive(&directory.path);
-        let decision = self.prune_decision(&contents);
+        let decision = self.prune_decision(&directory.path, &contents);
         let manifest = contents.manifest.as_ref().ok();
         let mut assessment = ArchivePruneAssessment {
             archive_directory: directory.name.clone(),

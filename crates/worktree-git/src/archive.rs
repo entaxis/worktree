@@ -31,6 +31,9 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod held;
+pub(crate) use held::nested_held;
+
 /// Nested repository roots relative to the tree root, as raw bytes in path-byte order.
 type NestedRoots = Vec<Vec<u8>>;
 

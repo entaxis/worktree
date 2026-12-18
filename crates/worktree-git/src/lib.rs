@@ -4,7 +4,7 @@ use b10x_worktree::GitPort;
 #[cfg(unix)]
 use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchiveReference, ArchiveRequest,
-    ArchiveStateCheck, PatchStripPlan, ScannedPatch, TargetSeed, WorktreeRecord,
+    ArchiveStateCheck, NestedObservation, PatchStripPlan, ScannedPatch, TargetSeed, WorktreeRecord,
 };
 use b10x_worktree_domain::{
     CacheClassification, CreatePlan, DiscoveredWorktree, RecoveryEvidence, RecoveryKind, Refusal,
@@ -1470,6 +1470,15 @@ impl GitPort for ProcessGit {
     #[cfg(unix)]
     fn read_archive_contents(&self, archive: &Path) -> Result<ArchiveContents, Refusal> {
         archive::contents(archive)
+    }
+
+    #[cfg(unix)]
+    fn nested_repositories_held(
+        &self,
+        archive: &Path,
+        manifest: &ArchiveManifest,
+    ) -> NestedObservation {
+        archive::nested_held(archive, manifest)
     }
 
     #[cfg(unix)]

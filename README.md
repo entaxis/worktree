@@ -336,11 +336,34 @@ skipped and never deleted. Verdicts are checked in this order:
 | `InvalidManifest` | `manifest.json` is missing, unreadable or of an unknown format |
 | `UnrecordedContent` | the directory holds an entry the manifest does not name as a regular file |
 | `TreeStillPresent` | the registered tree path exists; the archive may still be its recovery proof |
-| `NestedRepositories` | the archive images a nested repository |
+| `NestedRepositories` | the archive images a nested repository that no remote of its own is proven to hold whole; the reason names the image and what is missing |
 | `UncommittedState` | the archive holds `dirty.patch` |
 | `RemoteProofUnavailable` | the repository is gone, has no remote, or a remote does not answer |
 | `CommitsNotOnRemote` | HEAD or a unique commit is an ancestor of no freshly advertised ref; a rebased or cherry-picked copy does not count |
 | `Removable` | none of the above |
+
+A nested repository image is held when the remotes named in its own `.git/config` hold
+everything the image does. The image file must have its recorded digest and listing. Every
+ref it holds (branches, tags, remote-tracking refs, the stash) and HEAD must be under a ref one
+of those remotes freshly advertises: a commit as its ancestor, an annotated tag as the
+advertised object itself, with replacement objects and grafts disabled. Every object in its
+store must be reachable from those refs, so a commit only a reflog names, or content that was
+only ever staged, keeps the archive. Every working file must be HEAD's, byte for byte and with
+its execute bit, with nothing changed, deleted, untracked or ignored. Its `.git` may hold
+nothing else but what Git writes itself (`HEAD`, `config`, `description`, `index`,
+`packed-refs`, `shallow`, `FETCH_HEAD`, `ORIG_HEAD`, `COMMIT_EDITMSG`, `REBASE_HEAD`, the
+reflogs, `hooks/*.sample`, `info/exclude`): a hook, an operation in progress, a submodule's
+repository, a pack without its index or any other file keeps it. The repository's local
+configuration and reflogs go with the archive. A repository with no remote, with a remote
+given as a relative path, with a remote that does not answer, with another repository inside
+it, or with a Git extension other than its object format is kept. Only the objects and refs of
+an image are copied, to a scratch repository in the system's temporary directory that is
+removed afterwards; no command runs under the image's own configuration, of which only the
+remote URLs are read, and the remotes are asked as the tree's own are, fetching into the
+scratch repository only when no advertised commit already there holds the one asked about. A
+checkout that was fetched and never changed, such as a pinned test suite under an ignored
+cache directory, is therefore removable for as long as its remote advertises a ref holding
+that commit.
 
 Dry-run is the default. `--apply` requires `--id <directory>` (or `<repository>/<directory>` when
 two repositories hold the same name) copied from a dry-run. Each is re-assessed immediately before

@@ -203,9 +203,10 @@ both pass for a bundle that names HEAD but omits its parents' objects.
 
 `prune-archives` is the one command that deletes an archive. The decision is the domain's
 I/O-free `decide_archive_prune`, which takes one observation of the directory (its parsed
-manifest and every entry, links not followed) and two injected observations, whether the
-registered tree path exists and what the remotes hold, and checks in a fixed order. The remotes
-are asked only once every local check has passed.
+manifest and every entry, links not followed) and three injected observations, whether the
+registered tree path exists, whether a remote of its own holds each nested repository imaged,
+and what the remotes hold, and checks in a fixed order. The images are read only of a manifest
+that records one, and the tree's remotes are asked only once every other check has passed.
 
 ```mermaid
 flowchart LR
@@ -215,7 +216,7 @@ flowchart LR
     recorded -->|no| unrecorded["UnrecordedContent"]
     recorded -->|yes| tree{"registered tree<br/>path absent?"}
     tree -->|no| present["TreeStillPresent"]
-    tree -->|yes| nested{"no nested<br/>repository image?"}
+    tree -->|yes| nested{"each nested repository image<br/>held by a remote of its own?"}
     nested -->|no| images["NestedRepositories"]
     nested -->|yes| patch{"no dirty.patch?"}
     patch -->|no| dirty["UncommittedState"]
@@ -231,6 +232,27 @@ proof's own advertised-ref observation at the first recorded commit present loca
 ancestry, with replacement objects and grafts disabled, of each recorded commit against the
 confirmed tips. Patch equivalence, which removal accepts, is deliberately not consulted: an archive
 whose commits are on a remote only as rebased copies is the sole copy of those commit ids.
+
+The nested observation is the port's `nested_repositories_held`, which reports the first image
+not proven held and the first gap found in it, a `NestedGap`: the image file or its listing is not the
+recorded one, or the image is not one self-contained repository Git reads (`Unreadable`); its `.git`
+holds an entry the domain's `nested_git_bookkeeping` does not allow (`GitState`); its
+configuration names no remote (`NoRemote`) or one given as a relative path
+(`RemoteUnusable`); a working file is not HEAD's (`WorkingContent`); the object store holds an
+object no ref reaches (`UnreachableObjects`); a remote does not answer (`RemoteUnavailable`);
+a ref or HEAD names an object no freshly advertised ref holds (`NotOnRemote`). Everything read
+from the image alone is checked before a remote is asked. The Git adapter
+(`archive/held.rs`) never unpacks an image whole. The image's listing already carries each
+working file's SHA-256, which is compared with the SHA-256 of HEAD's blobs streamed from one
+`cat-file --batch`. Only `HEAD`, `packed-refs`, `shallow`, `refs/` and `objects/` without
+`objects/info/` are copied into a scratch repository whose configuration the adapter writes
+itself, with the remote URLs read from the image's configuration by `git config --file`; no
+hook, alternate, commit graph or setting of the image takes part. The object check is one
+`cat-file --batch-all-objects` against one `rev-list --objects` over every ref and HEAD, run
+before anything is fetched. The remote proof is `observe_recovery`, the removal proof's
+observation, anchored at HEAD and then at each commit a ref names that is not itself an
+advertised tip, with one advertisement per remote shared across those calls and read again
+only after a fetch. An object that is no commit is held only as the advertised object itself.
 
 The façade lists the archive root without following links. A directory below
 `<root>/<repository>/` whose name does not start with `.` is an archive directory; every other

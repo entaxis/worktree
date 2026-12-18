@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- `worktree prune-archives` finds an archive that images a nested repository `Removable`
+  when a remote that repository names holds all of it, under the rule the tree's own commits
+  are held to. Before, any nested image refused the archive as `NestedRepositories` for good,
+  so a tree with a fetched checkout in an ignored directory (a pinned test suite of about
+  207 MB under `.cache/`, imaged once per tree) left an archive nothing could prune. The image
+  must be the recorded one; every ref and HEAD must be under a ref one of the repository's own
+  remotes freshly advertises (a commit by ancestry, an annotated tag as the advertised object,
+  replacement objects and grafts disabled); every object must be reachable from those refs;
+  every working file must be HEAD's byte for byte, with nothing changed, deleted, untracked or
+  ignored; and `.git` may hold nothing but what Git writes itself. Everything else stays
+  `NestedRepositories`, and the reason now names the image and what no remote holds: a commit
+  with the refs naming it, a stash, a working file, objects only a reflog or the index
+  reaches, a hook or an operation in progress, a remote that is missing, relative or silent.
+  The verdicts, their order and the JSON are unchanged, and no flag makes a refused archive
+  removable. Only the objects and refs of an image are copied, to a scratch repository in the
+  system's temporary directory; no command runs under the image's own configuration. The
+  repository's local configuration and reflogs are deleted with a removable archive.
+
 ## 0.24.1 — 2026-12-17
 
 - This release publishes the changes of 0.24.0, whose release has no assets: `create` and
