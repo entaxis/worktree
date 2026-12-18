@@ -36,7 +36,8 @@ pub enum NestedGap {
         /// How many there are.
         total: u64,
     },
-    /// A remote it names did not answer; the text is Git's.
+    /// A remote it names could not be read when asked as nobody, without any credential of an
+    /// account; the text is Git's.
     RemoteUnavailable(String),
     /// Objects its refs or HEAD name that no freshly advertised ref holds: each object id with
     /// the names pointing at it.
@@ -75,7 +76,9 @@ impl NestedGap {
             Self::UnreachableObjects { first, total } => {
                 format!("holds {total} object(s) no ref of it reaches, {first} among them")
             }
-            Self::RemoteUnavailable(why) => format!("has a remote that did not answer: {why}"),
+            Self::RemoteUnavailable(why) => {
+                format!("has a remote that could not be asked without account credentials: {why}")
+            }
             Self::NotOnRemote(objects) => format!(
                 "holds {}, held by no freshly advertised ref of its remotes; the archive is \
                  the only copy",
@@ -321,7 +324,7 @@ mod tests {
             ),
             (
                 NestedGap::RemoteUnavailable("origin: not found".into()),
-                "origin: not found",
+                "could not be asked without account credentials: origin: not found",
             ),
             (
                 NestedGap::NotOnRemote(vec![(

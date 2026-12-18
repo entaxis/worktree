@@ -9,7 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
-use crate::{AdvertisedTips, ProcessGit, SharedAdvertisements, cache};
+use crate::{Access, AdvertisedTips, ProcessGit, SharedAdvertisements, cache};
 use b10x_worktree::GitPort as _;
 use b10x_worktree_domain::{
     ARCHIVE_BUNDLE_FILE, ARCHIVE_HEAD_REF, ARCHIVE_MANIFEST_FILE, ARCHIVE_PATCH_FILE,
@@ -1632,7 +1632,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
         .map_err(|error| io_refusal("archive-write-failed", parent, &error))?;
     let scratch = Scratch::new(repository, parent)?;
 
-    let (_, tips) = ProcessGit::observe_recovery(None, repository, head)?;
+    let (_, tips) = ProcessGit::observe_recovery(Access::User, None, repository, head)?;
     let unique = ProcessGit::unique_commits(repository, head, &tips)?
         .into_iter()
         .map(|(commit, _)| commit)
@@ -1894,7 +1894,7 @@ pub(crate) fn verify(
     };
     let parent = archive.parent().unwrap_or(archive);
     let scratch = Scratch::new(repository, parent)?;
-    let (_, tips) = ProcessGit::observe_recovery(shared, repository, head)?;
+    let (_, tips) = ProcessGit::observe_recovery(Access::User, shared, repository, head)?;
     let commits = ProcessGit::unique_commits(repository, head, &tips)?
         .into_iter()
         .map(|(commit, _)| commit)

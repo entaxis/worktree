@@ -355,12 +355,19 @@ nothing else but what Git writes itself (`HEAD`, `config`, `description`, `index
 reflogs, `hooks/*.sample`, `info/exclude`): a hook, an operation in progress, a submodule's
 repository, a pack without its index or any other file keeps it. The repository's local
 configuration and reflogs go with the archive. A repository with no remote, with a remote
-given as a relative path, with a remote that does not answer, with another repository inside
-it, or with a Git extension other than its object format is kept. Only the objects and refs of
+given as a relative path, with a remote that cannot be read without an account's
+credentials, with another repository inside it, or with a Git extension other than its object
+format is kept. Only the objects and refs of
 an image are copied, to a scratch repository in the system's temporary directory that is
 removed afterwards; no command runs under the image's own configuration, of which only the
-remote URLs are read, and the remotes are asked as the tree's own are, fetching into the
-scratch repository only when no advertised commit already there holds the one asked about. A
+remote URLs are read. The remotes are asked with the observation the tree's own proof
+uses, fetching into the scratch repository only when no advertised commit already there holds
+the one asked about, but as nobody: without the user's global or system Git configuration or
+configuration from the environment, without a credential helper, `GIT_ASKPASS`,
+`SSH_ASKPASS`, `.netrc` or a prompt, and over `file`, `git`, `http` and `https` only, never
+ssh. A URL read out of an archive is never handed an account's credentials; a remote that
+needs them keeps the archive, and the reason says it could not be asked without account
+credentials. A tree's own remotes are asked with the user's configuration. A
 checkout that was fetched and never changed, such as a pinned test suite under an ignored
 cache directory, is therefore removable for as long as its remote advertises a ref holding
 that commit.

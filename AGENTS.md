@@ -137,13 +137,16 @@ independent policy: every decision must come from the public façade.
 - `prune-archives --apply` deletes only archive directories named by exact `--id`, each
   re-assessed immediately before deletion and deleted only when `Removable`: a valid manifest,
   nothing in the directory the manifest does not name as a regular file, the registered tree path
-  absent, no nested repository image, no patch, and HEAD and every unique commit an ancestor of a
-  ref freshly advertised by a configured remote of the manifest's repository (no local ref,
-  replacement or graft counts; patch equivalence does not count). Offline, a missing repository or
-  no remote refuses. It deletes the files the manifest names, then the manifest, then the empty
-  directory without recursion. No flag, environment variable or configuration makes a refused
-  archive removable, and files below the archive root that are not archive directories are never
-  deleted.
+  absent, no patch, every nested repository image held whole by a remote that repository names
+  (each ref and HEAD under a freshly advertised ref, every object reachable from them, working
+  files exactly HEAD's, `.git` holding only Git's bookkeeping), and HEAD and every unique commit
+  an ancestor of a ref freshly advertised by a configured remote of the manifest's repository (no
+  local ref, replacement or graft counts; patch equivalence does not count). A nested repository's
+  remote is asked without global or system git configuration; one that needs account credentials
+  stays refused. Offline, a missing repository or no remote refuses. It deletes the files the
+  manifest names, then the manifest, then the empty directory without recursion. No flag,
+  environment variable or configuration makes a refused archive removable, and files below the
+  archive root that are not archive directories are never deleted.
 - A nested repository (Git lists it only as `<path>/`, and its `.git` is a real directory), or a
   directory holding a `.git` directory Git does not take for a repository, found by one walk that
   follows no symbolic link and enters no listed root, is archived as a byte image, `nested-<n>.tar`, whose canonical listing's SHA-256 is recorded; the

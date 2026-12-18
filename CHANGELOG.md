@@ -19,6 +19,16 @@
   removable. Only the objects and refs of an image are copied, to a scratch repository in the
   system's temporary directory; no command runs under the image's own configuration. The
   repository's local configuration and reflogs are deleted with a removable archive.
+- A nested repository's remote is asked as nobody, so that no account's credentials reach a URL
+  read out of an archive: without the user's global or system Git configuration
+  (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`) or configuration handed over in the
+  environment, without a prompt (`GIT_TERMINAL_PROMPT=0`), `GIT_ASKPASS` or `SSH_ASKPASS`,
+  with an empty home directory so that no `.netrc` is read, and over `file`, `git`, `http` and
+  `https` only, never ssh. A credential helper, URL rewrite or remote of the user's
+  configuration therefore takes no part, and a remote that cannot be read that way keeps the
+  archive `NestedRepositories` with the reason "has a remote that could not be asked without
+  account credentials" and Git's own text. A tree's own remotes are asked as before, with the
+  user's configuration.
 
 ## 0.24.1 — 2026-12-17
 

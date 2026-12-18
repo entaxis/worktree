@@ -239,7 +239,8 @@ recorded one, or the image is not one self-contained repository Git reads (`Unre
 holds an entry the domain's `nested_git_bookkeeping` does not allow (`GitState`); its
 configuration names no remote (`NoRemote`) or one given as a relative path
 (`RemoteUnusable`); a working file is not HEAD's (`WorkingContent`); the object store holds an
-object no ref reaches (`UnreachableObjects`); a remote does not answer (`RemoteUnavailable`);
+object no ref reaches (`UnreachableObjects`); a remote cannot be read without an account's
+credentials (`RemoteUnavailable`);
 a ref or HEAD names an object no freshly advertised ref holds (`NotOnRemote`). Everything read
 from the image alone is checked before a remote is asked. The Git adapter
 (`archive/held.rs`) never unpacks an image whole. The image's listing already carries each
@@ -253,6 +254,17 @@ before anything is fetched. The remote proof is `observe_recovery`, the removal 
 observation, anchored at HEAD and then at each commit a ref names that is not itself an
 advertised tip, with one advertisement per remote shared across those calls and read again
 only after a fetch. An object that is no commit is held only as the advertised object itself.
+
+Every Git command of that check runs with the adapter's `Access::Nobody`, and a tree's own
+repository with `Access::User`, the environment of the process as it is. For nobody the command
+gets `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
+`GIT_ALLOW_PROTOCOL=file:git:http:https` and an empty directory of the scratch area as `HOME`,
+and loses `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_ASKPASS`, `SSH_ASKPASS`, `NETRC` and
+`XDG_CONFIG_HOME`; the scratch configuration sets `http.emptyAuth = false`. So neither a
+credential helper, a password program, a `.netrc`, an ssh key nor a Negotiate ticket of the
+account reaches a remote whose URL was read out of an archive, and no remote or URL rewrite of
+the user's configuration takes part. A failed advertisement or fetch is `RemoteUnavailable`,
+reported as a remote that could not be asked without account credentials.
 
 The façade lists the archive root without following links. A directory below
 `<root>/<repository>/` whose name does not start with `.` is an archive directory; every other

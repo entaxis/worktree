@@ -35,6 +35,57 @@ type Advertisement = BTreeMap<String, String>;
 /// remote; `None` while every observation reads its remotes afresh.
 type SharedAdvertisements = Mutex<Option<BTreeMap<(PathBuf, String), Advertisement>>>;
 
+/// What a Git command run for nobody must not inherit: configuration handed over in the
+/// environment, the programs Git asks for a password, a `.netrc` named outright, and the
+/// directory a Git that predates `GIT_CONFIG_GLOBAL` reads the user's configuration from.
+const NOT_FOR_NOBODY: [&str; 6] = [
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "NETRC",
+    "XDG_CONFIG_HOME",
+];
+
+/// Whose Git configuration and credentials one Git command runs with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Access<'a> {
+    /// The user's own: the environment of this process as it is, so the account's
+    /// configuration files, credential helpers and prompts take part. A tree's own repository
+    /// is read, and its remotes are asked, this way.
+    User,
+    /// Nobody's: no global or system configuration and none from the environment, no prompt
+    /// and no program asked for a password, `home` for a home directory so that no `.netrc` is
+    /// found, and only the transports that carry no key (`file`, `git`, `http`, `https`). The
+    /// repository's own configuration is all that applies, and a remote that needs an
+    /// account's credentials fails. A nested repository an archive images is read, and its
+    /// remotes are asked, this way.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Nobody {
+        /// An empty directory that stands in for the home directory.
+        home: &'a Path,
+    },
+}
+
+impl Access<'_> {
+    /// A `git` command that runs with this access.
+    fn git(self) -> Command {
+        let mut command = Command::new("git");
+        if let Self::Nobody { home } = self {
+            command
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ALLOW_PROTOCOL", "file:git:http:https")
+                .env("HOME", home);
+            for inherited in NOT_FOR_NOBODY {
+                command.env_remove(inherited);
+            }
+        }
+        command
+    }
+}
+
 /// Process-backed Git port.
 #[derive(Debug, Default, Clone)]
 pub struct ProcessGit {
@@ -47,7 +98,20 @@ impl ProcessGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = Command::new("git")
+        Self::output_bytes_as(Access::User, repository, args)
+    }
+
+    fn output_bytes_as<I, S>(
+        access: Access<'_>,
+        repository: &Path,
+        args: I,
+    ) -> Result<Vec<u8>, Refusal>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = access
+            .git()
             .arg("-C")
             .arg(repository)
             .args(args)
@@ -67,7 +131,15 @@ impl ProcessGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        String::from_utf8(Self::output_bytes(repository, args)?)
+        Self::output_as(Access::User, repository, args)
+    }
+
+    fn output_as<I, S>(access: Access<'_>, repository: &Path, args: I) -> Result<String, Refusal>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        String::from_utf8(Self::output_bytes_as(access, repository, args)?)
             .map_err(|error| Refusal::new("git-output-not-utf8", error.to_string()))
     }
 
@@ -177,8 +249,8 @@ impl ProcessGit {
         Ok(())
     }
 
-    fn remote_names(repository: &Path) -> Result<Vec<String>, Refusal> {
-        let mut remotes = Self::output(repository, ["remote"])?
+    fn remote_names(access: Access<'_>, repository: &Path) -> Result<Vec<String>, Refusal> {
+        let mut remotes = Self::output_as(access, repository, ["remote"])?
             .lines()
             .map(str::trim)
             .filter(|remote| !remote.is_empty())
@@ -192,6 +264,7 @@ impl ProcessGit {
     /// One remote's advertisement: shared when sharing is in effect and this repository's remote
     /// was already read since it began, otherwise read now (and kept for sharing).
     fn advertised_refs(
+        access: Access<'_>,
         shared: Option<&SharedAdvertisements>,
         repository: &Path,
         remote: &str,
@@ -206,16 +279,17 @@ impl ProcessGit {
         {
             return Ok(advertised.clone());
         }
-        Self::advertised_refs_fresh(shared, repository, remote)
+        Self::advertised_refs_fresh(access, shared, repository, remote)
     }
 
     /// Read one remote's advertisement now, replacing what sharing held for it.
     fn advertised_refs_fresh(
+        access: Access<'_>,
         shared: Option<&SharedAdvertisements>,
         repository: &Path,
         remote: &str,
     ) -> Result<Advertisement, Refusal> {
-        let advertised = Self::read_advertisement(repository, remote)?;
+        let advertised = Self::read_advertisement(access, repository, remote)?;
         if let Some(shared) = shared
             && let Some(advertisements) = shared
                 .lock()
@@ -230,14 +304,22 @@ impl ProcessGit {
         Ok(advertised)
     }
 
-    fn read_advertisement(repository: &Path, remote: &str) -> Result<Advertisement, Refusal> {
-        let output = Self::output(repository, ["ls-remote", "--quiet", "--refs", "--", remote])
-            .map_err(|error| {
-                Refusal::new(
-                    "remote-advertisement-failed",
-                    format!("{remote}: {}", error.message),
-                )
-            })?;
+    fn read_advertisement(
+        access: Access<'_>,
+        repository: &Path,
+        remote: &str,
+    ) -> Result<Advertisement, Refusal> {
+        let output = Self::output_as(
+            access,
+            repository,
+            ["ls-remote", "--quiet", "--refs", "--", remote],
+        )
+        .map_err(|error| {
+            Refusal::new(
+                "remote-advertisement-failed",
+                format!("{remote}: {}", error.message),
+            )
+        })?;
         let mut refs = BTreeMap::new();
         for line in output.lines() {
             let Some((object, reference)) = line.split_once('\t') else {
@@ -269,6 +351,7 @@ impl ProcessGit {
     }
 
     fn fetch_advertised_refs(
+        access: Access<'_>,
         repository: &Path,
         remote: &str,
         refs: &BTreeMap<String, String>,
@@ -279,7 +362,8 @@ impl ProcessGit {
 
         // Source-only refspecs fetch the advertised objects without creating or updating any
         // local ref. In particular, a remote tag can never overwrite or prune a local tag.
-        let mut child = Command::new("git")
+        let mut child = access
+            .git()
             .arg("-C")
             .arg(repository)
             .args([
@@ -332,11 +416,16 @@ impl ProcessGit {
         }
     }
 
-    fn commitish_exists(repository: &Path, object: &str) -> Result<bool, Refusal> {
+    fn commitish_exists(
+        access: Access<'_>,
+        repository: &Path,
+        object: &str,
+    ) -> Result<bool, Refusal> {
         let disabled_grafts = tempfile::NamedTempFile::new()
             .map_err(|error| Refusal::new("graft-isolation-failed", error.to_string()))?;
         let revision = format!("{object}^{{commit}}");
-        let output = Command::new("git")
+        let output = access
+            .git()
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
@@ -374,8 +463,9 @@ impl ProcessGit {
     }
 
     /// Refuse ancestry questions while a graft file can rewrite the answer.
-    fn require_no_grafts(repository: &Path) -> Result<(), Refusal> {
-        let grafts = Self::absolute_git_path(repository, "--git-common-dir")?.join("info/grafts");
+    fn require_no_grafts(access: Access<'_>, repository: &Path) -> Result<(), Refusal> {
+        let grafts =
+            Self::absolute_git_path_as(access, repository, "--git-common-dir")?.join("info/grafts");
         if Self::path_exists(&grafts)? {
             return Err(Refusal::new(
                 "git-grafts-present",
@@ -404,6 +494,7 @@ impl ProcessGit {
     ///
     /// An object the repository lacks, or one that peels to no commit, is absent from the map.
     fn present_commits<'a>(
+        access: Access<'_>,
         repository: &Path,
         objects: impl IntoIterator<Item = &'a String>,
     ) -> Result<BTreeMap<String, String>, Refusal> {
@@ -420,6 +511,7 @@ impl ProcessGit {
             queries.push_str("^{commit}\n");
         }
         let output = Self::output_with_stdin(
+            access,
             repository,
             ["cat-file", "--batch-check"],
             disabled_grafts.path(),
@@ -448,6 +540,7 @@ impl ProcessGit {
     /// and every one from which Git's walk reaches a child of `head`, in one `rev-list` with
     /// replacement objects and graft ancestry disabled.
     fn commits_containing<'a>(
+        access: Access<'_>,
         repository: &Path,
         head: &str,
         commits: impl IntoIterator<Item = &'a String>,
@@ -473,6 +566,7 @@ impl ProcessGit {
         revisions.push_str(head);
         revisions.push('\n');
         let listing = Self::output_with_stdin(
+            access,
             repository,
             ["rev-list", "--parents", "--stdin"],
             disabled_grafts.path(),
@@ -510,6 +604,7 @@ impl ProcessGit {
     /// Run one Git query fed through its standard input, with replacement objects disabled and
     /// `grafts` as the (empty) graft file.
     fn output_with_stdin<I, S>(
+        access: Access<'_>,
         repository: &Path,
         args: I,
         grafts: &Path,
@@ -519,7 +614,8 @@ impl ProcessGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = Command::new("git")
+        let mut child = access
+            .git()
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
@@ -569,13 +665,14 @@ impl ProcessGit {
     /// commit to the `remote:ref` names advertising it. With `shared`, a remote read since
     /// sharing began is not read again unless a fetch makes that necessary.
     fn observe_recovery(
+        access: Access<'_>,
         shared: Option<&SharedAdvertisements>,
         repository: &Path,
         head: &str,
     ) -> Result<(Vec<String>, AdvertisedTips), Refusal> {
         Self::validate_object_id(head)?;
-        Self::require_no_grafts(repository)?;
-        if !Self::commitish_exists(repository, head)? {
+        Self::require_no_grafts(access, repository)?;
+        if !Self::commitish_exists(access, repository, head)? {
             return Err(Refusal::new(
                 "invalid-recovery-head",
                 format!("{head} is not a commit"),
@@ -583,23 +680,24 @@ impl ProcessGit {
         }
         let mut refs = Vec::new();
         let mut tips = AdvertisedTips::new();
-        for remote in Self::remote_names(repository)? {
-            let mut advertised = Self::advertised_refs(shared, repository, &remote)?;
-            let mut present = Self::present_commits(repository, advertised.values())?;
-            let mut containing = Self::commits_containing(repository, head, present.values())?;
+        for remote in Self::remote_names(access, repository)? {
+            let mut advertised = Self::advertised_refs(access, shared, repository, &remote)?;
+            let mut present = Self::present_commits(access, repository, advertised.values())?;
+            let mut containing =
+                Self::commits_containing(access, repository, head, present.values())?;
             let missing = advertised
                 .iter()
                 .filter(|(_, tip)| !present.contains_key(*tip))
                 .map(|(reference, tip)| (reference.clone(), tip.clone()))
                 .collect::<BTreeMap<_, _>>();
             if containing.is_empty() && !missing.is_empty() {
-                Self::fetch_advertised_refs(repository, &remote, &missing)?;
+                Self::fetch_advertised_refs(access, repository, &remote, &missing)?;
                 // Observation and the fetch are separate protocol transactions. Re-advertise and
                 // only report these final remote facts. A racing update whose object is not
                 // available locally is conservatively ignored.
-                advertised = Self::advertised_refs_fresh(shared, repository, &remote)?;
-                present = Self::present_commits(repository, advertised.values())?;
-                containing = Self::commits_containing(repository, head, present.values())?;
+                advertised = Self::advertised_refs_fresh(access, shared, repository, &remote)?;
+                present = Self::present_commits(access, repository, advertised.values())?;
+                containing = Self::commits_containing(access, repository, head, present.values())?;
             }
             for (reference, tip) in advertised {
                 let Some(commit) = present.get(&tip) else {
@@ -746,7 +844,12 @@ impl ProcessGit {
         for commits in carriers.values() {
             let mut reaching = BTreeSet::new();
             for commit in commits {
-                reaching.extend(Self::commits_containing(repository, commit, tips.keys())?);
+                reaching.extend(Self::commits_containing(
+                    Access::User,
+                    repository,
+                    commit,
+                    tips.keys(),
+                )?);
             }
             qualified = Some(match qualified {
                 None => reaching,
@@ -767,6 +870,7 @@ impl ProcessGit {
         let mut input = commits.join("\n");
         input.push('\n');
         let listed = Self::output_with_stdin(
+            Access::User,
             repository,
             [
                 "diff-tree",
@@ -813,6 +917,7 @@ impl ProcessGit {
             input.push('\n');
         }
         let listed = Self::output_with_stdin(
+            Access::User,
             repository,
             [
                 "--literal-pathspecs",
@@ -959,8 +1064,17 @@ impl ProcessGit {
     }
 
     fn absolute_git_path(repository: &Path, argument: &str) -> Result<PathBuf, Refusal> {
+        Self::absolute_git_path_as(Access::User, repository, argument)
+    }
+
+    fn absolute_git_path_as(
+        access: Access<'_>,
+        repository: &Path,
+        argument: &str,
+    ) -> Result<PathBuf, Refusal> {
         let path = PathBuf::from(
-            Self::output(
+            Self::output_as(
+                access,
                 repository,
                 ["rev-parse", "--path-format=absolute", argument],
             )?
@@ -1236,7 +1350,8 @@ impl GitPort for ProcessGit {
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {
-        Self::observe_recovery(Some(&self.shared), repository, head).map(|(refs, _)| refs)
+        Self::observe_recovery(Access::User, Some(&self.shared), repository, head)
+            .map(|(refs, _)| refs)
     }
 
     fn begin_shared_observation(&self) {
@@ -1258,7 +1373,7 @@ impl GitPort for ProcessGit {
         repository: &Path,
         commits: &[String],
     ) -> Result<Vec<String>, Refusal> {
-        if Self::remote_names(repository)?.is_empty() {
+        if Self::remote_names(Access::User, repository)?.is_empty() {
             return Err(Refusal::new(
                 "no-remote-configured",
                 format!("{} has no configured remote", repository.display()),
@@ -1271,7 +1386,7 @@ impl GitPort for ProcessGit {
         // here: it refreshes every remote's advertisement and confirms the tips it reports.
         let mut anchor = None;
         for commit in commits {
-            if Self::commitish_exists(repository, commit)? {
+            if Self::commitish_exists(Access::User, repository, commit)? {
                 anchor = Some(commit);
                 break;
             }
@@ -1279,12 +1394,19 @@ impl GitPort for ProcessGit {
         let Some(anchor) = anchor else {
             return Ok(commits.to_vec());
         };
-        let (_, tips) = Self::observe_recovery(Some(&self.shared), repository, anchor)?;
-        let tip_commits = Self::present_commits(repository, tips.keys())?;
+        let (_, tips) =
+            Self::observe_recovery(Access::User, Some(&self.shared), repository, anchor)?;
+        let tip_commits = Self::present_commits(Access::User, repository, tips.keys())?;
         let mut missing = Vec::new();
         for commit in commits {
-            let held = Self::commitish_exists(repository, commit)?
-                && !Self::commits_containing(repository, commit, tip_commits.values())?.is_empty();
+            let held = Self::commitish_exists(Access::User, repository, commit)?
+                && !Self::commits_containing(
+                    Access::User,
+                    repository,
+                    commit,
+                    tip_commits.values(),
+                )?
+                .is_empty();
             if !held {
                 missing.push(commit.clone());
             }
@@ -1297,7 +1419,8 @@ impl GitPort for ProcessGit {
         repository: &Path,
         head: &str,
     ) -> Result<RecoveryEvidence, Refusal> {
-        let (refs, tips) = Self::observe_recovery(Some(&self.shared), repository, head)?;
+        let (refs, tips) =
+            Self::observe_recovery(Access::User, Some(&self.shared), repository, head)?;
         if !refs.is_empty() {
             return Ok(RecoveryEvidence::ancestor(refs));
         }
@@ -1310,8 +1433,8 @@ impl GitPort for ProcessGit {
         head: &str,
     ) -> Result<Option<Vec<String>>, Refusal> {
         Self::validate_object_id(head)?;
-        Self::require_no_grafts(repository)?;
-        if !Self::commitish_exists(repository, head)? {
+        Self::require_no_grafts(Access::User, repository)?;
+        if !Self::commitish_exists(Access::User, repository, head)? {
             return Ok(None);
         }
         let mut refs = Self::containment_output(
@@ -2486,9 +2609,12 @@ mod tests {
         let blob = run(&repository, &["rev-parse", "HEAD:tracked"]);
         let unknown = "0000000000000000000000000000000000000001".to_owned();
 
-        let present =
-            ProcessGit::present_commits(&repository, [&head, &tag, &blob, &unknown, &head])
-                .unwrap();
+        let present = ProcessGit::present_commits(
+            Access::User,
+            &repository,
+            [&head, &tag, &blob, &unknown, &head],
+        )
+        .unwrap();
 
         assert_eq!(
             present,
@@ -2513,7 +2639,11 @@ mod tests {
             let unknown = unknown.clone();
             std::thread::spawn(move || {
                 let objects = std::iter::once(&head).chain(unknown.iter());
-                let _ = sender.send(ProcessGit::present_commits(&repository, objects));
+                let _ = sender.send(ProcessGit::present_commits(
+                    Access::User,
+                    &repository,
+                    objects,
+                ));
             })
         };
 
@@ -2534,13 +2664,17 @@ mod tests {
         let feature = feature_head(&repository);
         let first = run(&repository, &["rev-parse", "feature~1"]);
 
-        let containing =
-            ProcessGit::commits_containing(&repository, &first, [&base, &main, &feature, &first])
-                .unwrap();
+        let containing = ProcessGit::commits_containing(
+            Access::User,
+            &repository,
+            &first,
+            [&base, &main, &feature, &first],
+        )
+        .unwrap();
 
         assert_eq!(containing, BTreeSet::from([feature.clone(), first]));
         assert!(
-            ProcessGit::commits_containing(&repository, &main, [&base, &feature])
+            ProcessGit::commits_containing(Access::User, &repository, &main, [&base, &feature])
                 .unwrap()
                 .is_empty()
         );
@@ -2617,7 +2751,7 @@ mod tests {
             port.recovery_refs(&repository, &head).unwrap(),
             vec!["origin:refs/heads/main"]
         );
-        assert!(ProcessGit::commitish_exists(&repository, &descendant).unwrap());
+        assert!(ProcessGit::commitish_exists(Access::User, &repository, &descendant).unwrap());
         run(
             &publisher,
             &["push", "origin", "HEAD:refs/heads/after-fetch"],
@@ -2654,7 +2788,7 @@ mod tests {
         std::fs::write(&grafts, format!("{remote_tip} {local_head}\n")).unwrap();
 
         assert!(
-            ProcessGit::commits_containing(&repository, &local_head, [&remote_tip])
+            ProcessGit::commits_containing(Access::User, &repository, &local_head, [&remote_tip])
                 .unwrap()
                 .is_empty(),
             "proof subprocess unexpectedly honored repository grafts"
@@ -2784,7 +2918,7 @@ mod tests {
             &publisher,
             &[OsStr::new("push"), OsStr::new("origin"), OsStr::new("main")],
         );
-        assert!(!ProcessGit::commitish_exists(&repository, &remote_tip).unwrap());
+        assert!(!ProcessGit::commitish_exists(Access::User, &repository, &remote_tip).unwrap());
 
         assert_eq!(
             ProcessGit::default()
@@ -2792,7 +2926,7 @@ mod tests {
                 .unwrap(),
             vec!["origin:refs/heads/main"]
         );
-        assert!(ProcessGit::commitish_exists(&repository, &remote_tip).unwrap());
+        assert!(ProcessGit::commitish_exists(Access::User, &repository, &remote_tip).unwrap());
     }
 
     fn run(repository: &Path, args: &[&str]) -> String {

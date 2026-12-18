@@ -12,9 +12,14 @@
 //! removal proof uses, anchored at each commit a ref or HEAD names: each remote's advertisement
 //! is read afresh once per image, and again only after objects were fetched from it into the
 //! scratch repository, which happens only when no advertised tip present there holds the commit.
+//!
+//! Every Git command here runs for nobody ([`Access::Nobody`]): without the user's global or
+//! system configuration, credential helpers, password programs, `.netrc` or ssh keys, and
+//! without a prompt. An image's remote is a URL read out of an archive; it is never handed an
+//! account's credentials, and one that cannot be read without them leaves the image not held.
 
 use super::{Kind, Record, below, fingerprint, hash_reader, lossy, read_image, run};
-use crate::{ProcessGit, SharedAdvertisements};
+use crate::{Access, ProcessGit, SharedAdvertisements};
 use b10x_worktree_domain::{
     ArchiveManifest, NestedGap, NestedObservation, NestedRepositoryImage, archive_image_file,
     nested_git_bookkeeping, remote_is_relative_path,
@@ -220,6 +225,8 @@ struct Repository {
     image_config: PathBuf,
     /// An empty graft file for every query.
     grafts: PathBuf,
+    /// An empty directory, the home directory of every Git command run here.
+    home: PathBuf,
 }
 
 impl Repository {
@@ -230,9 +237,11 @@ impl Repository {
             root: scratch.join("repository"),
             image_config: scratch.join("image-config"),
             grafts: scratch.join("no-grafts"),
+            home: scratch.join("home"),
         };
         let git_directory = repository.root.join(".git");
         let prepared = std::fs::create_dir_all(&git_directory)
+            .and_then(|()| std::fs::create_dir(&repository.home))
             .and_then(|()| std::fs::write(&repository.grafts, b""));
         prepared.map_err(|error| unreadable(format!("no scratch repository: {error}")))?;
         let mut dot_git = root.to_vec();
@@ -256,15 +265,27 @@ impl Repository {
                 }
             }
         }
-        let config = if sha256 {
+        let format = if sha256 {
             "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectformat \
              = sha256\n"
         } else {
             "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
         };
+        // Without a user name Git would answer a Negotiate challenge with the session's own
+        // ticket; this turns that off.
+        let config = format!("{format}[http]\n\temptyAuth = false\n");
         std::fs::write(git_directory.join("config"), config)
             .map_err(|error| unreadable(format!("no scratch repository: {error}")))?;
         Ok(repository)
+    }
+
+    /// A `git` command run for nobody: see [`Access::Nobody`].
+    fn git(&self) -> Command {
+        self.access().git()
+    }
+
+    fn access(&self) -> Access<'_> {
+        Access::Nobody { home: &self.home }
     }
 
     /// Settings of the image's own configuration whose key matches `pattern`, read as data: no
@@ -277,7 +298,8 @@ impl Repository {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("its .git/config: {error}")),
         }
-        let output = Command::new("git")
+        let output = self
+            .git()
             .args(["config", "--file"])
             .arg(&self.image_config)
             .args(["--null", "--get-regexp", pattern])
@@ -338,7 +360,7 @@ impl Repository {
         let config = self.root.join(".git/config");
         for (key, url) in urls {
             run(
-                Command::new("git")
+                self.git()
                     .args(["config", "--file"])
                     .arg(&config)
                     .args(["--add", &key, &url]),
@@ -371,7 +393,7 @@ impl Repository {
     /// One Git query in the scratch repository, with replacement objects and grafts disabled.
     fn query(&self, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
         run(
-            Command::new("git")
+            self.git()
                 .arg("--no-replace-objects")
                 .arg("-C")
                 .arg(&self.root)
@@ -534,7 +556,8 @@ impl Repository {
             return Ok(digests);
         }
         let failed = |error: std::io::Error| format!("git cat-file --batch: {error}");
-        let mut child = Command::new("git")
+        let mut child = self
+            .git()
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(&self.root)
@@ -628,20 +651,26 @@ impl Repository {
     ///
     /// Each commit no advertised tip is itself gets the removal proof's own observation,
     /// which fetches the advertised refs when none present holds it. Within this one image a
-    /// remote's advertisement is read once, and again only after such a fetch.
+    /// remote's advertisement is read once, and again only after such a fetch. A remote that
+    /// does not answer nobody is [`NestedGap::RemoteUnavailable`].
     fn require_on_remote(
         &self,
         head: &str,
         objects: &BTreeMap<String, (String, Vec<String>)>,
     ) -> Result<(), NestedGap> {
-        let unavailable = |refusal: b10x_worktree_domain::Refusal| {
-            NestedGap::RemoteUnavailable(refusal.to_string())
+        let unavailable = |refusal: b10x_worktree_domain::Refusal| match refusal.code.as_str() {
+            "remote-advertisement-failed" | "remote-refresh-failed" => {
+                NestedGap::RemoteUnavailable(refusal.to_string())
+            }
+            _ => unreadable(refusal.to_string()),
         };
+        let access = self.access();
         let shared = SharedAdvertisements::new(Some(BTreeMap::new()));
         let (holding_head, mut tips) =
-            ProcessGit::observe_recovery(Some(&shared), &self.root, head).map_err(unavailable)?;
+            ProcessGit::observe_recovery(access, Some(&shared), &self.root, head)
+                .map_err(unavailable)?;
         let advertised_commits = |tips: &crate::AdvertisedTips| {
-            ProcessGit::present_commits(&self.root, tips.keys())
+            ProcessGit::present_commits(access, &self.root, tips.keys())
                 .map(|present| present.into_values().collect::<BTreeSet<_>>())
                 .map_err(unavailable)
         };
@@ -659,7 +688,7 @@ impl Repository {
                 continue;
             }
             let (holding, observed) =
-                ProcessGit::observe_recovery(Some(&shared), &self.root, object)
+                ProcessGit::observe_recovery(access, Some(&shared), &self.root, object)
                     .map_err(unavailable)?;
             if !holding.is_empty() {
                 on_remote.insert(object.as_str());
