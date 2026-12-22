@@ -4,6 +4,7 @@
 
 - `worktree create` in a repository with no commit names the missing commit and the command
   that makes one (`repository-without-commit`). It gave Git's own `ambiguous argument 'HEAD'`.
+- Removed `b10x.docs.yaml` and `changes/`, which nothing read.
 
 ## 0.24.2 — 2026-12-18
 
