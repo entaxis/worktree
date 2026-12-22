@@ -452,3 +452,19 @@ fn adopt_takes_a_removed_id_and_names_the_record_holding_a_live_one() {
     assert!(message.contains(&format!("record {ID}")), "{message}");
     assert!(message.contains(legacy.to_str().unwrap()), "{message}");
 }
+
+/// A repository with no commit has nothing to start a tree from: `create`
+/// names the missing commit and the command that makes it.
+#[test]
+fn create_in_a_repository_without_a_commit_names_the_command_that_makes_one() {
+    let fixture = Fixture::new();
+    let fresh = fixture.alpha.with_file_name("fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    git(&fresh, &["init", "-b", "main"]);
+    let refusal = fixture.refused_create(&fresh);
+    assert_eq!(refusal["code"], "repository-without-commit", "{refusal}");
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains("git commit --allow-empty"), "{message}");
+    git(&fresh, &["commit", "--allow-empty", "-m", "first"]);
+    fixture.create(&fresh, "after the first commit");
+}

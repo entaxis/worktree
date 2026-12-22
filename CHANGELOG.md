@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `worktree create` in a repository with no commit names the missing commit and the command
+  that makes one (`repository-without-commit`). It gave Git's own `ambiguous argument 'HEAD'`.
+
 ## 0.24.2 — 2026-12-18
 
 - `worktree prune-archives` finds an archive that images a nested repository `Removable`

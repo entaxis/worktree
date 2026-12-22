@@ -1247,7 +1247,18 @@ impl GitPort for ProcessGit {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| Refusal::new("invalid-repository-name", root.display().to_string()))?
             .to_owned();
-        let head = Self::output(&root, ["rev-parse", "HEAD"])?
+        let head = Self::output(&root, ["rev-parse", "HEAD"])
+            .map_err(|error| {
+                Refusal::new(
+                    "repository-without-commit",
+                    format!(
+                        "HEAD of {} names no commit to start from; `git commit --allow-empty` \
+                         there makes a first one ({})",
+                        root.display(),
+                        error.message
+                    ),
+                )
+            })?
             .trim()
             .to_owned();
         Ok(RepositorySnapshot { root, name, head })
