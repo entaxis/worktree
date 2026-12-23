@@ -81,6 +81,7 @@ const CASES: &[(&str, fn())] = &[
     ("one_directory_is_open_at_any_depth", one_directory),
     ("a_patch_goes_to_a_file", patch_to_a_file),
     ("a_tree_has_a_largest_size", tree_size),
+    ("the_keep_files_of_a_tree_have_a_bound", keep_files),
     (
         "a_link_in_the_place_of_a_directory_is_not_followed",
         swapped,
@@ -2032,6 +2033,28 @@ fn patch_to_a_file() {
     std::fs::write(world.tree("a").join("large"), &text).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
     assert!(world.patch("a").len() > text.len());
+}
+
+/// The service reads the keep files of a tree up to 64 KiB together.
+fn keep_files() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let refused = refusal("finish", "a", "worktreekeep-too-large");
+    let root = world.tree("a").join(".worktreekeep");
+    std::fs::write(&root, "#".repeat(64 * 1024 + 1)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(caller.answer(&finish("a")), refused);
+        assert_eq!(caller.state(&look("a")), "made");
+    }
+    std::fs::write(&root, "#".repeat(64 * 1024)).unwrap();
+    let below = world.tree("a").join("below");
+    std::fs::create_dir(&below).unwrap();
+    std::fs::write(below.join(".worktreekeep"), "#").unwrap();
+    assert_eq!(caller.answer(&finish("a")), refused);
+    std::fs::remove_dir_all(&below).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
 }
 
 fn tree_size() {

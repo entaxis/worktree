@@ -323,6 +323,8 @@ pub enum OrderRefusal {
     ArchivesSetAside,
     /// A file of the tree that Git reads is a link, a pipe or anything else but a file.
     FileNotRegular,
+    /// The keep files of the tree hold more together than the service reads.
+    WorktreekeepTooLarge,
     /// The tree was retired without an order.
     TreeGone,
     /// Nothing a tree can start from was left by an order of the id in `from`.

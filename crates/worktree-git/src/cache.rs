@@ -17,9 +17,9 @@
 //! [`KeepSnapshot`]: a kept path is never build layout.
 
 use crate::beneath::open_file;
-use crate::process::Paths;
+use crate::process::{self, Paths};
 use crate::tree::ManagedTree;
-use b10x_worktree::without_answer;
+use b10x_worktree::{WORKTREEKEEP_TOO_LARGE, without_answer};
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CACHEDIR_TAG_SIGNATURE, CARGO_MANIFEST, CARGO_PROFILE_DEPS,
     CARGO_PROFILE_MARKER, CARGO_TARGET_METADATA, CARGO_TARGET_TMP, CARGO_UNIT_BUILD,
@@ -79,6 +79,9 @@ enum Observed {
 /// The file Git reads ignore patterns from, in every directory.
 const GITIGNORE: &str = ".gitignore";
 
+/// The most bytes the keep files of a tree may hold together where this process serves orders.
+const KEEP_FILES_LIMIT: u64 = 64 * 1024;
+
 /// The bytes of each keep file, by its path relative to the tree root (`.worktreekeep` for the
 /// root's, `<dir>/.worktreekeep` for a nested one).
 type KeepFiles = BTreeMap<PathBuf, Vec<u8>>;
@@ -99,10 +102,13 @@ pub(crate) struct KeepSnapshot {
 
 impl KeepSnapshot {
     /// Read the keep files and what they keep. Only a failing Git refuses, and a tree with more
-    /// paths than this process has [room](Paths) for.
+    /// paths than this process has [room](Paths) for or with keep files above its
+    /// [limit](keep_files_limit).
     pub(crate) fn read(tree: &ManagedTree) -> Result<Self, Refusal> {
         Ok(match keep_files(tree.path(), None) {
-            Err(refusal) if without_answer(&refusal) => return Err(refusal),
+            Err(refusal) if without_answer(&refusal) || refusal.code == WORKTREEKEEP_TOO_LARGE => {
+                return Err(refusal);
+            }
             Err(invalid) => Self {
                 contents: KeepFiles::new(),
                 invalid: Some(invalid),
@@ -170,7 +176,7 @@ impl KeepSnapshot {
     /// What a path's being kept depends on the patterns of those files and the path alone, so
     /// unchanged keep files keep exactly what they kept.
     pub(crate) fn unchanged(&self, worktree: &Path, relative: &Path) -> bool {
-        match keep_files_above(worktree, relative) {
+        match keep_files_above(worktree, relative, &mut keep_files_limit()) {
             Ok(now) => {
                 let then: KeepFiles = self
                     .contents
@@ -564,10 +570,12 @@ fn device(_metadata: &std::fs::Metadata) -> Option<u64> {
 /// below it. The walk follows no symbolic link and enters neither a `.git` entry nor a
 /// repository, whose files are not this tree's. A symbolic link, directory or unreadable file in
 /// a keep file's place refuses as `keep-file-invalid` naming it. The walk is refused where this
-/// process has no [room](Paths) left for the paths.
+/// process has no [room](Paths) left for the paths, or where the files hold more together than its
+/// [limit](keep_files_limit).
 fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusal> {
     let start = scope.unwrap_or(Path::new(""));
-    let mut files = keep_files_above(worktree, start)?;
+    let mut left = keep_files_limit();
+    let mut files = keep_files_above(worktree, start, &mut left)?;
     let mut paths = Paths::of_this_process();
     let mut pending = vec![(start.to_path_buf(), Place::at(worktree.join(start)))];
     while let Some((directory, place)) = pending.pop() {
@@ -580,7 +588,8 @@ fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusa
             continue;
         }
         let relative = directory.join(KEEP_FILE);
-        if let Some(bytes) = keep_file(&place.address.join(KEEP_FILE), &worktree.join(&relative))? {
+        let named = worktree.join(&relative);
+        if let Some(bytes) = keep_file(&place.address.join(KEEP_FILE), &named, &mut left)? {
             files.insert(relative, bytes);
         }
         let Ok(entries) = std::fs::read_dir(&place.address) else {
@@ -598,11 +607,25 @@ fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusa
     Ok(files)
 }
 
-/// The keep files of the proper ancestor directories of `relative`, the tree root included.
-fn keep_files_above(worktree: &Path, relative: &Path) -> Result<KeepFiles, Refusal> {
+/// How many bytes the keep files of a tree may hold together in this process.
+fn keep_files_limit() -> u64 {
+    if process::serves_orders() {
+        KEEP_FILES_LIMIT
+    } else {
+        u64::MAX
+    }
+}
+
+/// The keep files of the proper ancestor directories of `relative`, the tree root included. `left`
+/// is how many bytes they may hold together, less what they hold when they are read.
+fn keep_files_above(
+    worktree: &Path,
+    relative: &Path,
+    left: &mut u64,
+) -> Result<KeepFiles, Refusal> {
     let mut files = KeepFiles::new();
     for directory in relative.ancestors().skip(1) {
-        collect_keep_file(worktree, directory, &mut files)?;
+        collect_keep_file(worktree, directory, left, &mut files)?;
     }
     Ok(files)
 }
@@ -611,11 +634,12 @@ fn keep_files_above(worktree: &Path, relative: &Path) -> Result<KeepFiles, Refus
 fn collect_keep_file(
     worktree: &Path,
     directory: &Path,
+    left: &mut u64,
     files: &mut KeepFiles,
 ) -> Result<(), Refusal> {
     let relative = directory.join(KEEP_FILE);
     let path = worktree.join(&relative);
-    if let Some(bytes) = keep_file(&path, &path)? {
+    if let Some(bytes) = keep_file(&path, &path, left)? {
         files.insert(relative, bytes);
     }
     Ok(())
@@ -626,7 +650,9 @@ fn collect_keep_file(
 /// that cannot be read refuses as `keep-file-invalid`. A place too deep for `path` to name
 /// (`ENAMETOOLONG`) holds no keep file this lookup can read and is no invalid one: the walk
 /// before a deletion ([`Guard::holds_protected`]) retains whatever it cannot reach either.
-fn keep_file(path: &Path, named: &Path) -> Result<Option<Vec<u8>>, Refusal> {
+/// No more than `left` bytes and one are read, whatever length the file had before it was opened,
+/// and one with more than `left` refuses as [`WORKTREEKEEP_TOO_LARGE`].
+fn keep_file(path: &Path, named: &Path, left: &mut u64) -> Result<Option<Vec<u8>>, Refusal> {
     let invalid = |reason: &dyn std::fmt::Display| {
         Refusal::new(
             "keep-file-invalid",
@@ -647,8 +673,17 @@ fn keep_file(path: &Path, named: &Path) -> Result<Option<Vec<u8>>, Refusal> {
         Ok(_) => {
             let mut bytes = Vec::new();
             open_file(path)
-                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .and_then(|file| file.take(left.saturating_add(1)).read_to_end(&mut bytes))
                 .map_err(|error| invalid(&format_args!("cannot be read: {error}")))?;
+            *left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                Refusal::new(
+                    WORKTREEKEEP_TOO_LARGE,
+                    format!(
+                        "{}: with this one the keep files hold more than {KEEP_FILES_LIMIT} bytes",
+                        named.display()
+                    ),
+                )
+            })?;
             Ok(Some(bytes))
         }
     }
@@ -2221,7 +2256,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let deep: PathBuf = std::iter::repeat_n("d", 3000).collect();
         assert_eq!(
-            keep_files_above(root.path(), &deep.join("leaf")).map_err(|refusal| refusal.code),
+            keep_files_above(root.path(), &deep.join("leaf"), &mut keep_files_limit())
+                .map_err(|refusal| refusal.code),
             Ok(KeepFiles::new())
         );
     }

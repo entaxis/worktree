@@ -46,6 +46,8 @@ pub const ARCHIVES_SET_ASIDE: &str = "archives-set-aside";
 pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
 pub const FILE_NOT_REGULAR: &str = "file-not-regular";
+/// Refusal code of a tree whose keep files hold more together than a service for orders reads.
+pub const WORKTREEKEEP_TOO_LARGE: &str = "worktreekeep-too-large";
 
 /// Whether `refusal` is that of a Git call which ended without an answer of Git, or whose answer
 /// was not read to its end. Such a refusal says nothing about what the call asked.
