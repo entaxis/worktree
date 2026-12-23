@@ -9,7 +9,7 @@ use b10x_worktree_domain::{
 };
 use b10x_worktree_domain::{
     CacheClassification, CreatePlan, DiscoveredWorktree, RecoveryEvidence, RecoveryKind, Refusal,
-    RepositorySnapshot, WorktreeSnapshot,
+    RepositorySnapshot, WorktreeId, WorktreeSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 mod archive;
 mod cache;
+mod creation;
 mod hidden;
 mod inspection;
 #[cfg(unix)]
@@ -94,6 +95,7 @@ impl Access<'_> {
 #[derive(Debug, Default, Clone)]
 pub struct ProcessGit {
     shared: Arc<SharedAdvertisements>,
+    creation_locks: Option<PathBuf>,
 }
 
 impl ProcessGit {
@@ -1321,38 +1323,19 @@ impl GitPort for ProcessGit {
     }
 
     fn create_detached(&self, plan: &CreatePlan) -> Result<(), Refusal> {
-        match std::fs::symlink_metadata(&plan.path) {
-            Ok(_) => {
-                return Err(Refusal::new(
-                    "worktree-path-exists",
-                    plan.path.display().to_string(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Refusal::new(
-                    "worktree-path-inspection-failed",
-                    format!("{}: {error}", plan.path.display()),
-                ));
-            }
-        }
-        Self::require_canonical_future_path(&plan.path)?;
-        if let Some(parent) = plan.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                Refusal::new("create-worktree-parent-failed", error.to_string())
-            })?;
-        }
-        Self::require_canonical_future_path(&plan.path)?;
-        Self::status(
-            &plan.repository_root,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("--detach"),
-                plan.path.as_os_str(),
-                OsStr::new(plan.base.as_str()),
-            ],
-        )
+        self.create_new(plan)
+    }
+
+    fn resume_detached(&self, plan: &CreatePlan) -> Result<(), Refusal> {
+        self.resume_creation(plan)
+    }
+
+    fn creation_running(&self, id: &WorktreeId) -> Result<bool, Refusal> {
+        self.creation_runs(id)
+    }
+
+    fn is_on(&self, repository: &Path, commit: &str, branch: &str) -> Result<bool, Refusal> {
+        Self::commit_is_on(repository, commit, branch)
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {

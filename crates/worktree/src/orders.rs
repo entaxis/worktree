@@ -1,0 +1,422 @@
+//! The orders of a program: make a tree, look what became of it, finish it.
+//!
+//! The id of an order is its key. [`OrderDesk`] saves an order before it acts, answers a known one
+//! with its first answer, and takes up one that a kill interrupted. `docs/orders.md` lists every
+//! state a kill can leave.
+
+use crate::{
+    CREATION_RUNNING, Clock, FinishOptions, GitPort, RegistryPort, WorktreeManager,
+    require_canonical_policy,
+};
+use b10x_worktree_domain::{
+    CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
+    OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, WorkspacePolicy, WorktreeRecord,
+};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// Durable orders. Every method that returns has written what it says.
+pub trait OrderPort: Send + Sync {
+    /// Save `order` unless its id is known, and return what is saved under the id.
+    fn save_order(&self, order: &OrderRecord) -> Result<OrderRecord, Refusal>;
+    /// The order saved under `id`.
+    fn find_order(&self, id: &OrderName) -> Result<Option<OrderRecord>, Refusal>;
+    /// Record where the tree of an unanswered `make` stands.
+    fn record_made(&self, id: &OrderName, path: &Path) -> Result<(), Refusal>;
+    /// Record the refusal that ends an unanswered `make` for good.
+    fn record_make_refused(&self, id: &OrderName, refusal: OrderRefusal) -> Result<(), Refusal>;
+    /// Save when a `finish` was ordered, or with `None` that it was refused.
+    fn save_finish(&self, id: &OrderName, now: Option<i64>) -> Result<(), Refusal>;
+    /// Record the commit the tree was finished at.
+    fn record_finished(&self, id: &OrderName, head: &str) -> Result<(), Refusal>;
+}
+
+/// Carries out orders for the trees of one repository.
+pub struct OrderDesk<G, R, C> {
+    manager: WorktreeManager<G, R, C>,
+    policy: WorkspacePolicy,
+    repository: PathBuf,
+    base: GitRevision,
+    running: Mutex<BTreeSet<OrderName>>,
+    report: fn(&OrderName, OrderRefusal, &Refusal),
+}
+
+/// The one turn at an id. Dropping it ends the turn.
+struct Turn<'a> {
+    running: &'a Mutex<BTreeSet<OrderName>>,
+    id: OrderName,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Why an order did not end with its answer.
+enum Stop {
+    /// A Git process of an earlier run still works on it.
+    Running,
+    /// It is refused, for the operator's eyes with a reason.
+    Refused(OrderRefusal, Refusal),
+}
+
+impl Stop {
+    fn failed(refusal: Refusal) -> Self {
+        Self::Refused(OrderRefusal::ServiceFailed, refusal)
+    }
+
+    fn not_made(refusal: Refusal) -> Self {
+        if refusal.code == CREATION_RUNNING {
+            Self::Running
+        } else {
+            Self::Refused(OrderRefusal::TreeNotMade, refusal)
+        }
+    }
+
+    fn because(refusal: OrderRefusal, code: &str, message: &str) -> Self {
+        Self::Refused(refusal, Refusal::new(code, message))
+    }
+}
+
+impl<G, R, C> OrderDesk<G, R, C>
+where
+    G: GitPort,
+    R: RegistryPort + OrderPort,
+    C: Clock,
+{
+    /// A desk for the repository at `repository`, whose trees start from commits on `base`.
+    ///
+    /// `report` gets the reason behind a refusal, which the answer does not carry.
+    pub fn new(
+        manager: WorktreeManager<G, R, C>,
+        policy: WorkspacePolicy,
+        repository: &Path,
+        base: GitRevision,
+        report: fn(&OrderName, OrderRefusal, &Refusal),
+    ) -> Result<Self, Refusal> {
+        require_canonical_policy(&policy)?;
+        let repository = manager.git.repository_snapshot(repository)?.root;
+        manager.git.resolve_revision(&repository, base.as_str())?;
+        Ok(Self {
+            manager,
+            policy,
+            repository,
+            base,
+            running: Mutex::new(BTreeSet::new()),
+            report,
+        })
+    }
+
+    /// Carry `order` out, or say what became of it.
+    pub fn answer(&self, order: Order) -> OrderAnswer {
+        let (kind, id) = match &order {
+            Order::Make(make) => (OrderKind::Make, make.id.clone()),
+            Order::Look(id) => (OrderKind::Look, id.clone()),
+            Order::Finish(id) => (OrderKind::Finish, id.clone()),
+        };
+        let answered = match order {
+            Order::Make(make) => self.make(make),
+            Order::Look(id) => self.look(&id),
+            Order::Finish(id) => self.finish(&id),
+        };
+        answered.unwrap_or_else(|stop| match stop {
+            Stop::Running => self.running_answer(kind, &id),
+            Stop::Refused(refusal, reason) => {
+                (self.report)(&id, refusal, &reason);
+                OrderAnswer::refused(Some(kind), Some(&id), refusal)
+            }
+        })
+    }
+
+    fn running_answer(&self, kind: OrderKind, id: &OrderName) -> OrderAnswer {
+        match self.manager.registry.find_order(id) {
+            Ok(Some(saved)) => OrderAnswer::of(kind, &saved, OrderState::Running),
+            _ => OrderAnswer::refused(Some(kind), Some(id), OrderRefusal::ServiceFailed),
+        }
+    }
+
+    fn turn(&self, id: &OrderName) -> Result<Turn<'_>, Stop> {
+        let taken = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+        if !taken {
+            return Err(Stop::Running);
+        }
+        Ok(Turn {
+            running: &self.running,
+            id: id.clone(),
+        })
+    }
+
+    fn is_running(&self, id: &OrderName) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+
+    /// The order saved under `id` for this repository.
+    fn saved(&self, id: &OrderName) -> Result<OrderRecord, Stop> {
+        self.manager
+            .registry
+            .find_order(id)
+            .map_err(Stop::failed)?
+            .filter(|saved| saved.repository_root == self.repository)
+            .ok_or_else(|| {
+                Stop::because(
+                    OrderRefusal::IdUnknown,
+                    "order-unknown",
+                    "no order of this id was saved for the repository",
+                )
+            })
+    }
+
+    /// The registry's record of the tree `saved` made. A record of the same id that somebody
+    /// else made has another owner or another creation time.
+    fn own_record(&self, saved: &OrderRecord) -> Result<Option<WorktreeRecord>, Stop> {
+        Ok(self
+            .manager
+            .registry
+            .find_by_id(saved.id.as_str())
+            .map_err(Stop::failed)?
+            .filter(|record| {
+                record.owner == ORDER_OWNER
+                    && record.created_at == saved.saved_at
+                    && record.repository_root == saved.repository_root
+                    && record.purpose == saved.purpose.as_str()
+            }))
+    }
+
+    fn make(&self, order: MakeOrder) -> Result<OrderAnswer, Stop> {
+        let wanted = OrderRecord::new(order, self.repository.clone(), self.manager.clock.now());
+        let id = &wanted.id;
+        let registry = &self.manager.registry;
+        let saved = registry.save_order(&wanted).map_err(Stop::failed)?;
+        if saved.repository_root != wanted.repository_root {
+            return Err(Stop::because(
+                OrderRefusal::IdTaken,
+                "order-of-another-repository",
+                "the id was saved for another repository",
+            ));
+        }
+        if saved.purpose != wanted.purpose || saved.commit != wanted.commit {
+            return Err(Stop::because(
+                OrderRefusal::IdHasOtherContent,
+                "order-content-differs",
+                "the id was saved with another purpose or commit",
+            ));
+        }
+        if let Some(answer) = saved.make_answer() {
+            return Ok(answer);
+        }
+        let _turn = self.turn(id)?;
+        // Another connection may have ended the order since it was read.
+        let mut saved = self.saved(id)?;
+        if let Some(answer) = saved.make_answer() {
+            return Ok(answer);
+        }
+        match self.carry_out(&saved) {
+            Ok(path) => {
+                registry.record_made(id, &path).map_err(Stop::failed)?;
+                saved.path = Some(path);
+                Ok(OrderAnswer::of(OrderKind::Make, &saved, OrderState::Made))
+            }
+            Err(Stop::Refused(refusal, reason)) if refusal.ends_a_make() => {
+                registry
+                    .record_make_refused(id, refusal)
+                    .map_err(Stop::failed)?;
+                Err(Stop::Refused(refusal, reason))
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// Bring the tree of `saved` to stand, from wherever an earlier try left it.
+    fn carry_out(&self, saved: &OrderRecord) -> Result<PathBuf, Stop> {
+        let commit = GitRevision::new(saved.commit.as_str()).map_err(Stop::failed)?;
+        // An operator may have cleared an interrupted creation; nobody was told of that tree.
+        let standing = self
+            .own_record(saved)?
+            .filter(|record| record.lifecycle != Lifecycle::Removed);
+        if let Some(record) = standing {
+            if matches!(
+                record.lifecycle,
+                Lifecycle::Provisioning | Lifecycle::Failed
+            ) {
+                self.manager
+                    .resume_create(&self.policy, &record, commit)
+                    .map_err(Stop::not_made)?;
+            }
+            return Ok(record.path);
+        }
+        self.require_on_base(saved.commit.as_str())?;
+        let request = CreateRequest {
+            id: saved.id.tree_id(),
+            repository: self.repository.clone(),
+            purpose: saved.purpose.as_str().to_owned(),
+            base: commit,
+            owner: ORDER_OWNER.to_owned(),
+        };
+        let taken = |refusal: Refusal| match refusal.code.as_str() {
+            "worktree-id-registered" | "worktree-path-registered" => {
+                Stop::Refused(OrderRefusal::IdTaken, refusal)
+            }
+            _ => Stop::not_made(refusal),
+        };
+        let mut plan = self
+            .manager
+            .plan_create(&self.policy, request)
+            .map_err(taken)?;
+        // The record's creation time names the order it belongs to.
+        plan.planned_at = saved.saved_at;
+        self.manager.create(&self.policy, &plan).map_err(taken)?;
+        Ok(plan.path)
+    }
+
+    fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
+        let git = &self.manager.git;
+        // A shorter id, a tag or a name would resolve to something else than itself.
+        match git.resolve_revision(&self.repository, commit) {
+            Ok(resolved) if resolved == commit => {}
+            Ok(_) => {
+                return Err(Stop::because(
+                    OrderRefusal::CommitUnknown,
+                    "commit-not-exact",
+                    "the id names no commit by its full id",
+                ));
+            }
+            Err(refusal) if refusal.code == "revision-not-found" => {
+                return Err(Stop::Refused(OrderRefusal::CommitUnknown, refusal));
+            }
+            Err(refusal) => return Err(Stop::failed(refusal)),
+        }
+        let base = git
+            .resolve_revision(&self.repository, self.base.as_str())
+            .map_err(Stop::failed)?;
+        if git
+            .is_on(&self.repository, commit, &base)
+            .map_err(Stop::failed)?
+        {
+            Ok(())
+        } else {
+            Err(Stop::because(
+                OrderRefusal::CommitNotOnBase,
+                "commit-not-on-base",
+                "the commit is not on the base branch",
+            ))
+        }
+    }
+
+    fn look(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+        let saved = self.saved(id)?;
+        let state = self.state(&saved)?;
+        let mut shown = saved;
+        if state == OrderState::Finished && shown.head.is_none() {
+            shown.head = self.own_record(&shown)?.and_then(|record| record.head);
+        }
+        Ok(OrderAnswer::of(OrderKind::Look, &shown, state))
+    }
+
+    fn state(&self, saved: &OrderRecord) -> Result<OrderState, Stop> {
+        if saved.refusal.is_some() {
+            return Ok(OrderState::Refused);
+        }
+        if self.is_running(&saved.id) {
+            return Ok(OrderState::Running);
+        }
+        if saved.path.is_none() {
+            let running = self
+                .manager
+                .git
+                .creation_running(&saved.id.tree_id())
+                .map_err(Stop::failed)?;
+            return Ok(if running {
+                OrderState::Running
+            } else {
+                OrderState::Interrupted
+            });
+        }
+        let lifecycle = self.own_record(saved)?.map(|record| record.lifecycle);
+        Ok(match lifecycle {
+            None | Some(Lifecycle::Removed) => OrderState::Removed,
+            Some(Lifecycle::Finished) => OrderState::Finished,
+            Some(_) if saved.finish_saved_at.is_some() => OrderState::Interrupted,
+            Some(_) => OrderState::Made,
+        })
+    }
+
+    fn finish(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+        if let Some(answer) = self.saved(id)?.finish_answer() {
+            return Ok(answer);
+        }
+        let _turn = self.turn(id)?;
+        let mut saved = self.saved(id)?;
+        if let Some(answer) = saved.finish_answer() {
+            return Ok(answer);
+        }
+        let Some(path) = saved.path.clone() else {
+            return Err(Stop::because(
+                OrderRefusal::TreeNotReady,
+                "order-has-no-tree",
+                "the tree of this id was not made",
+            ));
+        };
+        let head = self.finish_tree(&saved, &path)?;
+        self.manager
+            .registry
+            .record_finished(id, &head)
+            .map_err(Stop::failed)?;
+        saved.head = Some(head);
+        Ok(OrderAnswer::of(
+            OrderKind::Finish,
+            &saved,
+            OrderState::Finished,
+        ))
+    }
+
+    /// Finish the tree at `path` unless it already is, and return the commit it stands at.
+    fn finish_tree(&self, saved: &OrderRecord, path: &Path) -> Result<String, Stop> {
+        let gone = || {
+            Stop::because(
+                OrderRefusal::TreeGone,
+                "tree-of-order-gone",
+                "the registry holds no tree of this order any more",
+            )
+        };
+        let record = self.own_record(saved)?.ok_or_else(gone)?;
+        match record.lifecycle {
+            Lifecycle::Finished => return record.head.ok_or_else(gone),
+            Lifecycle::Removed => return Err(gone()),
+            _ => {}
+        }
+        let registry = &self.manager.registry;
+        registry
+            .save_finish(&saved.id, Some(self.manager.clock.now()))
+            .map_err(Stop::failed)?;
+        let options = FinishOptions {
+            discard_cache: false,
+            archive: true,
+        };
+        match self.manager.finish_with(path, options) {
+            Ok(finished) => finished.evidence.head.ok_or_else(gone),
+            Err(reason) => {
+                registry
+                    .save_finish(&saved.id, None)
+                    .map_err(Stop::failed)?;
+                let refusal = match reason.code.as_str() {
+                    "live-session" => OrderRefusal::TreeInUse,
+                    "worktree-locked" => OrderRefusal::TreeLocked,
+                    _ => OrderRefusal::TreeNotFinished,
+                };
+                Err(Stop::Refused(refusal, reason))
+            }
+        }
+    }
+}

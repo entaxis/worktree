@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod orders;
+
 const REGISTRY_SCHEMA_VERSION: i64 = 3;
 
 /// Persisted collection of activated profiles.

@@ -15,7 +15,12 @@ use b10x_worktree_domain::{
 use std::path::{Path, PathBuf};
 
 mod inspection;
+mod orders;
 pub use inspection::InspectionPort;
+pub use orders::{OrderDesk, OrderPort};
+
+/// Refusal code of a creation a Git process of an earlier call still carries out.
+pub const CREATION_RUNNING: &str = "creation-running";
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {
@@ -51,6 +56,31 @@ pub trait GitPort: Send + Sync {
     ) -> Result<WorktreeSnapshot, Refusal>;
     /// Create a detached linked worktree from a reviewed plan.
     fn create_detached(&self, plan: &CreatePlan) -> Result<(), Refusal>;
+    /// Take up a [`Self::create_detached`] of the same plan that was interrupted at any point.
+    ///
+    /// Refuses as [`CREATION_RUNNING`] while a Git process of the interrupted call still runs.
+    /// The default refuses.
+    fn resume_detached(&self, plan: &CreatePlan) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "resume-unsupported",
+            format!("this Git adapter cannot take up {}", plan.path.display()),
+        ))
+    }
+    /// Whether a Git process of an earlier call still creates the tree of `id`. The default
+    /// knows of none.
+    fn creation_running(&self, _id: &WorktreeId) -> Result<bool, Refusal> {
+        Ok(false)
+    }
+    /// Whether `commit` is the commit `branch` or an ancestor of it. The default refuses.
+    fn is_on(&self, repository: &Path, _commit: &str, _branch: &str) -> Result<bool, Refusal> {
+        Err(Refusal::new(
+            "ancestry-unsupported",
+            format!(
+                "this Git adapter cannot compare commits of {}",
+                repository.display()
+            ),
+        ))
+    }
     /// Refresh advertisements and return exact remote refs containing the commit.
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal>;
     /// Refresh advertisements and return the evidence that the commit's work is recoverable.
@@ -1237,6 +1267,47 @@ where
             },
             seed,
         })
+    }
+
+    /// Take up the creation of `record`, which an interruption left reserved or failed, from
+    /// `base`, the exact commit it was planned with.
+    pub(crate) fn resume_create(
+        &self,
+        policy: &WorkspacePolicy,
+        record: &WorktreeRecord,
+        base: GitRevision,
+    ) -> Result<(), Refusal> {
+        require_canonical_policy(policy)?;
+        require_canonical_child(&policy.worktree_root, &record.path)?;
+        if !matches!(
+            record.lifecycle,
+            Lifecycle::Provisioning | Lifecycle::Failed
+        ) {
+            return Err(Refusal::new(
+                "invalid-provisioning-recovery",
+                "only a reserved or failed creation can be taken up",
+            ));
+        }
+        let plan = CreatePlan {
+            id: record.id.clone(),
+            repository_root: record.repository_root.clone(),
+            path: record.path.clone(),
+            base,
+            purpose: record.purpose.clone(),
+            owner: record.owner.clone(),
+            planned_at: record.created_at,
+        };
+        self.git.resume_detached(&plan)?;
+        let snapshot = self.exact_worktree_snapshot(&plan.repository_root, &plan.path)?;
+        require_unlocked(&snapshot)?;
+        if snapshot.head != plan.base.as_str() {
+            return Err(Refusal::new(
+                "provisioning-head-changed",
+                "provisioned worktree HEAD differs from the planned commit",
+            ));
+        }
+        self.registry
+            .activate(plan.id.as_str(), &snapshot.head, self.clock.now())
     }
 
     /// The checkouts a new tree's target may be seeded from: the repository's primary

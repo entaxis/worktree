@@ -9,12 +9,14 @@ mod build_output;
 mod cache;
 mod inspection;
 mod nested_proof;
+mod order;
 mod seed;
 pub use archive::*;
 pub use build_output::*;
 pub use cache::*;
 pub use inspection::*;
 pub use nested_proof::*;
+pub use order::*;
 pub use seed::*;
 
 /// Configuration and workspace-policy schema version.
