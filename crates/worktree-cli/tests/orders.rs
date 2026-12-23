@@ -22,6 +22,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::Arc;
@@ -73,6 +74,8 @@ const CASES: &[(&str, fn())] = &[
     ("a_service_without_descriptors_goes_on", no_descriptor),
     ("a_handshake_has_ten_seconds", slow_handshake),
     ("handshakes_and_callers_have_their_own_places", places),
+    ("connections_have_a_bound_together", connections),
+    ("a_git_call_without_a_thread_is_refused", no_thread),
     ("a_file_git_would_wait_at_is_refused", no_regular_files),
     ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
     ("one_directory_is_open_at_any_depth", one_directory),
@@ -1781,6 +1784,60 @@ fn places() {
     for caller in &mut callers {
         assert_eq!(caller.state(&look("a")), "id-unknown");
     }
+}
+
+/// A connection counts until its thread has ended, and none ends while its last line for the
+/// operator finds no room.
+fn connections() {
+    const MOST: usize = 64;
+    let world = World::new();
+    let (mut errors, mut operator) = UnixStream::pair().unwrap();
+    errors.set_nonblocking(true).unwrap();
+    for size in [4096, 1] {
+        while let Ok(written) = errors.write(&vec![b'.'; size]) {
+            assert!(written > 0);
+        }
+    }
+    errors.set_nonblocking(false).unwrap();
+    let mut command = world.service("");
+    command.stderr(OwnedFd::from(errors));
+    let service = World::listening(command).unwrap();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+
+    let silent: Vec<TcpStream> = (0..2 * MOST)
+        .map(|_| TcpStream::connect(service.address).unwrap())
+        .collect();
+    // A handshake would keep it open for ten seconds.
+    let mut last = silent.last().unwrap();
+    last.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let left_open = last
+        .read(&mut [0; 1])
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+    assert!(!left_open, "it was given a place");
+    if let Ok(threads) = std::fs::read_dir(format!("/proc/{}/task", service.child.id())) {
+        let threads = threads.count();
+        assert!(threads <= MOST + 1, "{threads} threads");
+    }
+    assert_eq!(caller.state(&look("a")), "made", "who is in goes on");
+
+    std::thread::spawn(move || std::io::copy(&mut operator, &mut std::io::sink()));
+    drop(silent);
+    let patience = Instant::now() + PATIENCE;
+    while world.call(&service).ask(&look("a")).is_none() {
+        assert!(Instant::now() < patience, "no caller gets in");
+    }
+}
+
+/// The first Git call of the service is that of its start.
+fn no_thread() {
+    let world = World::new();
+    let mut command = world.service("");
+    // No process has room for such a stack.
+    command.env("RUST_MIN_STACK", (1_u64 << 62).to_string());
+    let (code, message) = refused_start(command);
+    assert_eq!(code, "git-without-answer", "{message}");
+    assert!(message.contains("no thread"), "{message}");
 }
 
 fn pipe(path: &Path) {

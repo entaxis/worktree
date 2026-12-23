@@ -50,6 +50,9 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(600);
 const CALLERS: usize = 16;
 /// The most handshakes at once.
 const HANDSHAKES: usize = 16;
+/// The most connections at once, each with a thread: those of callers, those with a handshake, and
+/// those whose thread has not ended yet.
+const CONNECTIONS: usize = 64;
 /// The errors of a system or a process that has no free descriptor, `ENFILE` and `EMFILE`.
 const NO_DESCRIPTOR: [i32; 2] = [23, 24];
 /// How long the service waits for a free descriptor before it accepts again.
@@ -352,6 +355,7 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
         || format!("listening on {listen}"),
     )?;
     let callers = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
     let handshakes = Arc::new(Handshakes::default());
     let mut waiting = false;
     for socket in listener.incoming() {
@@ -382,9 +386,15 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         waiting = false;
+        // One connection more is closed here, and no line is written that this loop would wait for.
+        let Some(connection) = Place::take(&connections, CONNECTIONS) else {
+            continue;
+        };
         let handshake = Handshake::begin(&handshakes, socket);
         let (tls, desk, callers) = (Arc::clone(&tls), Arc::clone(&desk), Arc::clone(&callers));
         let conversation = std::thread::Builder::new().spawn(move || {
+            // Until the last line of this thread is written.
+            let _connection = connection;
             if let Err(error) = converse(handshake, tls, &callers, &desk) {
                 note(format_args!("connection ended: {error}"));
             }
@@ -515,17 +525,14 @@ impl Drop for Handshake {
     }
 }
 
-/// One of the places for a caller.
+/// One of a number of places, until it is dropped.
 struct Place(Arc<AtomicUsize>);
 
 impl Place {
-    fn take(callers: &Arc<AtomicUsize>) -> std::io::Result<Self> {
-        let place = Self(Arc::clone(callers));
-        if callers.fetch_add(1, Ordering::SeqCst) < CALLERS {
-            Ok(place)
-        } else {
-            Err(Error::other("as many callers are connected as may be"))
-        }
+    /// Take one of `most` places, of which `taken` are taken.
+    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Option<Self> {
+        let place = Self(Arc::clone(taken));
+        (taken.fetch_add(1, Ordering::SeqCst) < most).then_some(place)
     }
 }
 
@@ -585,7 +592,8 @@ fn converse(
         session.complete_io(&mut timed)?;
     }
     handshake.done()?;
-    let _place = Place::take(callers)?;
+    let _place = Place::take(callers, CALLERS)
+        .ok_or_else(|| Error::other("as many callers are connected as may be"))?;
     let mut stream = StreamOwned::new(session, timed);
     let mut received = Vec::new();
     loop {

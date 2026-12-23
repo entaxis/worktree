@@ -88,6 +88,8 @@ authority signs stay apart.
 - 16 handshakes run at once, in places of their own. When one more connection is opened, the oldest
   handshake that is not done gives way: its connection is closed. A caller gets in when fewer than 16
   connections are opened while its handshake runs, and one that was closed connects again.
+- 64 connections are open at once: those of callers, those with a handshake, and those the service is about
+  to close. One more is closed as soon as it is accepted, and no handshake gives way to it.
 - When the process or the system has no free file descriptor, the service notes that on its standard error
   and accepts again a second later. The callers wait meanwhile. After any other lasting error of its
   listener it ends with the error, and an order it was working on goes on when it is sent again after the

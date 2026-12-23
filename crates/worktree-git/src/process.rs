@@ -20,7 +20,7 @@ use std::io::{Error, ErrorKind, PipeReader, PipeWriter, Read, Result as IoResult
 use std::num::NonZeroU64;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// What a process that serves orders is held to.
@@ -396,6 +396,9 @@ enum Part<T> {
     Exited,
 }
 
+/// The work of one thread beside a process.
+type Work<T> = Box<dyn FnOnce() -> Part<T> + Send>;
+
 /// Run `command` to its end, or to its limit. `take` reads its standard output while `input` is
 /// written, so that neither pipe fills. A refusal in an error of `take` is the refusal of the call.
 pub(crate) fn run<T: Send + 'static>(
@@ -426,33 +429,31 @@ pub(crate) fn run<T: Send + 'static>(
         .map_err(|error| Refusal::new(GIT_UNAVAILABLE, error.to_string()))?;
     let until = limit.map(|limit| (limit, Instant::now() + limit));
 
-    let (sender, receiver) = channel();
-    let mut left = 0;
-    let mut part = |work: Box<dyn FnOnce() -> Part<T> + Send>| {
-        let sender = sender.clone();
-        left += 1;
-        std::thread::spawn(move || {
-            let _ = sender.send(work());
-        });
-    };
+    let mut parts: Vec<Work<T>> = Vec::new();
     if let (Some(writer), Some(stdin)) = (writer, child.stdin.take()) {
-        part(Box::new(move || Part::Fed(writer(stdin))));
+        parts.push(Box::new(move || Part::Fed(writer(stdin))));
     }
     if let Some(stdout) = child.stdout.take() {
-        part(Box::new(move || Part::Taken(take(stdout))));
+        parts.push(Box::new(move || Part::Taken(take(stdout))));
     }
     if let Some(stderr) = child.stderr.take() {
-        part(Box::new(move || Part::Errors(beginning(stderr))));
+        parts.push(Box::new(move || Part::Errors(beginning(stderr))));
     }
     #[cfg(unix)]
     if until.is_some() {
         let process = rustix::process::Pid::from_child(&child);
-        part(Box::new(move || {
+        parts.push(Box::new(move || {
             wait_without_reaping(process);
             Part::Exited
         }));
     }
-    drop(sender);
+    let mut left = parts.len();
+    let receiver = begin(parts).map_err(|error| {
+        end(&mut child);
+        without(&format!(
+            "there is no thread to read or write for it: {error}"
+        ))
+    })?;
 
     let (mut fed, mut taken, mut errors) = (Ok(()), None, Vec::new());
     while left > 0 {
@@ -502,6 +503,18 @@ pub(crate) fn run<T: Send + 'static>(
             Err(error) => failed(&error.to_string()),
         }),
     }
+}
+
+/// Give each of `parts` a thread that sends what the part comes to.
+fn begin<T: Send + 'static>(parts: Vec<Work<T>>) -> IoResult<Receiver<Part<T>>> {
+    let (sender, receiver) = channel();
+    for part in parts {
+        let sender = sender.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _ = sender.send(part());
+        })?;
+    }
+    Ok(receiver)
 }
 
 /// Wait until `process`, a child, has ended, and leave it to be reaped. Its id, and so the id of

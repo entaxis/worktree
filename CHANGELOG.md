@@ -23,7 +23,7 @@
   What the service takes from one listing of Git, and each later walk of the tree, has the same bound.
   `ProcessGit::for_orders` takes it as its last argument, and `without_answer` is true for the refusal.
 - `worktree serve` has 16 places for callers and 16 for handshakes. The oldest handshake that is not done
-  gives way to a new connection.
+  gives way to a new connection. 64 connections are open at once, those that are being closed included.
 - `finish` of `worktree serve` is refused as `archives-set-aside` while three archives of its tree are set
   aside.
 - `worktree serve` keeps what changed in a tree as one commit (`keep`), joins the last kept commit with the
