@@ -90,6 +90,8 @@ fn main() -> ExitCode {
         ("handshakes_and_callers_have_their_own_places", places),
         ("a_file_git_would_wait_at_is_refused", no_regular_files),
         ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
+        ("one_directory_is_open_at_any_depth", one_directory),
+        ("a_patch_goes_to_a_file", patch_to_a_file),
         ("a_tree_has_a_largest_size", tree_size),
         (
             "a_link_in_the_place_of_a_directory_is_not_followed",
@@ -99,11 +101,18 @@ fn main() -> ExitCode {
             "a_tree_is_found_by_the_id_of_its_order",
             other_tree_in_place,
         ),
+        (
+            "another_directory_in_the_place_of_a_tree_is_refused",
+            other_directory_in_place,
+        ),
         ("two_orders_do_not_take_one_place", last_place),
         ("no_hook_starts", no_hooks),
         ("a_filter_is_named_by_an_absolute_path", filters),
         ("a_filter_nobody_listed_is_refused", other_filters),
-        ("only_so_many_trees_stand_at_once", trees_at_once),
+        (
+            "a_finished_or_interrupted_tree_keeps_its_place",
+            kept_places,
+        ),
         ("the_settings_are_checked_at_the_start", settings),
         ("a_program_keeps_and_joins_a_change", work::whole_way),
         (
@@ -205,6 +214,24 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             kill_the_service();
         }
         "swap" if args.iter().any(|arg| arg == "hash-object") => return swap_and_hash(args),
+        "patch"
+            if ["diff", "--binary"]
+                .iter()
+                .all(|word| args.iter().any(|arg| arg == word)) =>
+        {
+            return patch_in_two(args);
+        }
+        "hashing"
+            if args.iter().any(|arg| arg == "hash-object")
+                && args.iter().any(|arg| is_named(arg, when)) =>
+        {
+            // The service holds the files open that Git has not read. Nobody waits later on.
+            if let Ok(mut gate) = TcpStream::connect(std::env::var(GATE).unwrap()) {
+                let _ = gate.write_all(b"here");
+                let _ = gate.read_to_end(&mut Vec::new());
+            }
+            return real(args);
+        }
         "git-2.54" if args.iter().any(|arg| arg == "version") => {
             println!("git version 2.54.0");
         }
@@ -239,6 +266,34 @@ fn wait_for_the_test() {
     let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
     gate.write_all(b"here").unwrap();
     gate.read_to_end(&mut Vec::new()).unwrap();
+}
+
+/// Whether the last name of the path `arg` starts with `start`.
+fn is_named(arg: &std::ffi::OsStr, start: &str) -> bool {
+    let name = Path::new(arg).file_name().unwrap_or_default();
+    name.as_encoded_bytes().starts_with(start.as_bytes())
+}
+
+/// Write one half of a patch, which no pipe holds, and look for the file it goes to before the
+/// other half comes.
+fn patch_in_two(args: &[OsString]) -> ExitCode {
+    let git = Command::new(std::env::var_os(REAL_GIT).unwrap())
+        .args(args)
+        .output()
+        .unwrap();
+    let (first, second) = git.stdout.split_at(git.stdout.len() / 2);
+    let mut patch = std::io::stdout();
+    patch.write_all(first).unwrap();
+    patch.flush().unwrap();
+    let file = std::fs::read_dir(format!("/proc/{}/fd", service()))
+        .unwrap()
+        .filter_map(|open| std::fs::read_link(open.unwrap().path()).ok())
+        .find(|file| file.ends_with("dirty.patch"))
+        .expect("the service has the file of the patch open");
+    assert!(std::fs::metadata(file).unwrap().len() > 0);
+    patch.write_all(second).unwrap();
+    patch.flush().unwrap();
+    ExitCode::SUCCESS
 }
 
 /// Let a link to a directory outside the tree stand in the place of one of it while Git hashes.
@@ -1600,7 +1655,7 @@ fn one_service() {
     assert_eq!(refused["code"], "orders-already-served");
 }
 
-/// Without a free descriptor the service ends; it does not try again without a pause.
+/// Without a free descriptor the service waits a moment and accepts again; it does not end.
 #[cfg(target_os = "linux")]
 fn no_descriptor() {
     let world = World::new();
@@ -1784,6 +1839,68 @@ fn deep_tree() {
 #[cfg(not(target_os = "linux"))]
 fn deep_tree() {}
 
+/// The service may hold as many descriptors here as Git needs for the depth of the tree. Beside the
+/// files of three other orders, one for each level would be more.
+#[cfg(target_os = "linux")]
+fn one_directory() {
+    const LEVELS: u16 = 300;
+    let world = World::new();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = world
+        .start("hashing:wide", Some(gate.local_addr().unwrap()))
+        .unwrap();
+    let mut caller = world.call(&service);
+    let wide = ["wide-1", "wide-2", "wide-3"];
+    for id in wide {
+        assert_eq!(caller.state(&world.make(id)), "made");
+        for number in 0..40 {
+            std::fs::write(world.tree(id).join(format!("file-{number}")), "x\n").unwrap();
+        }
+    }
+    assert_eq!(caller.state(&world.make("deep")), "made");
+    let tree = world.tree("deep");
+    // One part is searched for repositories, and the other one is a repository that is listed.
+    let nested = tree.join("nested");
+    for (top, levels) in [(&tree, LEVELS), (&nested, LEVELS - 1)] {
+        let bottom = top.join(vec!["d"; levels.into()].join("/"));
+        std::fs::create_dir_all(&bottom).unwrap();
+        std::fs::write(bottom.join("note"), "at the bottom\n").unwrap();
+    }
+    git(&nested, &["init", "-b", "main"]);
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-m", "nested"]);
+
+    let mut others = wide.map(|id| {
+        let mut other = world.call(&service);
+        other.send(&finish(id)).unwrap();
+        let (mut hashing, _) = gate.accept().unwrap();
+        hashing.read_exact(&mut [0; 4]).unwrap();
+        (other, hashing)
+    });
+    service.limit_descriptors(u32::from(LEVELS) + 64);
+    assert_eq!(caller.state(&finish("deep")), "finished");
+    drop(gate);
+    for (other, hashing) in &mut others {
+        hashing.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(state(&other.read().unwrap()), "finished");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn one_directory() {}
+
+fn patch_to_a_file() {
+    let world = World::new();
+    world.change_setting("tree_bytes = 1000000", "tree_bytes = 10000000");
+    let service = world.start("patch", None).unwrap();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let text = "a line of the file\n".repeat(200_000);
+    std::fs::write(world.tree("a").join("large"), &text).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert!(world.patch("a").len() > text.len());
+}
+
 fn tree_size() {
     let world = World::new();
     world.change_setting("tree_bytes = 1000000", "tree_bytes = 2000");
@@ -1938,6 +2055,46 @@ fn other_tree_in_place() {
 }
 
 /// Two orders for the last place, the first held at each of its Git calls in turn.
+/// A directory is the tree of a record when Git made it for that path.
+fn other_directory_in_place() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let trees = ["a", "b"].map(|id| {
+        assert_eq!(caller.state(&world.make(id)), "made");
+        let tree = world.tree(id);
+        std::fs::write(tree.join("source"), format!("changed in {id}\n")).unwrap();
+        tree
+    });
+    let away = world.base().join("away");
+    let mut refused = |ids: &[&str]| {
+        for id in ids {
+            let answer = refusal("finish", id, "tree-not-finished");
+            assert_eq!(caller.answer(&finish(id)), answer);
+            assert_eq!(caller.state(&look(id)), "made");
+            assert_eq!(world.archives(id), [] as [&str; 0]);
+        }
+    };
+
+    std::fs::rename(&trees[0], &away).unwrap();
+    std::fs::create_dir(&trees[0]).unwrap();
+    std::fs::write(trees[0].join("source"), "of nobody\n").unwrap();
+    refused(&["a"]);
+    std::fs::remove_dir_all(&trees[0]).unwrap();
+    // Each tree stands at the path of the other.
+    std::fs::rename(&trees[1], &trees[0]).unwrap();
+    std::fs::rename(&away, &trees[1]).unwrap();
+    refused(&["a", "b"]);
+
+    std::fs::rename(&trees[1], &away).unwrap();
+    std::fs::rename(&trees[0], &trees[1]).unwrap();
+    std::fs::rename(&away, &trees[0]).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(caller.state(&finish(id)), "finished");
+        assert!(world.patch(id).contains(&format!("+changed in {id}\n")));
+    }
+}
+
 fn last_place() {
     let world = World::new();
     let calls = || {
@@ -2161,7 +2318,9 @@ fn other_filters() {
     assert_eq!(caller.state(&finish("a")), "finished");
 }
 
-fn trees_at_once() {
+/// A tree keeps its place among the `trees` until it is removed, and one that is being made or whose
+/// creation was interrupted has one.
+fn kept_places() {
     let world = World::new();
     world.write_settings("127.0.0.1:0", 2);
     let service = world.serve();
