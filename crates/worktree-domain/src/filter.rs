@@ -8,7 +8,8 @@ use std::path::{Component, Path};
 /// `names` are the entries at the top of the tree. A command that cannot be read plainly counts as
 /// one that does: a relative path, a path with `..`, and what a shell puts together itself (`$` and
 /// the backtick). The word a command starts with is found on `PATH` when it is no path, so a file
-/// of the same name in the tree is not what runs.
+/// of the same name in the tree is not what runs. The caller has to see to it that every entry of
+/// `PATH` is absolute.
 pub fn runs_file_of_tree(command: &str, tree: &Path, names: &BTreeSet<String>) -> bool {
     if command.contains(['$', '`']) {
         return true;

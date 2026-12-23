@@ -1414,4 +1414,13 @@ fn settings() {
     let world = World::new();
     let (code, _) = world.not_started("git-2.54");
     assert_eq!(code, "git-version-not-supported");
+
+    // Git and its filters run in the root of a tree, where these entries lead into the tree.
+    let double = world.base().join("double");
+    for entry in ["", ".", "tools", "./tools"] {
+        let mut service = world.service("");
+        service.env("PATH", format!("{}:{entry}", double.display()));
+        let (code, _) = refused_start(service);
+        assert_eq!(code, "path-entry-not-absolute", "{entry:?}");
+    }
 }

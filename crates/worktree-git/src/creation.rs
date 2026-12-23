@@ -61,8 +61,17 @@ impl ProcessGit {
     /// linked tree holds a lock file below `directory`.
     ///
     /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
-    /// hooks of an event.
+    /// hooks of an event, and with an entry of `PATH` that is no absolute path: Git and its filters
+    /// run in the root of a tree, where such an entry leads into the tree.
     pub fn for_orders(directory: PathBuf) -> Result<Self, Refusal> {
+        // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(entry) = std::env::split_paths(&path).find(|entry| !entry.is_absolute()) {
+            return Err(Refusal::new(
+                "path-entry-not-absolute",
+                format!("PATH has the entry `{}`", entry.display()),
+            ));
+        }
         let version = Self::finished(git().arg("version"))?;
         if version.starts_with(b"git version 2.54.") {
             return Err(Refusal::new(

@@ -172,6 +172,10 @@ An ordered commit is somebody else's work, so the service lets Git start no file
     found on `PATH` or named by an absolute path outside the tree, and its arguments name nothing at the
     top of the tree, no relative path, and nothing a shell puts together (`$` or a backtick).
 
+Git and its filters run in the root of a tree, where an entry of `PATH` that is empty, `.` or another
+relative path leads into the tree. The service refuses to start with one, or without `PATH`, as
+`path-entry-not-absolute`.
+
 To list a name means that its program gets whatever anybody's commit holds, and that a program which
 reads settings from the tree follows the commit's: `git-lfs` reads `.lfsconfig`. List only a filter that
 may do so.
