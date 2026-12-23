@@ -41,6 +41,100 @@ const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
 const RIGHT: &str = "checkouts.orders.test";
 const PATIENCE: Duration = Duration::from_secs(120);
 
+/// The cases, each with its name.
+const CASES: &[(&str, fn())] = &[
+    ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
+    ("the_same_id_with_other_content_is_refused", other_content),
+    ("a_line_that_is_no_order_is_refused_by_name", no_orders),
+    ("only_a_commit_on_the_base_becomes_a_tree", commits),
+    ("a_tree_of_somebody_else_is_not_touched", somebody_else),
+    ("make_goes_on_after_a_kill_at_every_git_call", make_kills),
+    (
+        "finish_goes_on_after_a_kill_at_every_git_call",
+        finish_kills,
+    ),
+    ("a_half_made_tree_is_completed_or_made_anew", half_made),
+    ("an_answer_the_kill_took_is_given", unsaved_answers),
+    ("git_that_outlives_the_service_is_not_doubled", orphaned_git),
+    ("git_ends_with_the_service", git_ends_too),
+    ("an_order_goes_on_when_its_caller_is_gone", caller_gone),
+    (
+        "a_caller_without_the_certificate_gets_nothing",
+        certificates,
+    ),
+    ("the_service_listens_on_loopback_alone", addresses),
+    ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
+    ("finish_asks_no_remote", no_remote),
+    ("git_inherits_no_setting", inherited),
+    ("a_git_call_has_a_time_limit", time_limit),
+    ("one_service_serves_a_registry", one_service),
+    ("a_service_without_descriptors_goes_on", no_descriptor),
+    ("a_handshake_has_ten_seconds", slow_handshake),
+    ("handshakes_and_callers_have_their_own_places", places),
+    ("a_file_git_would_wait_at_is_refused", no_regular_files),
+    ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
+    ("one_directory_is_open_at_any_depth", one_directory),
+    ("a_patch_goes_to_a_file", patch_to_a_file),
+    ("a_tree_has_a_largest_size", tree_size),
+    (
+        "a_link_in_the_place_of_a_directory_is_not_followed",
+        swapped,
+    ),
+    (
+        "a_tree_is_found_by_the_id_of_its_order",
+        other_tree_in_place,
+    ),
+    (
+        "another_directory_in_the_place_of_a_tree_is_refused",
+        other_directory_in_place,
+    ),
+    ("two_orders_do_not_take_one_place", last_place),
+    ("no_hook_starts", no_hooks),
+    ("a_filter_is_named_by_an_absolute_path", filters),
+    ("a_filter_nobody_listed_is_refused", other_filters),
+    (
+        "a_finished_or_interrupted_tree_keeps_its_place",
+        kept_places,
+    ),
+    ("the_settings_are_checked_at_the_start", settings),
+    ("a_program_keeps_and_joins_a_change", work::whole_way),
+    (
+        "a_tree_goes_on_from_a_kept_commit",
+        work::from_a_kept_commit,
+    ),
+    ("a_join_is_shown_as_one_file", work::shown),
+    (
+        "keep_goes_on_after_a_kill_at_every_git_call",
+        work::keep_kills,
+    ),
+    (
+        "join_goes_on_after_a_kill_at_every_git_call",
+        work::join_kills,
+    ),
+    ("a_join_names_the_base_it_was_built_on", work::moved_base),
+    ("a_conflict_is_taken_by_a_new_tree", work::conflict),
+    ("an_id_is_of_one_order_and_one_tree", work::ids_and_trees),
+    ("the_attributes_are_those_of_the_base", work::attributes),
+    (
+        "a_merge_driver_nobody_listed_is_refused",
+        work::merge_settings,
+    ),
+    (
+        "a_link_or_a_repository_is_not_kept",
+        work::links_and_repositories,
+    ),
+    ("a_tree_in_use_is_not_kept", work::lease),
+    ("each_bound_holds_at_its_limit", work::bounds),
+    ("an_older_linux_is_refused_at_the_start", older_linux),
+    ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
+    (
+        "finish_leaves_three_archives_set_aside_to_an_operator",
+        archives_aside,
+    ),
+    ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
+    ("a_service_without_git_ends_no_order", guard::no_git),
+];
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let invoked = args.next().unwrap_or_default();
@@ -59,101 +153,9 @@ fn main() -> ExitCode {
     if !cfg!(target_os = "linux") {
         return ExitCode::SUCCESS;
     }
-    let tests: &[(&str, fn())] = &[
-        ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
-        ("the_same_id_with_other_content_is_refused", other_content),
-        ("a_line_that_is_no_order_is_refused_by_name", no_orders),
-        ("only_a_commit_on_the_base_becomes_a_tree", commits),
-        ("a_tree_of_somebody_else_is_not_touched", somebody_else),
-        ("make_goes_on_after_a_kill_at_every_git_call", make_kills),
-        (
-            "finish_goes_on_after_a_kill_at_every_git_call",
-            finish_kills,
-        ),
-        ("a_half_made_tree_is_completed_or_made_anew", half_made),
-        ("an_answer_the_kill_took_is_given", unsaved_answers),
-        ("git_that_outlives_the_service_is_not_doubled", orphaned_git),
-        ("git_ends_with_the_service", git_ends_too),
-        ("an_order_goes_on_when_its_caller_is_gone", caller_gone),
-        (
-            "a_caller_without_the_certificate_gets_nothing",
-            certificates,
-        ),
-        ("the_service_listens_on_loopback_alone", addresses),
-        ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
-        ("finish_asks_no_remote", no_remote),
-        ("git_inherits_no_setting", inherited),
-        ("a_git_call_has_a_time_limit", time_limit),
-        ("one_service_serves_a_registry", one_service),
-        ("a_service_without_descriptors_goes_on", no_descriptor),
-        ("a_handshake_has_ten_seconds", slow_handshake),
-        ("handshakes_and_callers_have_their_own_places", places),
-        ("a_file_git_would_wait_at_is_refused", no_regular_files),
-        ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
-        ("one_directory_is_open_at_any_depth", one_directory),
-        ("a_patch_goes_to_a_file", patch_to_a_file),
-        ("a_tree_has_a_largest_size", tree_size),
-        (
-            "a_link_in_the_place_of_a_directory_is_not_followed",
-            swapped,
-        ),
-        (
-            "a_tree_is_found_by_the_id_of_its_order",
-            other_tree_in_place,
-        ),
-        (
-            "another_directory_in_the_place_of_a_tree_is_refused",
-            other_directory_in_place,
-        ),
-        ("two_orders_do_not_take_one_place", last_place),
-        ("no_hook_starts", no_hooks),
-        ("a_filter_is_named_by_an_absolute_path", filters),
-        ("a_filter_nobody_listed_is_refused", other_filters),
-        (
-            "a_finished_or_interrupted_tree_keeps_its_place",
-            kept_places,
-        ),
-        ("the_settings_are_checked_at_the_start", settings),
-        ("a_program_keeps_and_joins_a_change", work::whole_way),
-        (
-            "a_tree_goes_on_from_a_kept_commit",
-            work::from_a_kept_commit,
-        ),
-        ("a_join_is_shown_as_one_file", work::shown),
-        (
-            "keep_goes_on_after_a_kill_at_every_git_call",
-            work::keep_kills,
-        ),
-        (
-            "join_goes_on_after_a_kill_at_every_git_call",
-            work::join_kills,
-        ),
-        ("a_join_names_the_base_it_was_built_on", work::moved_base),
-        ("a_conflict_is_taken_by_a_new_tree", work::conflict),
-        ("an_id_is_of_one_order_and_one_tree", work::ids_and_trees),
-        ("the_attributes_are_those_of_the_base", work::attributes),
-        (
-            "a_merge_driver_nobody_listed_is_refused",
-            work::merge_settings,
-        ),
-        (
-            "a_link_or_a_repository_is_not_kept",
-            work::links_and_repositories,
-        ),
-        ("a_tree_in_use_is_not_kept", work::lease),
-        ("each_bound_holds_at_its_limit", work::bounds),
-        ("an_older_linux_is_refused_at_the_start", older_linux),
-        ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
-        (
-            "finish_leaves_three_archives_set_aside_to_an_operator",
-            archives_aside,
-        ),
-        ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
-        ("a_service_without_git_ends_no_order", guard::no_git),
-    ];
     // The names of the cases to run; without one every case runs.
     let (mut passed, mut failed) = (0, Vec::new());
-    for &(name, test) in tests {
+    for &(name, test) in CASES {
         if !args.is_empty() && !args.iter().any(|only| only == name) {
             continue;
         }
@@ -1962,9 +1964,9 @@ fn archives_aside() {
     }
     assert_eq!(caller.state(&look("b")), "made");
     // The operator puts one of them elsewhere.
-    let archives = world.base().join("state/worktree/archives/demo");
+    let folder = world.base().join("state/worktree/archives/demo");
     let aside = before.iter().find(|name| *name != "b").unwrap();
-    std::fs::rename(archives.join(aside), world.base().join("elsewhere")).unwrap();
+    std::fs::rename(folder.join(aside), world.base().join("elsewhere")).unwrap();
     assert_eq!(caller.state(&finish("b")), "finished");
     assert_eq!(world.archives("b").len(), 4);
 }
