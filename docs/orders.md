@@ -103,9 +103,11 @@ authority signs stay apart.
   and accepts again a second later. The callers wait meanwhile.
 - After any other lasting error of its listener the service ends with code 1, and after a panic of the thread
   that accepts with code 101. It writes the lines that wait, then the error or what the panic said, and ends
-  when that is done or after 5 seconds, whether or not somebody reads. A signal ends it at once, and the lines
-  that wait are lost. An order it was working on goes on when it is sent again after the next start, as after
-  a kill.
+  when that is done or after 5 seconds, whether or not somebody reads. A line that comes after the end has
+  begun is neither written nor counted.
+- The lines that wait are lost when a signal ends the service, and when its process aborts: at a panic within a
+  panic, a failed allocation or a stack overflow.
+- However the service ended, an order it was working on goes on when it is sent again after the next start.
 
 ## Frame
 

@@ -16,13 +16,14 @@ pub(crate) const LAST_LINES: Duration = Duration::from_secs(5);
 /// The exit code of a process that ends with a panic.
 const PANICKED: i32 = 101;
 
-static LINES: OnceLock<Lines> = OnceLock::new();
+/// The lines, and how long the end of the process waits for the last of them.
+static LINES: OnceLock<(Lines, Duration)> = OnceLock::new();
 
 /// Start the thread that writes. Before that a line is written at once. From now on a panic of the
-/// calling thread ends the process.
-pub(crate) fn begin() -> std::io::Result<()> {
+/// calling thread ends the process, and its end waits at most `limit` for the last lines.
+pub(crate) fn begin(limit: Duration) -> std::io::Result<()> {
     LINES
-        .set(Lines::begin(std::io::stderr())?)
+        .set((Lines::begin(std::io::stderr())?, limit))
         .map_err(|_| std::io::Error::other("this process writes its lines already"))?;
     let caller = std::thread::current().id();
     // What a panic says would wait for its reader like any other line.
@@ -42,11 +43,12 @@ pub(crate) fn note(line: std::fmt::Arguments<'_>) {
     write(of_the_service(line));
 }
 
-/// Write what waits and `last` behind it, for the process that ends now. This takes at most
-/// [`LAST_LINES`], whether or not somebody reads. No later line is written.
+/// Write what waits and `last` behind it, for the process that ends now. Once the thread that writes
+/// runs, this takes at most the time [`begin`] was given, whether or not somebody reads. Before that
+/// `last` is written at once, and that has no bound. A later line is neither written nor counted.
 pub(crate) fn end(last: Option<String>) {
     match (LINES.get(), last) {
-        (Some(lines), last) => lines.end(last),
+        (Some((lines, limit)), last) => lines.end(last, *limit),
         (None, Some(last)) => write(last),
         (None, None) => {}
     }
@@ -57,7 +59,7 @@ fn of_the_service(line: std::fmt::Arguments<'_>) -> String {
 }
 
 fn write(line: String) {
-    if let Some(lines) = LINES.get() {
+    if let Some((lines, _)) = LINES.get() {
         lines.add(line);
     } else {
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -100,6 +102,8 @@ impl Lines {
     }
 
     fn add(&self, line: String) {
+        // Nothing may panic while this lock is held: the hook would wait in `end` for the lock its
+        // own thread holds.
         let mut waiting = self.waiting();
         if waiting.ended {
             return;
@@ -130,12 +134,13 @@ impl Lines {
         line.map(|line| (std::mem::take(&mut waiting.dropped), line))
     }
 
-    fn end(&self, last: Option<String>) {
+    fn end(&self, last: Option<String>, limit: Duration) {
+        // Nothing may panic while this lock is held, as in `add`.
         let mut waiting = self.waiting();
         waiting.lines.extend(last);
         waiting.ended = true;
         self.0.1.notify_all();
         let is_waiting = |waiting: &mut Waiting| !waiting.written;
-        drop(self.0.1.wait_timeout_while(waiting, LAST_LINES, is_waiting));
+        drop(self.0.1.wait_timeout_while(waiting, limit, is_waiting));
     }
 }

@@ -51,6 +51,8 @@
   `require_finishable`, each with a default, and `b10x-worktree` has `OrderDesk`, `OrderPort` and
   `work::WorkPort` for an embedder with a transport of its own. One that uses `ProcessGit::for_orders`
   also calls `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
+- A command that is refused ends with code 1 also when its standard error cannot be written, where
+  0.24.2 ended with 101.
 - `gc` refuses a tree as `tree-too-deep` when its directories go deeper than Git can look with the
   file descriptors and the length of a path it has.
 - An archive reads each file through one descriptor and writes a patch of any size to a file.

@@ -348,7 +348,7 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     // Held until the process has ended: orders go on while it writes its last lines.
     std::mem::forget(only_service(&state).map_err(anyhow::Error::new)?);
     let desk = desk(&settings, &state)?;
-    notes::begin()?;
+    notes::begin(notes::LAST_LINES)?;
     let listener = TcpListener::bind(settings.listen)?;
     let listen = listener.local_addr()?;
     emit_success(
@@ -762,12 +762,17 @@ mod ends {
 
     /// Names the way in which a child of the next test ends.
     const END: &str = "WORKTREE_TEST_END";
+    /// Names the seconds it has for its last lines.
+    const SECONDS: &str = "WORKTREE_TEST_END_SECONDS";
     /// More lines than wait to be written.
     const NOTED: usize = 300;
+    /// Longer than any child here waits for its reader.
+    const PATIENCE: Duration = Duration::from_secs(120);
 
     /// End this process in the way `end` as the service does, with lines that are not written yet.
     fn end_as(end: &str) -> ! {
-        notes::begin().unwrap();
+        let seconds = std::env::var(SECONDS).unwrap().parse().unwrap();
+        notes::begin(Duration::from_secs(seconds)).unwrap();
         for line in 0..NOTED {
             note(format_args!("{line}"));
         }
@@ -800,7 +805,7 @@ mod ends {
         (full, reader)
     }
 
-    /// The code `child` ends with within `limit`.
+    /// The code `child` ends with, when it does within `limit`.
     fn code_within(child: &mut Child, limit: Duration) -> Option<i32> {
         let until = Instant::now() + limit;
         while Instant::now() < until {
@@ -833,25 +838,31 @@ mod ends {
         ] {
             for is_read in [false, true] {
                 let (errors, mut operator) = full_socket();
+                // Time enough for a reader whose thread gets no turn for a while.
+                let seconds = if is_read {
+                    60
+                } else {
+                    notes::LAST_LINES.as_secs()
+                };
                 let mut child = Command::new(std::env::current_exe().unwrap())
                     .args([this, "--exact", "--nocapture"])
                     .env(END, end)
+                    .env(SECONDS, seconds.to_string())
                     .stdout(Stdio::null())
                     .stderr(OwnedFd::from(errors))
                     .spawn()
                     .unwrap();
-                let most = notes::LAST_LINES + Duration::from_secs(20);
                 let mut text = String::new();
                 if is_read {
                     // It waits for its reader, who comes late.
                     let early = code_within(&mut child, Duration::from_secs(1));
-                    operator.set_read_timeout(Some(most)).unwrap();
+                    operator.set_read_timeout(Some(PATIENCE)).unwrap();
                     operator.read_to_string(&mut text).unwrap();
                     if early.is_some() {
                         wrong.push(format!("{end}: it did not wait"));
                     }
                 }
-                let ended = code_within(&mut child, most);
+                let ended = code_within(&mut child, PATIENCE);
                 if ended != Some(code) {
                     wrong.push(format!("{end}, read {is_read}: code {ended:?}"));
                 }

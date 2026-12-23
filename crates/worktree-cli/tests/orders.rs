@@ -1941,20 +1941,26 @@ fn last_lines() {
         let full = std::fs::File::options().write(true).open("/dev/full");
         let mut command = world.service("");
         command.stdout(full.unwrap()).stderr(OwnedFd::from(errors));
+        let begun = Instant::now();
         let mut service = Service {
             child: command.spawn().unwrap(),
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
         };
         drop(command);
         if is_read {
-            // The service is at its end by now, or on the way there.
+            // The reader comes late, when the service is at its end or on the way there. With one
+            // that reads from the start the lines could be written before a process is gone that
+            // waits for nobody, and this would show nothing.
             std::thread::sleep(Duration::from_secs(1));
             operator.set_read_timeout(Some(PATIENCE)).unwrap();
             let mut text = String::new();
             operator.read_to_string(&mut text).unwrap();
-            let text = text.trim_start_matches('.');
-            assert!(text.starts_with("worktree serve: panicked at "), "{text}");
-            assert!(text.contains("failed printing to stdout"), "{text}");
+            // The service waits 5 seconds. A reader whose thread got no turn before may find less.
+            if begun.elapsed() < Duration::from_secs(5) {
+                let text = text.trim_start_matches('.');
+                assert!(text.starts_with("worktree serve: panicked at "), "{text}");
+                assert!(text.contains("failed printing to stdout"), "{text}");
+            }
         }
         let until = Instant::now() + PATIENCE;
         let status = loop {
