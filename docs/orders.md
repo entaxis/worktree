@@ -195,7 +195,7 @@ only what JSON demands.
 | `tree-not-ready` | `finish`, `keep` | The `make` of this id has not ended, or was refused. |
 | `tree-in-use` | `finish`, `keep` | A session holds a lease on the tree, or for `keep` another order works on it. |
 | `tree-locked` | `finish` | Git holds a lock in the tree, or an operation is in progress. |
-| `tree-too-large` | `finish`, `keep` | The files of the tree are larger together than `tree_bytes`. |
+| `tree-too-large` | `finish`, `keep` | The files of the tree are larger together than `tree_bytes`, or the packed refs of its submodules are, or a line of those is longer than 65536 octets. |
 | `tree-paths-too-large` | all but `look` | The paths of the tree's entries, or those in one listing of Git for the order, are longer together than `tree_path_bytes`. The same order tries again. |
 | `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
 | `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
@@ -294,6 +294,11 @@ The search for lock files in the Git directory of the tree has no bound.
 Each submodule with files costs two Git calls, and `git_seconds` is for one call: a `finish` as a whole has no
 limit. The service opens the directory of a submodule without following a link and gives Git the open
 descriptor by its name below `/proc`. Git reads the path of the directory from it and goes on with that path.
+
+Where the branch of a submodule stands may be in its `packed-refs`, which the service reads itself, also when
+the `.git` file of the submodule leads out of the tree. A line of it has at most 65536 octets with its line
+end. One look at the tree reads files with at most `tree_bytes` together; each counts whole, and what it grows
+by meanwhile too. Above either the order is refused as `tree-too-large`.
 
 Whoever writes in a tree can make its `finish` refuse for good, for example with a named pipe or with
 more than `tree_bytes`. Such a tree keeps its place among the `trees` until a person clears it.

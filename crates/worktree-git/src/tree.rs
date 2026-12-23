@@ -7,7 +7,7 @@
 
 use crate::beneath::{Beneath, open_file, unreadable};
 use crate::{ProcessGit, path_from_git_bytes, process};
-use b10x_worktree::{SUBMODULES_TOO_DEEP, without_answer};
+use b10x_worktree::{SUBMODULES_TOO_DEEP, TREE_TOO_LARGE, without_answer};
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -47,6 +47,9 @@ const SUBMODULE_LEVELS: u32 = 16;
 
 /// The longest file naming one path that is read: a path is at most 4096 bytes on Linux.
 const PATH_FILE_LIMIT: u64 = 64 * 1024;
+
+/// The longest line of the packed refs of a submodule that is read, its line end included.
+const REF_LINE_LIMIT: u64 = 64 * 1024;
 
 /// A `git` command that starts no hook. The one command of this tool that may start one is the
 /// `git worktree add` of a person's `create`.
@@ -216,9 +219,10 @@ impl ManagedTree {
             .chain(options),
         )?;
         let root = Checkout::root(&self.path)?;
+        let mut refs = RefRoom::of_a_look();
         for path in root.recorded_submodules(&mut self.git())? {
             if let Some(submodule) = root.submodule(&path)?
-                && submodule.changed()?
+                && submodule.changed(&mut refs)?
             {
                 add_worktree_change(&mut status, path.as_os_str().as_encoded_bytes());
             }
@@ -242,7 +246,7 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// The bytes of a small regular file, read without following a symbolic link at `path`.
-fn small_file(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn small_file(path: &Path) -> Result<Vec<u8>, String> {
     let failed = |error: std::io::Error| format!("{}: {error}", path.display());
     let mut bytes = Vec::new();
     open_file(path)
@@ -366,17 +370,18 @@ impl Checkout {
     }
 
     /// Whether this submodule holds anything its HEAD does not, at any depth; one that cannot be
-    /// read counts as changed. An index with a path that is refused, submodules nested too deep, and
-    /// a Git call without an answer say nothing about it.
-    fn changed(&self) -> Result<bool, Refusal> {
-        let Some(view) = SubmoduleView::of(&self.place) else {
+    /// read counts as changed. An index with a path that is refused, submodules nested too deep,
+    /// packed refs that `refs` has no room for, and a Git call without an answer say nothing about it.
+    fn changed(&self, refs: &mut RefRoom) -> Result<bool, Refusal> {
+        let Some(view) = SubmoduleView::of(&self.place, refs)? else {
             return Ok(true);
         };
         let refused = |refusal: &Refusal| {
-            [SUBMODULE_PATH_INVALID, SUBMODULES_TOO_DEEP].contains(&refusal.code.as_str())
+            [SUBMODULE_PATH_INVALID, SUBMODULES_TOO_DEEP, TREE_TOO_LARGE]
+                .contains(&refusal.code.as_str())
                 || without_answer(refusal)
         };
-        match view.changed(self) {
+        match view.changed(self, refs) {
             Err(refusal) if !refused(&refusal) => Ok(true),
             looked => looked,
         }
@@ -391,9 +396,47 @@ struct SubmoduleView {
     git_dir: Beneath,
 }
 
+/// The room for the packed refs of the submodules that one look at a tree reads. A service for
+/// orders takes as many bytes of them as of the files of a tree.
+struct RefRoom {
+    left: u64,
+}
+
+impl RefRoom {
+    fn of_a_look() -> Self {
+        Self {
+            left: process::file_bytes(),
+        }
+    }
+
+    fn take(&mut self, bytes: u64, path: &Path) -> Result<(), Refusal> {
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or_else(|| Self::too_large(path, "larger than the settings allow"))?;
+        Ok(())
+    }
+
+    fn too_large(path: &Path, what: &str) -> Refusal {
+        Refusal::new(
+            TREE_TOO_LARGE,
+            format!("{}: the refs of a submodule are {what}", path.display()),
+        )
+    }
+}
+
 impl SubmoduleView {
     /// `None` when the submodule at `root` has no such state to copy.
-    fn of(root: &Beneath) -> Option<Self> {
+    fn of(root: &Beneath, refs: &mut RefRoom) -> Result<Option<Self>, Refusal> {
+        let Some(git_dir) = Self::state(root) else {
+            return Ok(None);
+        };
+        let head = submodule_head(git_dir.address(), refs)?;
+        Ok(head.and_then(|head| Self::copy(git_dir, &head)))
+    }
+
+    /// The Git directory of the submodule at `root`, when it is one of its own.
+    fn state(root: &Beneath) -> Option<Beneath> {
         let entry = root.address().join(GIT_ENTRY);
         let git_dir = if std::fs::symlink_metadata(&entry).ok()?.is_dir() {
             root.inside(Path::new(GIT_ENTRY)).ok()?
@@ -401,11 +444,12 @@ impl SubmoduleView {
             let named = root.address().join(git_file_target(&entry).ok()?);
             Beneath::directory(&canonical(&named).ok()?, Path::new("")).ok()?
         };
+        let linked = std::fs::symlink_metadata(git_dir.address().join("commondir")).is_ok();
+        (!linked).then_some(git_dir)
+    }
+
+    fn copy(git_dir: Beneath, head: &str) -> Option<Self> {
         let state = git_dir.address();
-        if std::fs::symlink_metadata(state.join("commondir")).is_ok() {
-            return None;
-        }
-        let head = submodule_head(state)?;
         if !std::fs::symlink_metadata(state.join("index"))
             .ok()?
             .is_file()
@@ -449,7 +493,7 @@ impl SubmoduleView {
         command
     }
 
-    fn changed(&self, checkout: &Checkout) -> Result<bool, Refusal> {
+    fn changed(&self, checkout: &Checkout, refs: &mut RefRoom) -> Result<bool, Refusal> {
         let status = process::listing(self.git(&checkout.place).args([
             "--no-optional-locks",
             "status",
@@ -463,7 +507,7 @@ impl SubmoduleView {
         }
         for path in checkout.recorded_submodules(&mut self.git(&checkout.place))? {
             if let Some(submodule) = checkout.submodule(&path)?
-                && submodule.changed()?
+                && submodule.changed(refs)?
             {
                 return Ok(true);
             }
@@ -473,31 +517,68 @@ impl SubmoduleView {
 }
 
 /// The commit a submodule's HEAD names, read from its files: directly, or through one loose or
-/// packed branch.
-fn submodule_head(git_dir: &Path) -> Option<String> {
+/// packed branch. Packed refs that are too large are refused.
+fn submodule_head(git_dir: &Path, refs: &mut RefRoom) -> Result<Option<String>, Refusal> {
     let object = |bytes: &[u8]| {
         let id = std::str::from_utf8(bytes).ok()?.trim_end().to_owned();
         ProcessGit::validate_object_id(&id).ok().map(|()| id)
     };
-    let head = small_file(&git_dir.join("HEAD")).ok()?;
-    let Some(branch) = head.strip_prefix(b"ref: ") else {
-        return object(&head);
+    let Ok(head) = small_file(&git_dir.join("HEAD")) else {
+        return Ok(None);
     };
-    let branch = std::str::from_utf8(branch).ok()?.trim_end();
+    let Some(branch) = head.strip_prefix(b"ref: ") else {
+        return Ok(object(&head));
+    };
+    let Ok(branch) = std::str::from_utf8(branch).map(str::trim_end) else {
+        return Ok(None);
+    };
     if !branch.starts_with("refs/") || branch.split('/').any(|part| part == "..") {
-        return None;
+        return Ok(None);
     }
     if let Ok(loose) = small_file(&git_dir.join(branch)) {
-        return object(&loose);
+        return Ok(object(&loose));
     }
-    BufReader::new(open_file(&git_dir.join("packed-refs")).ok()?)
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| {
-            let (id, name) = line.split_once(' ')?;
-            (name == branch).then(|| id.to_owned())
-        })
-        .and_then(|id| object(id.as_bytes()))
+    let id = packed_ref(&git_dir.join("packed-refs"), branch, refs)?;
+    Ok(id.and_then(|id| object(&id)))
+}
+
+/// What the packed refs at `path` say for `branch`. No line is kept that is longer than one may be,
+/// and the whole file takes its room, however much of it is read and whatever it grows by meanwhile.
+fn packed_ref(path: &Path, branch: &str, refs: &mut RefRoom) -> Result<Option<Vec<u8>>, Refusal> {
+    let opened = open_file(path).and_then(|file| Ok((file.metadata()?.len(), file)));
+    let Ok((mut taken, file)) = opened else {
+        return Ok(None);
+    };
+    refs.take(taken, path)?;
+    let mut lines = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut read = 0;
+    loop {
+        line.clear();
+        let Ok(length) = (&mut lines)
+            .take(REF_LINE_LIMIT + 1)
+            .read_until(b'\n', &mut line)
+        else {
+            return Ok(None);
+        };
+        if length == 0 {
+            return Ok(None);
+        }
+        read += length as u64;
+        if read > taken {
+            refs.take(read - taken, path)?;
+            taken = read;
+        }
+        if length as u64 > REF_LINE_LIMIT {
+            return Err(RefRoom::too_large(path, "in a line that is too long"));
+        }
+        let mut fields = line.trim_ascii_end().splitn(2, |byte| *byte == b' ');
+        if let (Some(id), Some(name)) = (fields.next(), fields.next())
+            && name == branch.as_bytes()
+        {
+            return Ok(Some(id.to_vec()));
+        }
+    }
 }
 
 /// Mark `path` as changed in the working tree in porcelain records, as Git itself would.
@@ -638,8 +719,12 @@ mod tests {
         Ok(found)
     }
 
+    fn has_changed(checkout: &Checkout) -> bool {
+        checkout.changed(&mut RefRoom::of_a_look()).unwrap()
+    }
+
     fn submodule_changed(path: &Path) -> bool {
-        Checkout::root(path).unwrap().changed().unwrap()
+        has_changed(&Checkout::root(path).unwrap())
     }
 
     #[test]
@@ -694,17 +779,19 @@ mod tests {
             let looked_at = Checkout::root(&tree).unwrap();
             let looked_at = looked_at.submodule(Path::new(name)).unwrap().unwrap();
             swap(&path, &base.join(name), target);
-            assert_eq!(looked_at.changed().unwrap(), holds_a_change, "{name}");
+            assert_eq!(has_changed(&looked_at), holds_a_change, "{name}");
             assert_eq!(submodule_changed(target), !holds_a_change, "{name}");
         }
 
         // The state of the submodule is that of the look too.
         let path = repository(&tree, "c");
         let looked_at = Checkout::root(&path).unwrap();
-        let view = SubmoduleView::of(&looked_at.place).unwrap();
+        let mut refs = RefRoom::of_a_look();
+        let view = SubmoduleView::of(&looked_at.place, &mut refs);
+        let view = view.unwrap().unwrap();
         let other = repository(&base, "other").join(".git");
         swap(&path.join(".git"), &base.join("away"), &other);
-        assert!(!view.changed(&looked_at).unwrap());
+        assert!(!view.changed(&looked_at, &mut refs).unwrap());
     }
 
     /// The repository `name` in `root` with one submodule in the other below it, `levels` of them,
@@ -752,14 +839,41 @@ mod tests {
         let path = repository(root.path(), "sub");
         let head = git(&path, &["rev-parse", "HEAD"]);
         let git_dir = path.join(".git");
-        assert_eq!(submodule_head(&git_dir), Some(head.clone()));
+        let named = || submodule_head(&git_dir, &mut RefRoom::of_a_look()).unwrap();
+        assert_eq!(named(), Some(head.clone()));
         assert!(!submodule_changed(&path));
         git(&path, &["pack-refs", "--all"]);
-        assert_eq!(submodule_head(&git_dir), Some(head.clone()));
+        assert_eq!(named(), Some(head.clone()));
         git(&path, &["checkout", "--quiet", "--detach"]);
-        assert_eq!(submodule_head(&git_dir), Some(head));
+        assert_eq!(named(), Some(head));
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/absent\n").unwrap();
-        assert_eq!(submodule_head(&git_dir), None);
+        assert_eq!(named(), None);
         assert!(submodule_changed(&path));
+    }
+
+    #[test]
+    fn packed_refs_are_read_within_their_room() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("packed-refs");
+        let asked = |room: u64| {
+            let mut refs = RefRoom { left: room };
+            packed_ref(&path, "refs/heads/a", &mut refs)
+                .map(|id| (id, refs.left))
+                .map_err(|refusal| refusal.code)
+        };
+        assert_eq!(asked(0), Ok((None, 0)), "no file");
+
+        let longest = "#".repeat(64 * 1024 - 1);
+        let text = format!("{longest}\n12 refs/heads/a\n34 refs/heads/b\n");
+        std::fs::write(&path, &text).unwrap();
+        let length = text.len() as u64;
+        assert_eq!(asked(length + 7), Ok((Some(b"12".to_vec()), 7)));
+        assert_eq!(asked(length - 1), Err(TREE_TOO_LARGE.into()));
+
+        // One octet more, with a line end and without one.
+        for end in ["\n12 refs/heads/a\n", ""] {
+            std::fs::write(&path, format!("{longest}##{end}")).unwrap();
+            assert_eq!(asked(u64::MAX), Err(TREE_TOO_LARGE.into()));
+        }
     }
 }

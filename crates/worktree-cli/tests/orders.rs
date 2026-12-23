@@ -39,7 +39,7 @@ const GATE: &str = "WORKTREE_TEST_GATE";
 /// The directory of a tree that a link takes the place of while Git hashes files, or the file of
 /// one that holds something else while Git lists what is kept.
 const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
-/// The directory of a tree that is filled during an order.
+/// The directory of a tree that is filled during an order, or the file that grows.
 const FILLED: &str = "WORKTREE_TEST_FILLED";
 
 const RIGHT: &str = "checkouts.orders.test";
@@ -85,6 +85,7 @@ const CASES: &[(&str, fn())] = &[
     ("the_keep_files_of_a_tree_have_a_bound", keep_files),
     ("the_patterns_of_keep_files_have_the_bound", keep_patterns),
     ("git_gets_the_keep_file_that_was_read", keep_file_read),
+    ("the_refs_of_a_submodule_have_a_bound", submodule_refs),
     (
         "a_link_in_the_place_of_a_directory_is_not_followed",
         swapped,
@@ -212,14 +213,14 @@ fn assert_no_hooks(args: &[OsString]) {
     }
 }
 
-fn stand_in(args: &[OsString]) -> ExitCode {
+/// What holds for every Git call of the service.
+fn assert_of_the_service(args: &[OsString]) {
     assert_no_hooks(args);
     assert!(
         ["commit-tree", "--no-gpg-sign"].map(|word| args.iter().any(|arg| arg == word))
             != [true, false],
         "no commit of the service is signed: {args:?}"
     );
-    let adds = args.iter().any(|arg| arg == "add");
     // The checkout alone may have to get content a partial clone left out.
     let transports = std::env::var_os("GIT_ALLOW_PROTOCOL");
     if args.iter().any(|arg| arg == "reset") {
@@ -227,6 +228,11 @@ fn stand_in(args: &[OsString]) -> ExitCode {
     } else {
         assert_eq!(transports, Some(OsString::new()), "{args:?}");
     }
+}
+
+fn stand_in(args: &[OsString]) -> ExitCode {
+    assert_of_the_service(args);
+    let adds = args.iter().any(|arg| arg == "add");
     let step = std::env::var(STEP).unwrap_or_default();
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
     match what {
@@ -290,6 +296,13 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             let (word, kind) = when.split_once(':').unwrap();
             if args.iter().any(|arg| arg == word) {
                 fill(kind);
+            }
+            return real(args);
+        }
+        "grow" => {
+            let file = PathBuf::from(std::env::var_os(FILLED).unwrap());
+            if args.iter().any(|arg| arg == when) && file.exists() {
+                std::fs::write(file, format!("{}\n", "#".repeat(99)).repeat(20_000)).unwrap();
             }
             return real(args);
         }
@@ -2150,10 +2163,10 @@ fn keep_file_read() {
     // Git read a file of the service, which is gone with the order.
     let own = world.base().join("state/worktree/orders/keep-files");
     let noted = std::fs::read_to_string(world.base().join("count")).unwrap();
-    assert!(!noted.is_empty());
+    assert_ne!(noted, "");
     for line in noted.lines() {
-        let path = line.strip_prefix("700 600 ").expect(line);
-        assert_eq!(Path::new(path).parent().unwrap(), own);
+        let file = line.strip_prefix("700 600 ").expect(line);
+        assert_eq!(Path::new(file).parent().unwrap(), own);
     }
     assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
     drop(service);
@@ -2311,6 +2324,53 @@ fn later_paths() {
         std::fs::remove_dir_all(tree.join("filled")).unwrap();
         assert_eq!(caller.state(&finish(&id)), "finished", "{step}");
         assert!(world.patch(&id).contains("+kept\n"));
+    }
+}
+
+/// The packed refs of a submodule are read within bounds, wherever they lie and whenever they grew.
+fn submodule_refs() {
+    let mut world = World::new();
+    let repository = world.repository.clone();
+    let module = format!("160000,{},module", world.commit);
+    git(
+        &repository,
+        &["update-index", "--add", "--cacheinfo", &module],
+    );
+    git(&repository, &["commit", "-m", "module"]);
+    git(&repository, &["push", "--quiet", "origin", "main"]);
+    world.commit = git(&repository, &["rev-parse", "HEAD"]);
+    let trees = world.base().join("state/worktree/trees/test/demo");
+    let mut command = world.service("grow:status");
+    command.env(FILLED, trees.join("grows/module/.git/packed-refs"));
+    let service = World::listening(command).unwrap();
+    let mut caller = world.call(&service);
+    let elsewhere = world.base().join("elsewhere");
+    for (id, length) in [("line", 500_000), ("grows", 100), ("outside", 1 << 26)] {
+        assert_eq!(caller.state(&world.make(id)), "made");
+        let entry = trees.join(id).join("module/.git");
+        let state = if id == "outside" {
+            work::write(&entry, &format!("gitdir: {}\n", elsewhere.display()));
+            &elsewhere
+        } else {
+            &entry
+        };
+        work::write(&state.join("HEAD"), "ref: refs/heads/x\n");
+        // Zeros without a line end.
+        std::fs::File::create(state.join("packed-refs"))
+            .and_then(|file| file.set_len(length))
+            .unwrap();
+        let refused = refusal("finish", id, "tree-too-large");
+        for _ in 0..2 {
+            assert_eq!(caller.answer(&finish(id)), refused);
+            assert_eq!(caller.state(&look(id)), "made");
+            assert_eq!(world.archives(id), [] as [&str; 0]);
+        }
+        if entry.is_dir() {
+            std::fs::remove_dir_all(&entry).unwrap();
+        } else {
+            std::fs::remove_file(&entry).unwrap();
+        }
+        assert_eq!(caller.state(&finish(id)), "finished");
     }
 }
 

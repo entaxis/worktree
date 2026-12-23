@@ -1982,19 +1982,13 @@ fn verify_residue(repository: &Path, root: &Path, head: &str) -> Result<(), Refu
 
 /// Accept the tree's own `.git` file only while it names an administrative worktree directory.
 fn gitfile_points_into(path: &Path, worktrees: &Path) -> Result<bool, Refusal> {
-    let contents = std::fs::read_to_string(path).map_err(|error| {
-        Refusal::new(
-            "worktree-path-inspection-failed",
-            format!("{}: {error}", path.display()),
-        )
-    })?;
-    Ok(contents
-        .strip_prefix("gitdir: ")
-        .map(str::trim_end)
-        .is_some_and(|target| {
-            let target = Path::new(target);
-            target.parent() == Some(worktrees)
-        }))
+    let contents = tree::small_file(path)
+        .map_err(|error| Refusal::new("worktree-path-inspection-failed", error))?;
+    let Some(target) = contents.strip_prefix(b"gitdir: ") else {
+        return Ok(false);
+    };
+    let target = path_from_git_bytes(target.trim_ascii_end())?;
+    Ok(target.parent() == Some(worktrees))
 }
 
 #[cfg(test)]

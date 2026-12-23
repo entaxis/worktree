@@ -98,11 +98,15 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
     registry.prepare_orders().unwrap();
     let config = load_config(&config_path().unwrap()).unwrap();
     let policy = resolve_policy(&config, repository).unwrap().clone();
+    let tree = TreeBounds {
+        bytes: whole(1_000_000),
+        path_bytes: whole(1_000_000),
+    };
     let git = ProcessGit::for_orders(
         state.join("orders"),
         OrderPrograms::default(),
         Duration::from_secs(1000),
-        whole(1_000_000),
+        tree,
     )
     .unwrap();
     let manager =
@@ -111,10 +115,7 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
     let settings = DeskSettings {
         base: GitRevision::new("refs/remotes/origin/main").unwrap(),
         trees: many,
-        tree: TreeBounds {
-            bytes: whole(1_000_000),
-            path_bytes: whole(1_000_000),
-        },
+        tree,
         work: WorkSettings {
             author,
             keep_files: whole(1000),

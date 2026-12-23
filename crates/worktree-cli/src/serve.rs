@@ -439,11 +439,11 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         merge_drivers: settings.merge_drivers.clone(),
     };
     let locks = state.join("orders");
-    let git = ProcessGit::for_orders(locks, programs, limit, settings.tree_path_bytes)
-        .map_err(anyhow::Error::new)?;
+    let allowed = settings.of_the_desk().map_err(anyhow::Error::new)?;
+    let git =
+        ProcessGit::for_orders(locks, programs, limit, allowed.tree).map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
-    let allowed = settings.of_the_desk().map_err(anyhow::Error::new)?;
     OrderDesk::new(
         manager,
         policy.clone(),

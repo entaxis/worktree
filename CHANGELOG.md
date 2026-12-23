@@ -23,7 +23,8 @@
 - The setting `tree_path_bytes` bounds the paths of a tree's entries together, and `finish` and `keep` refuse
   a tree above it as `tree-paths-too-large`. `GitPort::require_finishable` takes both bounds as `TreeBounds`.
   What the service takes from one listing of Git, and each later walk of the tree, has the same bound.
-  `ProcessGit::for_orders` takes it as its last argument, and `without_answer` is true for the refusal.
+  `ProcessGit::for_orders` takes both bounds as its last argument, and `without_answer` is true for the
+  refusal.
 - `worktree serve` has 16 places for callers and 16 for handshakes. The oldest handshake that is not done
   gives way to a new connection. 64 connections are open at once, those that are being closed included.
 - `finish` of `worktree serve` is refused as `archives-set-aside` while three archives of its tree are set
@@ -49,6 +50,8 @@
 - The index of a tree, or of a populated submodule in it, that records a submodule at an absolute path or
   at one with `..` or `.git` is refused as `submodule-path-invalid`.
 - A tree with populated submodules nested deeper than 16 is refused as `submodules-too-deep`.
+- A tree is refused as `tree-too-large` when the `packed-refs` of a populated submodule has a line of more than
+  65536 octets. In `worktree serve` these files also have at most `tree_bytes` together.
 - The one Git command that may start a hook is the `git worktree add` of `create`.
 - New dependencies `rustls` with `ring`, `rustls-webpki`, which `rustls` brings along, and `rustix`, which
   others here brought along before.

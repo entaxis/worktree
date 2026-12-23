@@ -14,10 +14,11 @@
 //! What such a process takes from one call has a bound as well: the paths in it have the same
 //! [room](Paths) as those one walk of a tree finds, and of the errors the beginning is kept.
 
-use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT, TREE_PATHS_TOO_LARGE};
+use b10x_worktree::{
+    GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT, TREE_PATHS_TOO_LARGE, TreeBounds,
+};
 use b10x_worktree_domain::Refusal;
 use std::io::{Error, ErrorKind, PipeReader, PipeWriter, Read, Result as IoResult, Write as _};
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 struct Bounds {
     /// The longest a Git call may take.
     limit: Duration,
-    /// The most bytes the paths may have together that one listing or one walk finds.
-    paths: NonZeroU64,
+    /// The largest tree an order reads. Its bound for paths is also that of one listing or one walk.
+    largest: TreeBounds,
     /// Where the process puts what Git is to read as a file.
     files: PathBuf,
 }
@@ -40,16 +41,16 @@ static BOUNDS: OnceLock<Bounds> = OnceLock::new();
 const ERRORS: u64 = 64 * 1024;
 
 /// From now on this process serves orders. `limit` is the longest a Git call of it may take, and
-/// `paths` the most bytes of paths it takes from one listing or finds in one walk. What it writes for
-/// Git to read as a file goes into the directory `files`.
+/// `largest` bounds the paths it takes from one listing or finds in one walk, and what it reads of
+/// the refs of submodules. What it writes for Git to read as a file goes into the directory `files`.
 pub(crate) fn serve_orders(
     limit: Duration,
-    paths: NonZeroU64,
+    largest: TreeBounds,
     files: PathBuf,
 ) -> Result<(), Refusal> {
     let bounds = Bounds {
         limit,
-        paths,
+        largest,
         files,
     };
     BOUNDS.set(bounds).map_err(|_| {
@@ -63,6 +64,13 @@ pub(crate) fn serve_orders(
 /// Where a process that serves orders puts what Git is to read as a file.
 pub(crate) fn own_files() -> Option<&'static Path> {
     BOUNDS.get().map(|bounds| bounds.files.as_path())
+}
+
+/// The most bytes the files of a tree have together that this process reads.
+pub(crate) fn file_bytes() -> u64 {
+    BOUNDS
+        .get()
+        .map_or(u64::MAX, |bounds| bounds.largest.bytes.get())
 }
 
 /// Whether this process serves orders.
@@ -83,7 +91,11 @@ impl Paths {
 
     /// The room in this process. Where it serves no orders, there is always some left.
     pub(crate) fn of_this_process() -> Self {
-        Self::within(BOUNDS.get().map_or(u64::MAX, |bounds| bounds.paths.get()))
+        Self::within(
+            BOUNDS
+                .get()
+                .map_or(u64::MAX, |bounds| bounds.largest.path_bytes.get()),
+        )
     }
 
     /// Take the room of a path of `bytes`, or of a part of one.
