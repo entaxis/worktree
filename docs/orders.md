@@ -15,6 +15,7 @@ listen = "127.0.0.1:7421"
 repository = "/srv/checkouts/example"
 base = "refs/remotes/origin/main"
 trees = 8
+filters = []
 certificate = "/run/worktree/server.pem"
 key = "/run/worktree/server.key"
 client_ca = "/run/worktree/client-ca.pem"
@@ -27,6 +28,7 @@ client_name = "checkouts.example.internal"
 | `repository` | The primary checkout the trees belong to. An activated profile has to contain it. |
 | `base` | The branch an ordered commit has to be on: the commit is its tip or an ancestor of it. |
 | `trees` | How many trees of orders may stand at once, 1 or more. A finished tree stands until it is removed. |
+| `filters` | The names of the content filters that may be set for the repository, `[]` for none. See [What runs on the machine](#what-runs-on-the-machine). |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
 | `client_name` | The DNS name the client's certificate has to carry. |
@@ -119,7 +121,8 @@ ones. A string escapes only what JSON demands.
 | `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
-| `filter-in-tree` | `make`, `finish` | A content filter of the repository would run a file of the tree. |
+| `filter-not-allowed` | `make`, `finish` | A content filter is set for the repository that `filters` does not list. |
+| `filter-in-tree` | `make`, `finish` | A listed content filter would run a file of the tree. |
 | `tree-not-made` | `make` | Git did not make the tree. The same order tries again. |
 | `id-unknown` | `look`, `finish` | No order of this id was saved. |
 | `tree-not-ready` | `finish` | The `make` of this id has not ended, or was refused. |
@@ -162,11 +165,19 @@ An ordered commit is somebody else's work, so the service lets Git start no file
   `git-version-not-supported`.
 - The repository's content filters stay in force, because they decide what a file holds. Before Git
   fills a tree and before a `finish`, the service reads every `filter.<name>.clean`, `.smudge` and
-  `.process` Git would use. One that names a file of the tree is refused as `filter-in-tree`. A filter
-  is a program found on `PATH` or named by an absolute path outside the tree, and its arguments name
-  nothing at the top of the tree, no relative path, and nothing a shell puts together (`$` or a
-  backtick). It gets what the commit holds, so the repository should name only filters that may take
-  anybody's content.
+  `.process` in the settings Git would use, those of the machine and of the account included.
+  - A `<name>` that `filters` does not list is refused as `filter-not-allowed`, whatever the value is and
+    whether or not a file uses the filter. The same look at the start of the service refuses the start.
+  - A listed one that names a file of the tree is refused as `filter-in-tree`. A filter is a program
+    found on `PATH` or named by an absolute path outside the tree, and its arguments name nothing at the
+    top of the tree, no relative path, and nothing a shell puts together (`$` or a backtick).
+
+To list a name means that its program gets whatever anybody's commit holds, and that a program which
+reads settings from the tree follows the commit's: `git-lfs` reads `.lfsconfig`. List only a filter that
+may do so.
+
+A setting can hang on a condition (`includeIf`). One whose condition holds in the new tree alone is seen
+at `finish` and not at `make`, which looks before the tree stands.
 
 ## Durable state
 

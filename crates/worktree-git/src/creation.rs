@@ -6,7 +6,7 @@
 
 use crate::tree::{ManagedTree, git};
 use crate::{ProcessGit, gitfile_points_into};
-use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, GitPort as _};
+use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, FILTER_NOT_ALLOWED, GitPort as _};
 use b10x_worktree_domain::{CreatePlan, Refusal, WorktreeId, runs_file_of_tree};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -253,39 +253,81 @@ impl ProcessGit {
         )
     }
 
-    /// Refuse when a filter the repository's settings name would run a file of the tree at `path`,
-    /// which stands at `commit` or will.
-    pub(crate) fn no_filter_in_tree(
+    /// Refuse a filter of the repository's settings that `allowed` does not name, and one that
+    /// would run a file of `tree`: a path, and the commit the tree there stands at or will.
+    pub(crate) fn only_filters(
+        repository: &Path,
+        allowed: &BTreeSet<String>,
+        tree: Option<(&Path, &str)>,
+    ) -> Result<(), Refusal> {
+        // A tree that stands can have settings of its own.
+        let standing = tree.and_then(|(path, _)| ManagedTree::prove(repository, path).ok());
+        let in_repository = || {
+            let mut command = git();
+            command.arg("-C").arg(repository);
+            command
+        };
+        let mut command = standing
+            .as_ref()
+            .map_or_else(in_repository, ManagedTree::git);
+        let filters = Self::filters(&mut command)?;
+        if let Some(Filter { name, key, .. }) = filters
+            .iter()
+            .find(|filter| !allowed.contains(&filter.name))
+        {
+            return Err(Refusal::new(
+                FILTER_NOT_ALLOWED,
+                format!("{key} is set, and `{name}` is not in the list of allowed filters"),
+            ));
+        }
+        let Some((path, commit)) = tree else {
+            return Ok(());
+        };
+        let names = Self::names_at_top(repository, path, commit, standing.is_some())?;
+        match filters
+            .iter()
+            .find(|filter| runs_file_of_tree(&filter.program, path, &names))
+        {
+            Some(Filter { key, program, .. }) => {
+                Err(Refusal::new(FILTER_IN_TREE, format!("{key} = {program}")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The names at the top of `commit`, and with `standing` of the directory at `path` too.
+    fn names_at_top(
         repository: &Path,
         path: &Path,
         commit: &str,
-    ) -> Result<(), Refusal> {
+        standing: bool,
+    ) -> Result<BTreeSet<String>, Refusal> {
         Self::validate_object_id(commit)?;
-        let unread = |error: std::io::Error| {
-            Refusal::new(
-                "worktree-path-inspection-failed",
-                format!("{}: {error}", path.display()),
-            )
-        };
         let listed = Self::output_bytes(repository, ["ls-tree", "-z", "--name-only", commit])?;
         let mut names: BTreeSet<String> = listed
             .split(|octet| *octet == 0)
             .filter(|name| !name.is_empty())
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect();
-        // A tree that stands can have settings and files of its own.
-        let mut command = git();
-        command.arg("-C").arg(repository);
-        if let Ok(tree) = ManagedTree::prove(repository, path) {
-            command = tree.git();
+        if standing {
+            let unread = |error: std::io::Error| {
+                Refusal::new(
+                    "worktree-path-inspection-failed",
+                    format!("{}: {error}", path.display()),
+                )
+            };
             for entry in std::fs::read_dir(path).map_err(unread)? {
                 let name = entry.map_err(unread)?.file_name();
                 names.insert(name.to_string_lossy().into_owned());
             }
         }
+        Ok(names)
+    }
+
+    /// Every setting that names the program of a content filter, as `command` reads the settings.
+    fn filters(command: &mut Command) -> Result<Vec<Filter>, Refusal> {
         let settings = command
-            .args(["config", "-z", "--get-regexp"])
-            .arg(r"^filter\..*\.(clean|smudge|process)$")
+            .args(["config", "-z", "--get-regexp", r"^filter\."])
             .output()
             .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
         // One is the status for no setting of the names.
@@ -295,15 +337,22 @@ impl ProcessGit {
                 String::from_utf8_lossy(&settings.stderr).trim().to_owned(),
             ));
         }
-        for setting in settings.stdout.split(|octet| *octet == 0) {
-            let setting = String::from_utf8_lossy(setting);
-            if let Some((name, program)) = setting.split_once('\n')
-                && runs_file_of_tree(program, path, &names)
-            {
-                return Err(Refusal::new(FILTER_IN_TREE, format!("{name} = {program}")));
-            }
-        }
-        Ok(())
+        Ok(settings
+            .stdout
+            .split(|octet| *octet == 0)
+            .filter_map(|setting| {
+                let setting = String::from_utf8_lossy(setting);
+                let (key, program) = setting.split_once('\n').unwrap_or((&setting, ""));
+                let (name, part) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+                ["clean", "smudge", "process"]
+                    .contains(&part)
+                    .then(|| Filter {
+                        name: name.to_owned(),
+                        key: key.to_owned(),
+                        program: program.to_owned(),
+                    })
+            })
+            .collect())
     }
 
     /// Whether `commit` is `branch` or an ancestor of it, both commit ids.
@@ -320,6 +369,14 @@ impl ProcessGit {
         )?;
         Ok(beyond.trim().is_empty())
     }
+}
+
+/// A setting that names the program of a content filter.
+struct Filter {
+    name: String,
+    key: String,
+    /// Empty where the key has no value.
+    program: String,
 }
 
 fn remove_if_present(path: &Path) -> Result<(), Refusal> {

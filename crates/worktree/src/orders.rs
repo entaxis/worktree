@@ -5,8 +5,8 @@
 //! state a kill can leave.
 
 use crate::{
-    CREATION_RUNNING, Clock, FILTER_IN_TREE, FinishOptions, GitPort, RegistryPort, WorktreeManager,
-    require_canonical_policy,
+    CREATION_RUNNING, Clock, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions, GitPort,
+    RegistryPort, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -40,6 +40,7 @@ pub struct OrderDesk<G, R, C> {
     repository: PathBuf,
     base: GitRevision,
     trees: NonZeroUsize,
+    filters: BTreeSet<String>,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
     report: fn(&OrderName, OrderRefusal, &Refusal),
@@ -78,6 +79,7 @@ impl Stop {
         match refusal.code.as_str() {
             CREATION_RUNNING => Self::Running,
             FILTER_IN_TREE => Self::Refused(OrderRefusal::FilterInTree, refusal),
+            FILTER_NOT_ALLOWED => Self::Refused(OrderRefusal::FilterNotAllowed, refusal),
             _ => Self::Refused(OrderRefusal::TreeNotMade, refusal),
         }
     }
@@ -94,7 +96,8 @@ where
     C: Clock,
 {
     /// A desk for the repository at `repository`, whose trees start from commits on `base` and of
-    /// which at most `trees` stand at once.
+    /// which at most `trees` stand at once. `filters` names the content filters that may be set
+    /// there; with another one there is no desk.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
@@ -103,17 +106,20 @@ where
         repository: &Path,
         base: GitRevision,
         trees: NonZeroUsize,
+        filters: BTreeSet<String>,
         report: fn(&OrderName, OrderRefusal, &Refusal),
     ) -> Result<Self, Refusal> {
         require_canonical_policy(&policy)?;
         let repository = manager.git.repository_snapshot(repository)?.root;
         manager.git.resolve_revision(&repository, base.as_str())?;
+        manager.git.require_filters(&repository, &filters, None)?;
         Ok(Self {
             manager,
             policy,
             repository,
             base,
             trees,
+            filters,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
             report,
@@ -289,7 +295,7 @@ where
                 record.lifecycle,
                 Lifecycle::Provisioning | Lifecycle::Failed
             ) {
-                self.require_no_filter_in_tree(saved, &record.path)
+                self.require_filters(saved, &record.path)
                     .and_then(|()| self.manager.resume_create(&self.policy, &record, commit))
                     .map_err(Stop::not_made)?;
             }
@@ -315,18 +321,21 @@ where
             .map_err(taken)?;
         // The record's creation time names the order it belongs to.
         plan.planned_at = saved.saved_at;
-        self.require_no_filter_in_tree(saved, &plan.path)
+        self.require_filters(saved, &plan.path)
             .map_err(Stop::not_made)?;
         let _place = self.place(&saved.id)?;
         self.manager.create(&self.policy, &plan).map_err(taken)?;
         Ok(plan.path)
     }
 
-    /// A commit is somebody else's work, so Git may not run a file of it as a filter.
-    fn require_no_filter_in_tree(&self, saved: &OrderRecord, tree: &Path) -> Result<(), Refusal> {
-        self.manager
-            .git
-            .require_no_filter_in_tree(&self.repository, tree, saved.commit.as_str())
+    /// A commit is somebody else's work: Git may hand it to a listed filter alone, and may not run
+    /// a file of it as one.
+    fn require_filters(&self, saved: &OrderRecord, tree: &Path) -> Result<(), Refusal> {
+        self.manager.git.require_filters(
+            &self.repository,
+            &self.filters,
+            Some((tree, saved.commit.as_str())),
+        )
     }
 
     fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
@@ -454,7 +463,7 @@ where
             archive: true,
         };
         let finished = self
-            .require_no_filter_in_tree(saved, path)
+            .require_filters(saved, path)
             .and_then(|()| self.manager.finish_with(path, options));
         match finished {
             Ok(finished) => finished.evidence.head.ok_or_else(gone),
@@ -466,6 +475,7 @@ where
                     "live-session" => OrderRefusal::TreeInUse,
                     "worktree-locked" => OrderRefusal::TreeLocked,
                     FILTER_IN_TREE => OrderRefusal::FilterInTree,
+                    FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
                     _ => OrderRefusal::TreeNotFinished,
                 };
                 Err(Stop::Refused(refusal, reason))

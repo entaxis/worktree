@@ -26,6 +26,7 @@ use rustls::{
     SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -49,7 +50,7 @@ type Desk = OrderDesk<ProcessGit, SqliteRegistry, SystemClock>;
 
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
-    /// Settings of the service: address, repository, base branch and certificate files.
+    /// Settings of the service: address, repository, limits and certificate files.
     #[arg(long)]
     settings: PathBuf,
 }
@@ -62,6 +63,7 @@ struct Settings {
     repository: PathBuf,
     base: String,
     trees: NonZeroUsize,
+    filters: BTreeSet<String>,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -336,6 +338,7 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         &settings.repository,
         GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
         settings.trees,
+        settings.filters.clone(),
         report,
     )
     .map_err(anyhow::Error::new)

@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 19] = [
+    let tests: [(&str, fn()); 20] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -63,6 +63,7 @@ fn main() -> ExitCode {
         ("one_service_serves_a_registry", one_service),
         ("no_hook_starts", no_hooks),
         ("a_filter_in_the_tree_is_refused", filters),
+        ("a_filter_nobody_listed_is_refused", other_filters),
         ("only_so_many_trees_stand_at_once", trees_at_once),
         ("the_settings_are_checked_at_the_start", settings),
     ];
@@ -357,7 +358,7 @@ impl World {
             base.join("serve.toml"),
             format!(
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
-                 base = 'refs/remotes/origin/main'\ntrees = {trees}\n\
+                 base = 'refs/remotes/origin/main'\ntrees = {trees}\nfilters = []\n\
                  certificate = '{}'\nkey = '{}'\n\
                  client_ca = '{}'\nclient_name = '{RIGHT}'\n",
                 self.repository.display(),
@@ -367,6 +368,15 @@ impl World {
             ),
         )
         .unwrap();
+    }
+
+    /// List the content filter `name` in the settings.
+    fn allow_filter(&self, name: &str) {
+        let path = self.base().join("serve.toml");
+        let settings = std::fs::read_to_string(&path).unwrap();
+        let listed = settings.replace("filters = []", &format!("filters = ['{name}']"));
+        assert_ne!(listed, settings);
+        std::fs::write(path, listed).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -415,11 +425,7 @@ impl World {
 
     /// The code and the message the service is refused with at its start.
     fn not_started(&self, step: &str) -> (String, String) {
-        let output = self.service(step).arg("--json").output().unwrap();
-        assert!(!output.status.success());
-        let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
-        let text = |field: &str| refused[field].as_str().unwrap().to_owned();
-        (text("code"), text("message"))
+        refused_start(self.service(step))
     }
 
     /// Start the service with Git doing `step`; `None` when it ended before it listened.
@@ -568,6 +574,25 @@ impl Drop for Service {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The code and the message `command` refuses to start the service with.
+fn refused_start(mut command: Command) -> (String, String) {
+    command.arg("--json");
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut service = Service {
+        child: child.spawn().unwrap(),
+        address: SocketAddr::from(([127, 0, 0, 1], 0)),
+    };
+    let mut line = String::new();
+    BufReader::new(service.child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "", "the service does not listen");
+    let refused: Value = serde_json::from_reader(service.child.stderr.take().unwrap()).unwrap();
+    assert!(!service.child.wait().unwrap().success());
+    let text = |field: &str| refused[field].as_str().unwrap().to_owned();
+    (text("code"), text("message"))
 }
 
 fn make(id: &str, purpose: &str, commit: &str) -> String {
@@ -1253,6 +1278,7 @@ fn filters() {
     );
     assert_eq!(world.started(), "tools/filter\n", "Git itself starts it");
 
+    world.allow_filter("own");
     let service = world.serve();
     let mut caller = world.call(&service);
     for command in [
@@ -1283,6 +1309,42 @@ fn filters() {
     assert_eq!(caller.state(&look("a")), "made");
     assert_eq!(world.started(), "");
     world.set("filter.own.clean", outside.to_str().unwrap());
+    assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+/// A filter gets what anybody's commit holds, so one that is set has to be listed as well.
+fn other_filters() {
+    let world = World::new();
+    world.set("filter.own.clean", "cat");
+    let (code, message) = world.not_started("");
+    assert_eq!(code, "filter-not-allowed");
+    assert!(message.contains("filter.own.clean"), "{message}");
+    git(
+        &world.repository,
+        &["config", "--unset", "filter.own.clean"],
+    );
+
+    world.allow_filter("own");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let made = caller.answer(&world.make("a"));
+    world.assert_one_tree("a", &made);
+    world.set("filter.own.clean", "cat");
+    for part in ["clean", "smudge", "process"] {
+        let key = format!("filter.own.er.{part}");
+        world.set(&key, "cat");
+        let refused = refusal("make", "b", "filter-not-allowed");
+        assert_eq!(caller.answer(&world.make("b")), refused, "{part}");
+        assert_eq!(caller.state(&look("b")), "interrupted");
+        world.has_no_record("b");
+        let refused = refusal("finish", "a", "filter-not-allowed");
+        assert_eq!(caller.answer(&finish("a")), refused, "{part}");
+        assert_eq!(caller.state(&look("a")), "made");
+        git(&world.repository, &["config", "--unset", &key]);
+    }
+    assert_eq!(world.archives("a"), [] as [String; 0]);
+    let made = caller.answer(&world.make("b"));
+    world.assert_one_tree("b", &made);
     assert_eq!(caller.state(&finish("a")), "finished");
 }
 

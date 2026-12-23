@@ -229,6 +229,8 @@ pub enum OrderRefusal {
     TooManyTrees,
     /// A filter of the repository would run a file of the tree.
     FilterInTree,
+    /// A filter is set that the service's settings do not list.
+    FilterNotAllowed,
     /// Git did not make the tree.
     TreeNotMade,
     /// No order of this id was saved.
@@ -521,6 +523,7 @@ mod tests {
             OrderRefusal::TreeNotMade,
             OrderRefusal::TooManyTrees,
             OrderRefusal::FilterInTree,
+            OrderRefusal::FilterNotAllowed,
         ] {
             assert!(!refusal.ends_a_make());
             assert_eq!(refusal.stored(), None);

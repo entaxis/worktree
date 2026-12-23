@@ -1338,13 +1338,13 @@ impl GitPort for ProcessGit {
         Self::commit_is_on(repository, commit, branch)
     }
 
-    fn require_no_filter_in_tree(
+    fn require_filters(
         &self,
         repository: &Path,
-        tree: &Path,
-        commit: &str,
+        allowed: &BTreeSet<String>,
+        tree: Option<(&Path, &str)>,
     ) -> Result<(), Refusal> {
-        Self::no_filter_in_tree(repository, tree, commit)
+        Self::only_filters(repository, allowed, tree)
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {

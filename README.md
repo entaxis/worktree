@@ -502,9 +502,9 @@ involved. Configuration and workspace-policy schemas also remain on version 1.
 look what became of it, and finish it. It listens on a loopback address alone, over TLS 1.3, and accepts
 only a client with the certificate made for this right. An order is one JSON object on one line, and its
 id is its key: the same order gets its first answer again, also after a kill of either side. The service
-is off until somebody starts it. It starts no hook, refuses a content filter that is a file of the tree,
-and makes no more trees than its settings allow. [Typed orders](docs/orders.md) is the whole protocol
-(`orders/1`).
+is off until somebody starts it. It starts no hook and no content filter that its settings do not list or
+that is a file of the tree, and makes no more trees than its settings allow. [Typed orders](docs/orders.md)
+is the whole protocol (`orders/1`).
 
 ## Embed
 

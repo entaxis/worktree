@@ -255,7 +255,8 @@ independent policy: every decision must come from the public façade.
   alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
   changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
   answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is somebody
-  else's work: Git starts no file of it, neither as a hook nor as a filter (`runs_file_of_tree`).
+  else's work: Git starts no file of it, neither as a hook nor as a filter (`runs_file_of_tree`), and
+  hands it to no filter the settings do not list.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.

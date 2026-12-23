@@ -12,6 +12,7 @@ use b10x_worktree_domain::{
     WorktreeRecord, WorktreeSnapshot, contents_after_strip, decide_archive_prune,
     decide_archive_strip, require_child,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 mod inspection;
@@ -23,6 +24,8 @@ pub use orders::{OrderDesk, OrderPort};
 pub const CREATION_RUNNING: &str = "creation-running";
 /// Refusal code of a content filter whose command would run a file of the tree.
 pub const FILTER_IN_TREE: &str = "filter-in-tree";
+/// Refusal code of a content filter that is set and that nobody allowed.
+pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {
@@ -83,13 +86,14 @@ pub trait GitPort: Send + Sync {
             ),
         ))
     }
-    /// Refuse as [`FILTER_IN_TREE`] when a content filter the settings of `repository` name would
-    /// run a file of the tree at `tree`, which stands at `commit` or will. The default refuses.
-    fn require_no_filter_in_tree(
+    /// Refuse as [`FILTER_NOT_ALLOWED`] when the settings of `repository` hold a content filter
+    /// whose name is not in `allowed`, and as [`FILTER_IN_TREE`] when one would run a file of
+    /// `tree`: a path, and the commit the tree there stands at or will. The default refuses.
+    fn require_filters(
         &self,
         repository: &Path,
-        _tree: &Path,
-        _commit: &str,
+        _allowed: &BTreeSet<String>,
+        _tree: Option<(&Path, &str)>,
     ) -> Result<(), Refusal> {
         Err(Refusal::new(
             "filters-unsupported",

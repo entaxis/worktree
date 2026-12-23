@@ -344,8 +344,9 @@ derives what a kill left from the saved order and the registry's record of the t
 CLI crate reads lines, checks certificates and decides nothing. A creation that was interrupted is taken
 up by `GitPort::resume_detached`, which completes the checkout Git still marks as locked or clears a tree
 Git had not begun to fill. `ProcessGit::for_orders` starts no hook, and
-`GitPort::require_no_filter_in_tree` refuses a filter that is a file of the tree; what counts as one is
-decided in the domain crate. [Typed orders](orders.md) holds the protocol and every state a kill can leave.
+`GitPort::require_filters` refuses a filter the settings do not list and one that is a file of the tree;
+what counts as one is decided in the domain crate. [Typed orders](orders.md) holds the protocol and every
+state a kill can leave.
 
 ### Seeding the Cargo target
 
