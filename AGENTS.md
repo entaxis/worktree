@@ -269,7 +269,7 @@ independent policy: every decision must come from the public façade.
   `ProcessGit::finished`, which leaves more room beside each path. A file or directory
   an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a
   walk holds one directory open. What the service says to its operator goes through `notes::note`, which
-  waits for nobody.
+  waits for nobody, and the last line of a process through `notes::end`, which waits for a bounded time.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.

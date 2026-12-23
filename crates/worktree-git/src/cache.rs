@@ -104,9 +104,9 @@ pub(crate) struct KeepSnapshot {
 }
 
 impl KeepSnapshot {
-    /// Read the keep files and what they keep. Only a failing Git refuses, and a tree with more
-    /// paths than this process has [room](Paths) for or with keep files above its
-    /// [limit](keep_files_limit).
+    /// Read the keep files and what they keep. Only a failing Git refuses, a root's file this
+    /// process cannot [copy](own_keep_file) for Git, and a tree with more paths than this process has
+    /// [room](Paths) for or with keep files above its [limit](keep_files_limit).
     pub(crate) fn read(tree: &ManagedTree) -> Result<Self, Refusal> {
         Ok(match keep_files(tree.path(), None) {
             Err(refusal) if without_answer(&refusal) || refusal.code == WORKTREEKEEP_TOO_LARGE => {

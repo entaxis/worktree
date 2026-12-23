@@ -62,8 +62,9 @@ Every setting is required and an unknown one is refused. Once it listens, the se
 address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
 the reason behind each refusal, with the names of files as they are, line feeds and control octets
 included. No order and no connection waits until somebody reads that: 256 lines wait to be written, one more
-is dropped, and the next line that is written comes after `worktree serve: lines dropped: <number>`. One
-service runs for a registry; a second one is refused as `orders-already-served`.
+is dropped, and the next line that is written comes after `worktree serve: lines dropped: <number>`. Where that
+line stands does not say where lines are missing. One service runs for a registry; a second one is refused as
+`orders-already-served`.
 
 The key has to be a regular file that others may neither read nor write (`mode & 0o006` is 0). Any other
 is refused at the start without being read, with its path: as `key-exposed` with its mode, or as
@@ -99,9 +100,12 @@ authority signs stay apart.
   its orders go on. When the process stops the next caller gets in, and what it left open ends after 10
   seconds.
 - When the process or the system has no free file descriptor, the service notes that on its standard error
-  and accepts again a second later. The callers wait meanwhile. After any other lasting error of its
-  listener it ends with the error, and an order it was working on goes on when it is sent again after the
-  next start, as after a kill.
+  and accepts again a second later. The callers wait meanwhile.
+- After any other lasting error of its listener the service ends with code 1, and after a panic of the thread
+  that accepts with code 101. It writes the lines that wait, then the error or what the panic said, and ends
+  when that is done or after 5 seconds, whether or not somebody reads. A signal ends it at once, and the lines
+  that wait are lost. An order it was working on goes on when it is sent again after the next start, as after
+  a kill.
 
 ## Frame
 
@@ -239,12 +243,15 @@ Both lists are closed. A refusal carries no text besides its name.
   before anything is saved, and leave the id free.
 - A refusal is not the end of a saved order, and it has changed no branch. A refused `make` can leave a tree
   that is half made, and a refused `finish` an archive, with the one before it set aside; the same order goes
-  on from there. `look` says `made` after a refused `finish`.
+  on from there. `look` says `made` after a refused `finish`. Where the service could not write that the
+  `finish` was refused, the answer is `service-failed` and `look` says `interrupted`.
 - A refused `keep`, `join` or `show` has changed no file of a tree either. After `time-limit`,
   `service-failed`, `commit-not-made` and `ref-locked` the repository can hold objects that no ref holds.
 - An `interrupted` answer for a `keep` or a `join` has `decided`. With `true` the commit of the order is made
   and saved, and the same order ends with that commit, whatever the tree holds by now. With `false` a `keep`
-  that is sent again reads the tree as it is then. The answer names no commit in either case.
+  that is sent again reads the tree as it is then, and a `join` joins the same two commits again, so its
+  caller has nothing to choose. The answer names no commit in either case. A `look` that is sent while the same
+  order is on its way can say `false`.
 - A caller that sends a refused or unanswered `keep` again and may have changed the tree since asks `look`
   first. With `decided` `true` it sends a new id when it wants the tree as it is now. A saved commit that is
   gone from the repository is made again from the files as they are, so `decided` does not promise the older
@@ -299,9 +306,19 @@ prune-archives` deletes no archive of a tree that still stands, so it takes movi
 The `.worktreekeep` files of a tree say which build output its archive holds all the same. The service reads
 65536 bytes of them together, and refuses a tree in which they hold more as `worktreekeep-too-large`. For Git
 each line of one below the root is a pattern with the path of its directory before it. These patterns have the
-same bound together, and the same refusal. The one at the root goes to Git as the service read it, in a file
-with mode 600 below `worktree/orders/keep-files/` in the state directory, which is gone when Git has listed
-what it keeps. So the lines the service read decide, whatever the file in the tree holds by then.
+same bound together, and the same refusal. What counts of a pattern is all of it: the path with a slash before
+and after it and a `\` before each `\`, `*`, `?` and `[` in it, `**/` where the line has no slash of its own,
+and the line.
+
+The bound is a constant and no setting. The files a repository commits can go above it by themselves, with many
+lines in deep directories, and then every `finish` of a tree with them is refused. An operator finishes such a
+tree with `worktree finish --archive`, which has no such bound; the same order then answers `finished`. Fewer
+lines in those files bring later trees below the bound.
+
+The file at the root goes to Git as the service read it, in a file with mode 600 below
+`worktree/orders/keep-files/` in the state directory, which is gone when Git has listed what it keeps. So the
+lines the service read decide, whatever the file in the tree holds by then. Where the service cannot write that
+file, the caller gets `tree-not-finished` and the operator reads `keep-file-not-copied` with the reason.
 
 None of these refusals is saved. The same `finish` tries again.
 

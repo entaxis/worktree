@@ -415,18 +415,27 @@ fn main() {
         ),
         Err(error) => error.exit(),
     };
-    if let Err(error) = run(&cli) {
-        if cli.json {
-            let refusal = error.downcast_ref::<Refusal>();
-            exit_with_json_error(
-                command_protocol_version(&cli.command),
-                refusal.map_or("operation-failed", |item| item.code.as_str()),
-                &error.to_string(),
-            );
-        }
-        eprintln!("error: {error:#}");
-        std::process::exit(1);
+    match run(&cli) {
+        Ok(()) => notes::end(None),
+        Err(error) => exit_with(&error, cli.json, command_protocol_version(&cli.command)),
     }
+}
+
+fn exit_with(error: &anyhow::Error, json: bool, version: u32) -> ! {
+    if json {
+        let refusal = error.downcast_ref::<Refusal>();
+        exit_with_json_error(
+            version,
+            refusal.map_or("operation-failed", |item| item.code.as_str()),
+            &error.to_string(),
+        );
+    }
+    exit_with_line(format!("error: {error:#}"));
+}
+
+fn exit_with_line(line: String) -> ! {
+    notes::end(Some(line));
+    std::process::exit(1);
 }
 
 fn command_protocol_version(command: &Command) -> u32 {
@@ -444,11 +453,9 @@ fn exit_with_json_error(version: u32, code: &str, message: &str) -> ! {
         "code": code,
         "message": message,
     });
-    eprintln!(
-        "{}",
-        serde_json::to_string(&value).expect("error report contains only serializable values")
+    exit_with_line(
+        serde_json::to_string(&value).expect("error report contains only serializable values"),
     );
-    std::process::exit(1);
 }
 
 fn run(cli: &Cli) -> Result<()> {

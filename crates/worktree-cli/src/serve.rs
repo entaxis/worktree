@@ -345,11 +345,12 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     let settings = Settings::read(&args.settings).map_err(anyhow::Error::new)?;
     let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);
     let state = state_home().map_err(anyhow::Error::new)?.join("worktree");
-    let _only = only_service(&state).map_err(anyhow::Error::new)?;
+    // Held until the process has ended: orders go on while it writes its last lines.
+    std::mem::forget(only_service(&state).map_err(anyhow::Error::new)?);
     let desk = desk(&settings, &state)?;
+    notes::begin()?;
     let listener = TcpListener::bind(settings.listen)?;
     let listen = listener.local_addr()?;
-    notes::begin()?;
     emit_success(
         json,
         CLI_PROTOCOL_VERSION,
@@ -748,5 +749,132 @@ mod tests {
             }
             assert!(Instant::now() < until, "its place is not free");
         }
+    }
+}
+
+/// How a process that serves ends, seen from the one that started it.
+#[cfg(all(test, target_os = "linux"))]
+mod ends {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command, Stdio};
+
+    /// Names the way in which a child of the next test ends.
+    const END: &str = "WORKTREE_TEST_END";
+    /// More lines than wait to be written.
+    const NOTED: usize = 300;
+
+    /// End this process in the way `end` as the service does, with lines that are not written yet.
+    fn end_as(end: &str) -> ! {
+        notes::begin().unwrap();
+        for line in 0..NOTED {
+            note(format_args!("{line}"));
+        }
+        match end {
+            "ordinary" => {
+                notes::end(None);
+                std::process::exit(0)
+            }
+            "panic" => panic!("of the accepting thread"),
+            _ => {}
+        }
+        // A listener whose socket was shut down accepts nothing any more.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        socket.shutdown(Shutdown::Both).unwrap();
+        let error = accept(&listener, |_| Ok(())).unwrap_err();
+        crate::exit_with(&error, end == "json", CLI_PROTOCOL_VERSION)
+    }
+
+    /// A socket that takes no octet until somebody reads from the other one.
+    fn full_socket() -> (UnixStream, UnixStream) {
+        let (mut full, reader) = UnixStream::pair().unwrap();
+        full.set_nonblocking(true).unwrap();
+        for size in [4096, 1] {
+            while let Ok(written) = full.write(&vec![b'.'; size]) {
+                assert!(written > 0);
+            }
+        }
+        full.set_nonblocking(false).unwrap();
+        (full, reader)
+    }
+
+    /// The code `child` ends with within `limit`.
+    fn code_within(child: &mut Child, limit: Duration) -> Option<i32> {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    /// Whoever reads finds each line or its count, and the reason last. When nobody reads, the
+    /// process ends all the same.
+    #[test]
+    fn every_end_waits_for_the_last_lines_but_not_for_long() {
+        if let Ok(end) = std::env::var(END) {
+            end_as(&end);
+        }
+        let this = "serve::ends::every_end_waits_for_the_last_lines_but_not_for_long";
+        let mut wrong = Vec::new();
+        for (end, code, last) in [
+            ("fatal", 1, "error: Invalid argument (os error 22)"),
+            (
+                "json",
+                1,
+                r#"{"code":"operation-failed","message":"Invalid argument (os error 22)","ok":false,"version":4}"#,
+            ),
+            ("panic", 101, "of the accepting thread"),
+            ("ordinary", 0, ""),
+        ] {
+            for is_read in [false, true] {
+                let (errors, mut operator) = full_socket();
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args([this, "--exact", "--nocapture"])
+                    .env(END, end)
+                    .stdout(Stdio::null())
+                    .stderr(OwnedFd::from(errors))
+                    .spawn()
+                    .unwrap();
+                let most = notes::LAST_LINES + Duration::from_secs(20);
+                let mut text = String::new();
+                if is_read {
+                    // It waits for its reader, who comes late.
+                    let early = code_within(&mut child, Duration::from_secs(1));
+                    operator.set_read_timeout(Some(most)).unwrap();
+                    operator.read_to_string(&mut text).unwrap();
+                    if early.is_some() {
+                        wrong.push(format!("{end}: it did not wait"));
+                    }
+                }
+                let ended = code_within(&mut child, most);
+                if ended != Some(code) {
+                    wrong.push(format!("{end}, read {is_read}: code {ended:?}"));
+                }
+                let _ = child.kill();
+                child.wait().unwrap();
+                if !is_read {
+                    continue;
+                }
+                let found: usize = text
+                    .trim_start_matches('.')
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("worktree serve: "))
+                    .filter_map(|line| match line.strip_prefix("lines dropped: ") {
+                        Some(dropped) => dropped.parse().ok(),
+                        None => line.parse::<usize>().ok().map(|_| 1),
+                    })
+                    .sum();
+                if found != NOTED || !text.ends_with(&format!("{last}\n")) {
+                    let tail = text.lines().last();
+                    wrong.push(format!("{end}: {found} lines, the last is {tail:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

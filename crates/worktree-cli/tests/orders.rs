@@ -77,6 +77,7 @@ const CASES: &[(&str, fn())] = &[
     ("handshakes_and_callers_have_their_own_places", places),
     ("connections_have_a_bound_together", connections),
     ("no_caller_waits_until_the_lines_are_read", unread_lines),
+    ("the_service_ends_whether_or_not_it_is_read", last_lines),
     ("a_git_call_without_a_thread_is_refused", no_thread),
     ("a_file_git_would_wait_at_is_refused", no_regular_files),
     ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
@@ -1918,19 +1919,61 @@ fn connections() {
     }
 }
 
+/// A socket that takes no octet until somebody reads from the other one.
+fn full_socket() -> (UnixStream, UnixStream) {
+    let (mut full, reader) = UnixStream::pair().unwrap();
+    full.set_nonblocking(true).unwrap();
+    for size in [4096, 1] {
+        while let Ok(written) = full.write(&vec![b'.'; size]) {
+            assert!(written > 0);
+        }
+    }
+    full.set_nonblocking(false).unwrap();
+    (full, reader)
+}
+
+/// The thread that accepts panics when it cannot say where it listens. The service ends with the
+/// code of a panic, also when nobody reads its lines, and whoever reads finds the reason.
+fn last_lines() {
+    let world = World::new();
+    for is_read in [true, false] {
+        let (errors, mut operator) = full_socket();
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let mut command = world.service("");
+        command.stdout(full.unwrap()).stderr(OwnedFd::from(errors));
+        let mut service = Service {
+            child: command.spawn().unwrap(),
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
+        drop(command);
+        if is_read {
+            // The service is at its end by now, or on the way there.
+            std::thread::sleep(Duration::from_secs(1));
+            operator.set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut text = String::new();
+            operator.read_to_string(&mut text).unwrap();
+            let text = text.trim_start_matches('.');
+            assert!(text.starts_with("worktree serve: panicked at "), "{text}");
+            assert!(text.contains("failed printing to stdout"), "{text}");
+        }
+        let until = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = service.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "it does not end, read: {is_read}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(101));
+    }
+}
+
 /// Nobody reads what the service writes for its operator, and that holds up nobody. Whoever reads
 /// later finds each line, or the number of those that were dropped.
 fn unread_lines() {
     const EACH: usize = 200;
     let world = World::new();
-    let (mut errors, operator) = UnixStream::pair().unwrap();
-    errors.set_nonblocking(true).unwrap();
-    for size in [4096, 1] {
-        while let Ok(written) = errors.write(&vec![b'.'; size]) {
-            assert!(written > 0);
-        }
-    }
-    errors.set_nonblocking(false).unwrap();
+    let (errors, operator) = full_socket();
     let mut command = world.service("");
     command.stderr(OwnedFd::from(errors));
     let service = World::listening(command).unwrap();
