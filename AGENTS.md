@@ -265,9 +265,11 @@ independent policy: every decision must come from the public façade.
   that reads a "no" of Git out of an exit code or a refusal asks `Ended::answered` or `without_answer`
   first. One listing of Git and one walk of a tree find no more paths than `tree_path_bytes` allows:
   a command that lists paths alone runs through `process::listing`, and a walk takes the room of each
-  entry (`process::Paths`). A file or directory
+  entry (`process::Paths`). The listings of an index or a commit in `cache.rs` and `hidden.rs` run through
+  `ProcessGit::finished`, which leaves more room beside each path. A file or directory
   an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a
-  walk holds one directory open.
+  walk holds one directory open. What the service says to its operator goes through `notes::note`, which
+  waits for nobody.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.

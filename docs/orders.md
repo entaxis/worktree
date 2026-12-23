@@ -237,6 +237,11 @@ Both lists are closed. A refusal carries no text besides its name.
 - Their first answers are `kept`, `joined` and `conflict`. After a refusal the order stays open, `look` says
   `interrupted`, and the same order tries again. `start-unknown`, `tree-unknown` and `nothing-kept` come
   before anything is saved, and leave the id free.
+- A refusal is not the end of a saved order, and it has changed no branch. A refused `make` can leave a tree
+  that is half made, and a refused `finish` an archive, with the one before it set aside; the same order goes
+  on from there. `look` says `made` after a refused `finish`.
+- A refused `keep`, `join` or `show` has changed no file of a tree either. After `time-limit`,
+  `service-failed`, `commit-not-made` and `ref-locked` the repository can hold objects that no ref holds.
 - An `interrupted` answer for a `keep` or a `join` has `decided`. With `true` the commit of the order is made
   and saved, and the same order ends with that commit, whatever the tree holds by now. With `false` a `keep`
   that is sent again reads the tree as it is then. The answer names no commit in either case.
@@ -300,7 +305,8 @@ what it keeps. So the lines the service read decide, whatever the file in the tr
 
 None of these refusals is saved. The same `finish` tries again.
 
-The search for lock files in the Git directory of the tree has no bound.
+The search for lock files has no bound. It goes through the Git directory of the tree, and through `refs`,
+`logs/refs` and `reftable` in that of the repository.
 
 Each submodule with files costs two Git calls, and `git_seconds` is for one call: a `finish` as a whole has no
 limit. The service opens the directory of a submodule without following a link and gives Git the open
@@ -341,6 +347,8 @@ stay as they are, also after a refusal.
   directory of the service first, and they go into the repository when both hold and no lease came meanwhile.
   A `keep` that is refused before that leaves nothing there. An end of the service or of Git between that and
   the ref leaves objects no ref holds, which `git gc` clears as it does any others.
+- While it runs, a `keep` takes up to about twice `tree_bytes` in the state directory: the files, and what
+  Git stores of them.
 - Marks of a conflict that are left in a file are kept as any other line.
 
 A live lease refuses, before the files are read and once more after that. Nothing stops a process without a
@@ -423,6 +431,8 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
   process that is killed meanwhile leaves it, and the order is `ref-locked` as long as it stands. It does not
   say whose it is, so the service deletes none. Its standard error names the path. A person makes sure that no
   Git process works in the repository and deletes the file; the same order then ends with the commit it made.
+  This file belongs to the format `files` of the refs. With `reftable` Git locks all refs together, and the
+  order is `commit-not-made` meanwhile.
 - No further try changes a ref of the id that holds another commit or leads to another ref, a ref below that
   name, whatever it holds, or a file in the tree whose name Git does not take, such as `.GIT`. A person deletes
   such a ref, or renames the file.

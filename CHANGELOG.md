@@ -41,6 +41,8 @@
   those of the base's commit. The settings name the author, the merge drivers that may be set, and a bound for
   each of the three orders. What Git stores for a `keep` goes into the repository once the bounds hold.
   `look` says of an interrupted `keep` or `join` whether its commit is made and saved (`decided`).
+- `create` and every other command that resolves a revision answers `git-without-answer` for a repository Git
+  cannot read, where 0.24.2 answered `revision-not-found`.
 - An archive that was written on an order has the format `worktree.archive/4`, with `remotes_asked`
   false. The formats 1 to 3 are written as before.
 - `GitPort` has `resume_detached`, `creation_running`, `is_on`, `require_filters` and
