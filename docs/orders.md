@@ -61,7 +61,8 @@ authority signs stay apart.
 - 16 connections are open at once; the next one is closed. A connection counts from its opening, so a
   process of the machine without a certificate can hold a place for the 10 seconds of a handshake.
 - When the service can accept no connection, for want of a free file descriptor for example, it ends with
-  the error. The next start takes orders up as after a kill.
+  the error. An order it was working on goes on when it is sent again after the next start, as after a
+  kill.
 
 ## Frame
 
