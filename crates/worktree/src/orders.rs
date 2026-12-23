@@ -8,8 +8,8 @@
 use crate::{
     ARCHIVES_SET_ASIDE, CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE,
     FILTER_NOT_ALLOWED, FinishOptions, GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort,
-    TIME_LIMIT, TREE_PATHS_TOO_LARGE, TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds, WorktreeManager,
-    require_canonical_policy,
+    SUBMODULES_TOO_DEEP, TIME_LIMIT, TREE_PATHS_TOO_LARGE, TREE_TOO_DEEP, TREE_TOO_LARGE,
+    TreeBounds, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -146,6 +146,7 @@ impl Stop {
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
             TREE_PATHS_TOO_LARGE => OrderRefusal::TreePathsTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
+            SUBMODULES_TOO_DEEP => OrderRefusal::SubmodulesTooDeep,
             ARCHIVES_SET_ASIDE => OrderRefusal::ArchivesSetAside,
             FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,
             LINK_IN_TREE => OrderRefusal::LinkInTree,

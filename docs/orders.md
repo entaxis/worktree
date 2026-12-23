@@ -192,6 +192,7 @@ only what JSON demands.
 | `tree-paths-too-large` | `finish`, `keep` | The paths of the tree's entries are longer together than `tree_path_bytes`. |
 | `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
 | `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
+| `submodules-too-deep` | `finish` | The tree holds submodules nested deeper than 16. |
 | `archives-set-aside` | `finish` | Three archives of the tree are set aside, and an operator has to clear them. See [Finish](#finish). |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
 | `tree-gone` | `finish`, `keep` | The tree was retired without an order. |

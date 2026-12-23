@@ -37,6 +37,8 @@ pub const TREE_TOO_LARGE: &str = "tree-too-large";
 /// Refusal code of a tree whose entries have paths that are longer together than the settings of
 /// a service for orders allow.
 pub const TREE_PATHS_TOO_LARGE: &str = "tree-paths-too-large";
+/// Refusal code of a tree with submodules nested deeper than this tool looks.
+pub const SUBMODULES_TOO_DEEP: &str = "submodules-too-deep";
 /// Refusal code of a tree of which as many archives are set aside as an order leaves standing.
 pub const ARCHIVES_SET_ASIDE: &str = "archives-set-aside";
 /// Refusal code of a tree with directories so deep that Git leaves them out.

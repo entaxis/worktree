@@ -7,7 +7,7 @@
 
 use crate::beneath::{Beneath, open_file, unreadable};
 use crate::{ProcessGit, path_from_git_bytes, process};
-use b10x_worktree::without_answer;
+use b10x_worktree::{SUBMODULES_TOO_DEEP, without_answer};
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -40,6 +40,10 @@ const GIT_ENTRY: &str = ".git";
 
 /// The refusal of an index that records a submodule outside its tree or in a Git directory.
 const SUBMODULE_PATH_INVALID: &str = "submodule-path-invalid";
+
+/// The most submodules one lies in, itself included, that are looked into. Each holds descriptors
+/// and a scratch directory while the ones in it are asked.
+const SUBMODULE_LEVELS: u32 = 16;
 
 /// The longest file naming one path that is read: a path is at most 4096 bytes on Linux.
 const PATH_FILE_LIMIT: u64 = 64 * 1024;
@@ -280,6 +284,8 @@ struct Checkout {
     /// What a message calls it.
     name: PathBuf,
     place: Beneath,
+    /// How many submodules it lies in, itself included.
+    level: u32,
 }
 
 impl Checkout {
@@ -288,18 +294,27 @@ impl Checkout {
             name: tree.to_path_buf(),
             place: Beneath::directory(tree, Path::new(""))
                 .map_err(|error| unreadable(tree, &error))?,
+            level: 0,
         })
     }
 
     /// The submodule at `path` when its directory holds a `.git`. One behind a link is none: Git
-    /// takes it for deleted.
+    /// takes it for deleted. One nested too deep is refused before anything asks Git about it.
     fn submodule(&self, path: &Path) -> Result<Option<Self>, Refusal> {
         let name = self.name.join(path);
         let opened = self.place.inside(path).and_then(|place| {
             std::fs::symlink_metadata(place.address().join(GIT_ENTRY)).map(|_| place)
         });
+        let level = self.level + 1;
         match opened {
-            Ok(place) => Ok(Some(Self { name, place })),
+            Ok(_) if level > SUBMODULE_LEVELS => Err(Refusal::new(
+                SUBMODULES_TOO_DEEP,
+                format!(
+                    "{}: submodules are looked into {SUBMODULE_LEVELS} levels deep",
+                    name.display()
+                ),
+            )),
+            Ok(place) => Ok(Some(Self { name, place, level })),
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
@@ -342,16 +357,18 @@ impl Checkout {
     }
 
     /// Whether this submodule holds anything its HEAD does not, at any depth; one that cannot be
-    /// read counts as changed. An index with a path that is refused, and a Git call without an
-    /// answer, say nothing about it.
+    /// read counts as changed. An index with a path that is refused, submodules nested too deep, and
+    /// a Git call without an answer say nothing about it.
     fn changed(&self) -> Result<bool, Refusal> {
         let Some(view) = SubmoduleView::of(&self.place) else {
             return Ok(true);
         };
+        let refused = |refusal: &Refusal| {
+            [SUBMODULE_PATH_INVALID, SUBMODULES_TOO_DEEP].contains(&refusal.code.as_str())
+                || without_answer(refusal)
+        };
         match view.changed(self) {
-            Err(refusal) if refusal.code != SUBMODULE_PATH_INVALID && !without_answer(&refusal) => {
-                Ok(true)
-            }
+            Err(refusal) if !refused(&refusal) => Ok(true),
             looked => looked,
         }
     }
@@ -679,6 +696,37 @@ mod tests {
         let other = repository(&base, "other").join(".git");
         swap(&path.join(".git"), &base.join("away"), &other);
         assert!(!view.changed(&looked_at).unwrap());
+    }
+
+    /// The repository `name` in `root` with one submodule in the other below it, `levels` of them,
+    /// each at `s` and recorded with the commit it stands at.
+    fn nested(root: &Path, name: &str, levels: usize) -> PathBuf {
+        let top = repository(root, name);
+        let mut paths = vec![top.clone()];
+        for _ in 0..levels {
+            let above = paths.last().unwrap().clone();
+            paths.push(repository(&above, "s"));
+        }
+        for pair in paths.windows(2).rev() {
+            let head = git(&pair[1], &["rev-parse", "HEAD"]);
+            let entry = format!("160000,{head},s");
+            git(&pair[0], &["update-index", "--add", "--cacheinfo", &entry]);
+            git(&pair[0], &["commit", "--quiet", "-m", "holds s"]);
+        }
+        top
+    }
+
+    #[test]
+    fn submodules_are_looked_into_sixteen_levels_deep() {
+        let root = tempfile::tempdir().unwrap();
+        let asked = |path: &Path| ManagedTree::of_repository(path).status(&[]);
+        let deepest = nested(root.path(), "a", 16);
+        assert_eq!(asked(&deepest).unwrap(), b"");
+        std::fs::write(deepest.join(["s"; 16].join("/")).join("source"), "x\n").unwrap();
+        assert_eq!(asked(&deepest).unwrap(), b" M s\0");
+
+        let refusal = asked(&nested(root.path(), "b", 17)).unwrap_err();
+        assert_eq!(refusal.code, SUBMODULES_TOO_DEEP);
     }
 
     #[test]

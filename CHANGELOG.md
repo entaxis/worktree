@@ -41,6 +41,7 @@
   meanwhile, and a patch of any size is written without being held in memory.
 - The index of a tree, or of a populated submodule in it, that records a submodule at an absolute path or
   at one with `..` or `.git` is refused as `submodule-path-invalid`.
+- A tree with populated submodules nested deeper than 16 is refused as `submodules-too-deep`.
 - The one Git command that may start a hook is the `git worktree add` of `create`.
 - New dependencies `rustls` with `ring`, `rustls-webpki`, which `rustls` brings along, and `rustix`, which
   others here brought along before.
