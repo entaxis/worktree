@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 24] = [
+    let tests: [(&str, fn()); 26] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -65,7 +65,9 @@ fn main() -> ExitCode {
         ("git_inherits_no_setting", inherited),
         ("a_git_call_has_a_time_limit", time_limit),
         ("one_service_serves_a_registry", one_service),
-        ("a_service_that_cannot_accept_ends", no_descriptor),
+        ("a_service_without_descriptors_goes_on", no_descriptor),
+        ("a_handshake_has_ten_seconds", slow_handshake),
+        ("two_orders_do_not_take_one_place", last_place),
         ("no_hook_starts", no_hooks),
         ("a_filter_is_named_by_an_absolute_path", filters),
         ("a_filter_nobody_listed_is_refused", other_filters),
@@ -104,7 +106,7 @@ fn stand_in(args: &[OsString]) -> ExitCode {
     let step = std::env::var(STEP).unwrap_or_default();
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
     match what {
-        "before" | "after" => {
+        "before" | "after" | "pause" => {
             let path = std::env::var_os(COUNT).expect("the count is named");
             let mut count = std::fs::OpenOptions::new()
                 .create(true)
@@ -114,6 +116,10 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             count.write_all(b".").unwrap();
             let now = std::fs::metadata(&path).unwrap().len();
             if now != when.parse::<u64>().unwrap() {
+                return real(args);
+            }
+            if what == "pause" {
+                wait_for_the_test();
                 return real(args);
             }
             if what == "after" {
@@ -137,18 +143,22 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             Command::new("cat").stdin(held).status().unwrap();
         }
         "hold" | "orphan" if adds => {
-            let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
             if what == "orphan" {
                 kill_the_service();
             }
-            gate.write_all(b"here").unwrap();
-            // The test closes its side to let Git go on, and reads to the end of this one.
-            gate.read_to_end(&mut Vec::new()).unwrap();
+            wait_for_the_test();
             return real(args);
         }
         _ => return real(args),
     }
     ExitCode::SUCCESS
+}
+
+/// The test closes its side to let Git go on, and reads to the end of this one.
+fn wait_for_the_test() {
+    let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
+    gate.write_all(b"here").unwrap();
+    gate.read_to_end(&mut Vec::new()).unwrap();
 }
 
 fn real(args: &[OsString]) -> ExitCode {
@@ -610,6 +620,17 @@ impl Service {
     fn ended(mut self) {
         self.child.wait().unwrap();
     }
+
+    /// Let the service, and every Git it starts, hold `most` descriptors.
+    #[cfg(target_os = "linux")]
+    fn limit_descriptors(&self, most: u32) {
+        let process = self.child.id().to_string();
+        let limited = Command::new("prlimit")
+            .args(["--pid", &process, &format!("--nofile={most}:")])
+            .status()
+            .unwrap();
+        assert!(limited.success());
+    }
 }
 
 impl Drop for Service {
@@ -661,6 +682,16 @@ fn refusal(order: &str, id: &str, refusal: &str) -> String {
 #[expect(deprecated, reason = "the service uses the same provider")]
 fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
+}
+
+/// The state in `answer`, or the refusal.
+fn state(answer: &str) -> String {
+    let answer: Value = serde_json::from_str(answer).unwrap();
+    answer["state"]
+        .as_str()
+        .or(answer["refusal"].as_str())
+        .unwrap()
+        .to_owned()
 }
 
 struct Caller {
@@ -718,13 +749,7 @@ impl Caller {
     }
 
     fn state(&mut self, line: &str) -> String {
-        let answer = self.answer(line);
-        let answer: Value = serde_json::from_str(&answer).unwrap();
-        answer["state"]
-            .as_str()
-            .or(answer["refusal"].as_str())
-            .unwrap()
-            .to_owned()
+        state(&self.answer(line))
     }
 
     /// Look until nothing runs for `id` any more.
@@ -1403,28 +1428,89 @@ fn one_service() {
 #[cfg(target_os = "linux")]
 fn no_descriptor() {
     let world = World::new();
-    let mut service = world.serve();
-    let process = service.child.id().to_string();
-    let open = Path::new("/proc").join(&process).join("fd");
+    let mut command = world.service("");
+    command.stderr(Stdio::piped());
+    let mut service = World::listening(command).unwrap();
+    let mut notes = BufReader::new(service.child.stderr.take().unwrap());
+    let open = Path::new("/proc").join(service.child.id().to_string());
     let free = (0..1024)
-        .find(|number: &u32| std::fs::symlink_metadata(open.join(number.to_string())).is_err())
+        .find(|number: &u32| {
+            std::fs::symlink_metadata(open.join("fd").join(number.to_string())).is_err()
+        })
         .unwrap();
-    let limited = Command::new("prlimit")
-        .args(["--pid", &process, &format!("--nofile={free}:{free}")])
-        .status()
-        .unwrap();
-    assert!(limited.success());
-    // Linux reserves a descriptor before it waits, so this caller may still be accepted.
-    let mut socket = TcpStream::connect(service.address).unwrap();
-    socket.set_read_timeout(Some(PATIENCE)).unwrap();
-    let _ = socket.read(&mut [0]);
-    let next = TcpStream::connect(service.address);
-    assert!(next.is_err(), "the service still listens");
-    assert!(!service.child.wait().unwrap().success());
+    service.limit_descriptors(free);
+    // Linux reserves a descriptor before it waits, so the first caller may still be accepted.
+    let waiting = [(); 2].map(|()| TcpStream::connect(service.address).unwrap());
+    let mut note = String::new();
+    while !note.contains("no connection can be accepted now") {
+        note.clear();
+        let read = notes.read_line(&mut note).unwrap();
+        assert!(read > 0, "the service ended");
+    }
+    service.limit_descriptors(1024);
+    drop(waiting);
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("a")), "id-unknown");
 }
 
 #[cfg(not(target_os = "linux"))]
 fn no_descriptor() {}
+
+/// The time a caller has for the handshake is one for all of it, however often it sends something.
+fn slow_handshake() {
+    let world = World::new();
+    let service = world.serve();
+    let mut socket = TcpStream::connect(service.address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let begun = Instant::now();
+    // The head of a record of 512 octets, which then come one by one.
+    let mut octets = [22, 3, 1, 2, 0].into_iter().chain(std::iter::repeat(1));
+    loop {
+        let sent = socket.write_all(&[octets.next().unwrap()]);
+        match socket.read(&mut [0; 64]) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && sent.is_ok() => {}
+            _ => break,
+        }
+        assert!(begun.elapsed() < Duration::from_secs(60), "it goes on");
+    }
+    assert!(begun.elapsed() > Duration::from_secs(8), "it ended early");
+    assert_eq!(world.call(&service).state(&look("a")), "id-unknown");
+}
+
+/// Two orders for the last place, the first held at each of its Git calls in turn.
+fn last_place() {
+    let world = World::new();
+    let calls = || {
+        let count = world.root.path().join("count");
+        std::fs::metadata(count).unwrap().len()
+    };
+    let service = world.start("pause:0", None).unwrap();
+    let before = calls();
+    assert_eq!(world.call(&service).state(&world.make("first")), "made");
+    let after = calls();
+    drop(service);
+    assert!(after - before > 5, "{before} to {after}");
+    for (trees, call) in (2..).zip(before + 1..=after) {
+        world.write_settings("127.0.0.1:0", trees);
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let step = format!("pause:{call}");
+        let service = world
+            .start(&step, Some(gate.local_addr().unwrap()))
+            .unwrap();
+        let mut held = world.call(&service);
+        held.send(&world.make(&format!("held-{call}"))).unwrap();
+        let (mut git, _) = gate.accept().unwrap();
+        git.read_exact(&mut [0; 4]).unwrap();
+        let other = world.make(&format!("other-{call}"));
+        let other = world.call(&service).state(&other);
+        drop(git);
+        let mut states = [state(&held.read().unwrap()), other];
+        states.sort();
+        assert_eq!(states, ["made", "too-many-trees"], "call {call}");
+    }
+}
 
 /// A commit is somebody else's work: no file of it runs on the host.
 fn no_hooks() {

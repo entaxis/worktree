@@ -46,6 +46,10 @@ const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const SILENCE_LIMIT: Duration = Duration::from_secs(600);
 /// The most connections open at once, those without a certificate yet included.
 const CONNECTION_LIMIT: usize = 16;
+/// The errors of a system or a process that has no free descriptor, `ENFILE` and `EMFILE`.
+const NO_DESCRIPTOR: [i32; 2] = [23, 24];
+/// How long the service waits for a free descriptor before it accepts again.
+const DESCRIPTOR_PAUSE: Duration = Duration::from_secs(1);
 
 type Desk = OrderDesk<ProcessGit, SqliteRegistry, SystemClock>;
 
@@ -283,7 +287,7 @@ impl ClientCertVerifier for RightVerifier {
     }
 }
 
-/// Listen until the process ends, or until no connection can be accepted any more.
+/// Listen until the process ends, or until the listener fails for good.
 pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     let settings = Settings::read(&args.settings).map_err(anyhow::Error::new)?;
     let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);
@@ -299,9 +303,23 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
         || format!("listening on {listen}"),
     )?;
     let open = Arc::new(AtomicUsize::new(0));
+    let mut waiting = false;
     for socket in listener.incoming() {
         let socket = match socket {
             Ok(socket) => socket,
+            // The callers stay in the system's queue until an order or a connection has ended.
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|code| NO_DESCRIPTOR.contains(&code)) =>
+            {
+                if !waiting {
+                    note(format_args!("no connection can be accepted now: {error}"));
+                }
+                waiting = true;
+                std::thread::sleep(DESCRIPTOR_PAUSE);
+                continue;
+            }
             // These two are of the one connection. Any other error would come again at once.
             Err(error)
                 if matches!(
@@ -313,16 +331,20 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         };
+        waiting = false;
         let Some(place) = Place::take(&open) else {
             continue;
         };
         let (tls, desk) = (Arc::clone(&tls), Arc::clone(&desk));
-        std::thread::spawn(move || {
+        let conversation = std::thread::Builder::new().spawn(move || {
             let _place = place;
             if let Err(error) = converse(socket, tls, &desk) {
                 note(format_args!("connection ended: {error}"));
             }
         });
+        if let Err(error) = conversation {
+            note(format_args!("connection ended: no thread for it: {error}"));
+        }
     }
     Ok(())
 }
