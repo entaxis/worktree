@@ -79,7 +79,8 @@ enum Observed {
 /// The file Git reads ignore patterns from, in every directory.
 const GITIGNORE: &str = ".gitignore";
 
-/// The most bytes the keep files of a tree may hold together where this process serves orders.
+/// The most bytes the keep files of a tree may hold together where this process serves orders, and
+/// the most the patterns of the nested ones may have, each with the path before it.
 const KEEP_FILES_LIMIT: u64 = 64 * 1024;
 
 /// The bytes of each keep file, by its path relative to the tree root (`.worktreekeep` for the
@@ -607,13 +608,29 @@ fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusa
     Ok(files)
 }
 
-/// How many bytes the keep files of a tree may hold together in this process.
+/// How many bytes the keep files of a tree may hold together in this process, and how many the
+/// patterns of the nested ones may have.
 fn keep_files_limit() -> u64 {
     if process::serves_orders() {
         KEEP_FILES_LIMIT
     } else {
         u64::MAX
     }
+}
+
+/// Take `bytes` of the keep file `named` from what is `left` of the [limit](keep_files_limit).
+fn take_kept(left: &mut u64, bytes: usize, named: &Path) -> Result<(), Refusal> {
+    *left = left.checked_sub(bytes as u64).ok_or_else(|| {
+        Refusal::new(
+            WORKTREEKEEP_TOO_LARGE,
+            format!(
+                "{}: with this one the keep files, or the patterns of the nested ones, have more \
+                 than {KEEP_FILES_LIMIT} bytes",
+                named.display()
+            ),
+        )
+    })?;
+    Ok(())
 }
 
 /// The keep files of the proper ancestor directories of `relative`, the tree root included. `left`
@@ -675,15 +692,7 @@ fn keep_file(path: &Path, named: &Path, left: &mut u64) -> Result<Option<Vec<u8>
             open_file(path)
                 .and_then(|file| file.take(left.saturating_add(1)).read_to_end(&mut bytes))
                 .map_err(|error| invalid(&format_args!("cannot be read: {error}")))?;
-            *left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
-                Refusal::new(
-                    WORKTREEKEEP_TOO_LARGE,
-                    format!(
-                        "{}: with this one the keep files hold more than {KEEP_FILES_LIMIT} bytes",
-                        named.display()
-                    ),
-                )
-            })?;
+            take_kept(left, bytes.len(), named)?;
             Ok(Some(bytes))
         }
     }
@@ -703,6 +712,7 @@ fn kept_paths(
     scope: Option<&Path>,
     files: &KeepFiles,
 ) -> Result<BTreeSet<PathBuf>, Refusal> {
+    let excludes = exclude_arguments(files)?;
     let listing = |directories: bool| -> Result<BTreeSet<PathBuf>, Refusal> {
         let mut args: Vec<OsString> = vec!["ls-files".into(), "-z".into(), "--others".into()];
         args.push("--ignored".into());
@@ -710,7 +720,7 @@ fn kept_paths(
             args.push("--directory".into());
         }
         // Relative to `-C <tree>`, so a tree path that is not UTF-8 needs no argument of its own.
-        args.extend(exclude_arguments(files));
+        args.extend_from_slice(&excludes);
         if let Some(scope) = scope {
             args.push("--".into());
             let mut literal = OsString::from(":(literal)");
@@ -758,8 +768,10 @@ fn kept_paths(
 /// `--exclude` patterns, which Git ranks highest, the last matching one deciding. A
 /// nested file's lines are rewritten to match relative to its own directory as a `.gitignore`
 /// there would ([`nested_patterns`]), so a deeper file keeps a path a shallower one negates, and
-/// its own negation lines, which would take a keep away, are left out.
-fn exclude_arguments(files: &KeepFiles) -> Vec<OsString> {
+/// its own negation lines, which would take a keep away, are left out. The patterns have no more
+/// bytes together than this process has a [limit](keep_files_limit) for.
+fn exclude_arguments(files: &KeepFiles) -> Result<Vec<OsString>, Refusal> {
+    let mut left = keep_files_limit();
     let mut args = Vec::new();
     if files.contains_key(Path::new(KEEP_FILE)) {
         args.push(OsString::from(format!("--exclude-from={KEEP_FILE}")));
@@ -771,13 +783,13 @@ fn exclude_arguments(files: &KeepFiles) -> Vec<OsString> {
     nested.sort_by_key(|(file, _)| (file.components().count(), (*file).clone()));
     for (file, text) in nested {
         let directory = file.parent().unwrap_or(Path::new(""));
-        for pattern in nested_patterns(directory, text) {
+        for pattern in nested_patterns(directory, text, &mut left)? {
             let mut argument = b"--exclude=".to_vec();
             argument.extend(pattern);
             args.push(os_string(argument));
         }
     }
-    args
+    Ok(args)
 }
 
 #[cfg(unix)]
@@ -796,8 +808,9 @@ fn os_string(bytes: Vec<u8>) -> OsString {
 /// slash but a trailing one matches at any depth below, any other is anchored to the directory.
 /// Git's own line rules apply first (a NUL ends a line, a carriage return before the newline and
 /// unescaped trailing spaces are dropped, blank and `#` lines are comments), and negation lines
-/// are dropped ([`drop_keep_negations`]).
-fn nested_patterns(directory: &Path, text: &[u8]) -> Vec<Vec<u8>> {
+/// are dropped ([`drop_keep_negations`]). The bytes of each pattern are taken from `left` before it is
+/// built.
+fn nested_patterns(directory: &Path, text: &[u8], left: &mut u64) -> Result<Vec<Vec<u8>>, Refusal> {
     let mut prefix = vec![b'/'];
     for component in directory.components() {
         for byte in component.as_os_str().as_encoded_bytes() {
@@ -823,16 +836,17 @@ fn nested_patterns(directory: &Path, text: &[u8]) -> Vec<Vec<u8>> {
         if body.is_empty() || line.starts_with(b"#") {
             continue;
         }
-        let mut pattern = prefix.clone();
-        if body.contains(&b'/') {
-            pattern.extend(line.strip_prefix(b"/").unwrap_or(line));
+        let (depth, line): (&[u8], _) = if body.contains(&b'/') {
+            (b"", line.strip_prefix(b"/").unwrap_or(line))
         } else {
-            pattern.extend(b"**/");
-            pattern.extend(line);
-        }
-        patterns.push(pattern);
+            (b"**/", line)
+        };
+        let parts = [prefix.as_slice(), depth, line];
+        let length: usize = parts.iter().map(|part| part.len()).sum();
+        take_kept(left, length, &directory.join(KEEP_FILE))?;
+        patterns.push(parts.concat());
     }
-    patterns
+    Ok(patterns)
 }
 
 /// Whether the real directory `path` is itself a repository: it holds a `.git` entry (file,
@@ -2173,10 +2187,18 @@ mod tests {
     /// negations, comments and blank lines are dropped, and `\r` and trailing spaces are trimmed.
     #[test]
     fn nested_lines_become_root_anchored_patterns() {
-        let patterns = nested_patterns(
+        let (directory, text) = (
             Path::new("a b/t*l"),
             b"# note\n!gone\n\ncases/\r\n/anchored\nsub/dir/  \n*.log\n\\!literal\n",
         );
+        let mut left = u64::MAX;
+        let patterns = nested_patterns(directory, text, &mut left).unwrap();
+        let taken = u64::MAX - left;
+        assert_eq!(taken, patterns.concat().len() as u64);
+        for (mut left, is_enough) in [(taken, true), (taken - 1, false)] {
+            let patterns = nested_patterns(directory, text, &mut left);
+            assert_eq!(patterns.is_ok(), is_enough);
+        }
         let patterns: Vec<String> = patterns
             .into_iter()
             .map(|pattern| String::from_utf8(pattern).unwrap())

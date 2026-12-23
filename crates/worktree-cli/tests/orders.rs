@@ -82,6 +82,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_patch_goes_to_a_file", patch_to_a_file),
     ("a_tree_has_a_largest_size", tree_size),
     ("the_keep_files_of_a_tree_have_a_bound", keep_files),
+    ("the_patterns_of_keep_files_have_the_bound", keep_patterns),
     (
         "a_link_in_the_place_of_a_directory_is_not_followed",
         swapped,
@@ -2054,6 +2055,28 @@ fn keep_files() {
     std::fs::write(below.join(".worktreekeep"), "#").unwrap();
     assert_eq!(caller.answer(&finish("a")), refused);
     std::fs::remove_dir_all(&below).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+/// Each line of a nested `.worktreekeep` counts with the path of its directory before it.
+fn keep_patterns() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    // The path has 1999 bytes, and the pattern of each line 2005.
+    let deep: PathBuf = std::iter::repeat_n("d".repeat(199), 10).collect();
+    let deep = world.tree("a").join(deep);
+    std::fs::create_dir_all(&deep).unwrap();
+    let file = deep.join(".worktreekeep");
+    std::fs::write(&file, "a\n".repeat(33)).unwrap();
+    let refused = refusal("finish", "a", "worktreekeep-too-large");
+    for _ in 0..2 {
+        assert_eq!(caller.answer(&finish("a")), refused);
+        assert_eq!(caller.state(&look("a")), "made");
+        assert_eq!(world.archives("a"), [] as [&str; 0]);
+    }
+    std::fs::write(&file, "a\n".repeat(32)).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
 }
 

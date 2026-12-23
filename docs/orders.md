@@ -199,7 +199,7 @@ only what JSON demands.
 | `tree-paths-too-large` | all but `look` | The paths of the tree's entries, or those in one listing of Git for the order, are longer together than `tree_path_bytes`. The same order tries again. |
 | `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
 | `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
-| `worktreekeep-too-large` | `finish` | The `.worktreekeep` files of the tree hold more than 65536 bytes together. |
+| `worktreekeep-too-large` | `finish` | The `.worktreekeep` files of the tree hold more than 65536 bytes together, or the patterns of the nested ones have more. |
 | `submodules-too-deep` | `finish` | The tree holds submodules nested deeper than 16. |
 | `archives-set-aside` | `finish` | Three archives of the tree are set aside, and an operator has to clear them. See [Finish](#finish). |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
@@ -281,7 +281,9 @@ prune-archives` deletes no archive of a tree that still stands, so it takes movi
 `worktree/archives/<repository>/` in the state directory, or deleting what nobody needs.
 
 The `.worktreekeep` files of a tree say which build output its archive holds all the same. The service reads
-65536 bytes of them together, and refuses a tree in which they hold more as `worktreekeep-too-large`.
+65536 bytes of them together, and refuses a tree in which they hold more as `worktreekeep-too-large`. For Git
+each line of one below the root is a pattern with the path of its directory before it. These patterns have the
+same bound together, and the same refusal.
 
 None of these refusals is saved. The same `finish` tries again.
 
