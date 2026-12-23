@@ -14,10 +14,10 @@ use crate::tree::{ManagedTree, git};
 use crate::{ProcessGit, path_from_git_bytes};
 use b10x_worktree::work::{
     KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, KeepRequest, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED,
-    NOTHING_TO_KEEP, NewCommit, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE,
-    ShowRequest, WorkPort,
+    NOTHING_TO_KEEP, NewCommit, REF_LOCKED, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE,
+    SHOW_TOO_LARGE, ShowRequest, WorkPort,
 };
-use b10x_worktree::{FILE_NOT_REGULAR, GitPort as _, TreeBounds};
+use b10x_worktree::{FILE_NOT_REGULAR, GitPort as _, TreeBounds, without_answer};
 use b10x_worktree_domain::{
     CommitId, OrderName, Refusal, ShownFile, StepResult, filter_command_defect,
 };
@@ -135,6 +135,15 @@ fn alternate(objects: &Path) -> Result<PathBuf, Refusal> {
     }
     quoted.push(b'"');
     path_from_git_bytes(&quoted)
+}
+
+/// The refusal of the ref `name` when a lock file of Git stands beside it. Whether the Git process
+/// that made the file still runs, and whose it was, the file does not say, so it stays.
+fn ref_lock(repository: &Path, name: &str) -> Result<Option<Refusal>, Refusal> {
+    let lock =
+        ProcessGit::absolute_git_path(repository, "--git-common-dir")?.join(format!("{name}.lock"));
+    Ok(ProcessGit::path_exists(&lock)?
+        .then(|| Refusal::new(REF_LOCKED, format!("the file {} stands", lock.display()))))
 }
 
 /// The directory of one `keep`, gone when the value is.
@@ -637,14 +646,18 @@ impl WorkPort for ProcessGit {
         if holds.is_empty() {
             // Only where no ref of the name stands, not even one that leads to another name.
             let nothing = "0".repeat(commit.as_str().len());
-            Self::finished(git_in(repository).args([
+            let written = Self::finished(git_in(repository).args([
                 "update-ref",
                 "--no-deref",
                 &name,
                 commit.as_str(),
                 &nothing,
-            ]))?;
-            return Ok(true);
+            ]));
+            return match written {
+                Ok(_) => Ok(true),
+                Err(refusal) if without_answer(&refusal) => Err(refusal),
+                Err(refusal) => Err(ref_lock(repository, &name)?.unwrap_or(refusal)),
+            };
         }
         if object_id(&holds)? == *commit {
             return Ok(true);

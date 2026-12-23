@@ -25,7 +25,7 @@ pub mod work;
 
 use work::{
     KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED, NOTHING_TO_KEEP,
-    REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE, WorkPort, WorkSettings,
+    REF_LOCKED, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE, WorkPort, WorkSettings,
 };
 
 /// Durable orders. Every method that returns has written what it says.
@@ -155,6 +155,7 @@ impl Stop {
             KEEP_TOO_MANY_FILES => OrderRefusal::KeepTooManyFiles,
             KEEP_TOO_LARGE => OrderRefusal::KeepTooLarge,
             MERGE_DRIVER_NOT_ALLOWED => OrderRefusal::MergeDriverNotAllowed,
+            REF_LOCKED => OrderRefusal::RefLocked,
             SHOW_FILE_TOO_LARGE => OrderRefusal::ShowFileTooLarge,
             SHOW_TOO_LARGE => OrderRefusal::ShowTooLarge,
             _ => otherwise,

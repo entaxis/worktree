@@ -636,6 +636,36 @@ pub(crate) fn other_refs() {
     assert_eq!(refs(&["rev-parse", ours]), field(&kept, "commit"));
 }
 
+/// What a Git process leaves that is killed while it writes the ref of a commit.
+pub(crate) fn locked_ref() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [("source", "changed\n")];
+    let tree = changed_tree(&world, &mut caller, "t", &world.commit, &files);
+    for (order, id, line, state) in [
+        ("keep", "k", keep("k", "t"), "kept"),
+        ("join", "j", join("j", "t"), "joined"),
+    ] {
+        let lock = world.repository.join(".git/refs/worktree-orders");
+        let lock = lock.join(format!("{id}.lock"));
+        write(&lock, "");
+        for _ in 0..2 {
+            assert_eq!(caller.answer(&line), refusal(order, id, "ref-locked"));
+            assert_eq!(caller.state(&look(id)), "interrupted");
+        }
+        assert!(lock.exists(), "it may be of somebody who still writes");
+        // The commit is made and saved, and stays that of the order.
+        write(&tree.join("source"), "changed again\n");
+        std::fs::remove_file(&lock).unwrap();
+        let answer = caller.answer(&line);
+        assert_eq!(field(&answer, "state"), state, "{answer}");
+        assert_eq!(commits_of(&world, id), 1);
+        let commit = field(&answer, "commit");
+        assert_eq!(content(&world, &commit, "source"), "changed");
+    }
+}
+
 pub(crate) fn merge_settings() {
     let world = World::new();
     let merges = |key: &str, value: &str| world.set(key, value);

@@ -351,6 +351,8 @@ pub enum OrderRefusal {
     MergeDriverNotAllowed,
     /// Git did not make the commit.
     CommitNotMade,
+    /// A lock file of Git stands on the ref that is to hold the commit.
+    RefLocked,
     /// The `join` ended in a conflict, which is no candidate.
     JoinInConflict,
     /// The `join` of this id has not ended.

@@ -208,6 +208,7 @@ only what JSON demands.
 | `merge-driver-not-allowed` | `join` | A merge driver is set that `merge_drivers` does not list, or not with a command of the form below. |
 | `too-many-commits` | `keep`, `join` | The service holds as many commits as `commits` allows. The same order tries again. |
 | `commit-not-made` | `keep`, `join` | Git did not make the commit. The same order tries again. |
+| `ref-locked` | `keep`, `join` | The commit is made, and the file `refs/worktree-orders/<id>.lock` in the Git directory of the repository keeps its ref from being written. The same order tries again. See [Kept commits](#kept-commits). |
 | `join-not-ready` | `show` | The `join` of this id has not ended. |
 | `join-in-conflict` | `show` | The `join` of this id ended in a conflict, which is no candidate. |
 | `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
@@ -366,6 +367,10 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
   ever, whether or not a `keep` holds it.
 - Whoever deletes a ref takes the commit with the next `git gc`: the answers still name it, and a finished
   tree has no archive of it. Delete one once its commit is somewhere else or not needed any more.
+- Git makes the file `refs/worktree-orders/<id>.lock` in the Git directory while it writes the ref. A Git
+  process that is killed meanwhile leaves it, and the order is `ref-locked` as long as it stands. It does not
+  say whose it is, so the service deletes none. Its standard error names the path. A person makes sure that no
+  Git process works in the repository and deletes the file; the same order then ends with the commit it made.
 - `commits` counts these refs, conflicts included, and the `keep` and `join` being carried out. The service
   deletes none. An operator makes a place with `git update-ref -d refs/worktree-orders/<id>`.
 
@@ -441,7 +446,7 @@ order's time as its creation time; only a record with both is the order's own.
 | `finish` was saved | an active tree, perhaps with an archive | finishes; an archive that holds the tree's state is used again |
 | the tree became finished | a finished record without a saved answer | saves the answer |
 | `keep` or `join` was saved | perhaps a copy of the files, and objects in the repository that no ref holds | makes the commit; of the same files it is the same one |
-| the commit was saved | a commit no ref holds | holds it, or makes it again when it is gone |
+| the commit was saved | a commit no ref holds, perhaps with a lock on its ref | holds it once no lock is left, or makes it again when it is gone |
 | a ref holds the commit | a commit without a saved answer | saves the answer |
 | `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
 

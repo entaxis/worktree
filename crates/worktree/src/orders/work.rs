@@ -29,6 +29,8 @@ pub const NOTHING_TO_KEEP: &str = "nothing-to-keep";
 pub const KEEP_TOO_MANY_FILES: &str = "keep-too-many-files";
 /// Refusal code of a `keep` of files that are larger together than the settings allow.
 pub const KEEP_TOO_LARGE: &str = "keep-too-large";
+/// Refusal code of a commit whose ref cannot be written, because a lock file of Git stands there.
+pub const REF_LOCKED: &str = "ref-locked";
 /// Refusal code of a shown join with a file whose change is longer than the settings allow.
 pub const SHOW_FILE_TOO_LARGE: &str = "show-file-too-large";
 /// Refusal code of a shown join that is longer than the settings allow.
@@ -164,7 +166,8 @@ pub trait WorkPort: Send + Sync {
     /// marks of their conflict. The commit is held by nothing yet.
     fn join_commits(&self, commit: &NewCommit<'_>, taken: &CommitId)
     -> Result<StepResult, Refusal>;
-    /// Hold `commit` under `id`. `false` when the repository has no such commit any more.
+    /// Hold `commit` under `id`. `false` when the repository has no such commit any more. Refused as
+    /// [`REF_LOCKED`] while a lock file stands on the ref.
     fn hold_commit(
         &self,
         repository: &Path,
