@@ -7,15 +7,28 @@
   over TLS 1.3, and only for a client with the certificate made for this right. An order is saved
   before the service acts: the same order gets its first answer again, also after a kill of either
   side, and the same id with other content is refused. Git starts no file of an ordered commit: the
-  service starts no hook and refuses a content filter that is a file of the tree. Its settings list the
-  content filters that may be set, and name how many trees may stand at once. Off by default.
+  service starts no hook and refuses a content filter that lies in the tree. Its settings list the
+  content filters that may be set, each with a command that starts with an absolute path, and name how
+  many trees may stand at once, the longest a Git call may take and the largest tree that is finished.
+  Git gets no setting from the environment and, on Linux, ends with the service. `finish` asks no remote:
+  a commit is held when a ref of the primary checkout holds it. Off by default.
   `docs/orders.md` is the protocol, `orders/1`. The registry gets the table `typed_orders_1` at the first
   start of the service; its version does not change.
-- `GitPort` has `resume_detached`, `creation_running`, `is_on` and `require_filters`, each with a
-  default, and `b10x-worktree` has `OrderDesk` and `OrderPort` for an embedder with a transport of its
-  own.
+- An archive that was written on an order has the format `worktree.archive/4`, with `remotes_asked`
+  false. The formats 1 to 3 are written as before.
+- `GitPort` has `resume_detached`, `creation_running`, `is_on`, `require_filters` and
+  `require_finishable`, each with a default, and `b10x-worktree` has `OrderDesk` and `OrderPort` for an
+  embedder with a transport of its own. One that uses `ProcessGit::for_orders` on Linux also calls
+  `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
+- `gc` refuses a tree as `tree-too-deep` when its directories go deeper than Git can look with the
+  file descriptors and the length of a path it has.
+- An archive reads a tree's files without following a link that takes the place of a directory
+  meanwhile, and a patch of any size is written without being held in memory.
+- The index of a tree, or of a populated submodule in it, that records a submodule at an absolute path or
+  at one with `..` or `.git` is refused as `submodule-path-invalid`.
 - The one Git command that may start a hook is the `git worktree add` of `create`.
-- New dependencies `rustls` with `ring`, and `rustls-webpki`, which `rustls` brings along.
+- New dependencies `rustls` with `ring`, `rustls-webpki`, which `rustls` brings along, and `rustix`, which
+  others here brought along before.
 - Git runs with the settings of the repository the record names. Before the first Git command in a
   managed tree, `worktree` compares the tree's `.git` with the file `git worktree add` made, and
   gives every Git command there the administrative directory it found. A tree whose `.git` leads

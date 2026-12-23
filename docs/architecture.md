@@ -342,11 +342,24 @@ for a removable linked worktree.
 `b10x-worktree` decides what an order may do; it saves the order through `OrderPort` before it acts and
 derives what a kill left from the saved order and the registry's record of the tree. The listener in the
 CLI crate reads lines, checks certificates and decides nothing. A creation that was interrupted is taken
-up by `GitPort::resume_detached`, which completes the checkout Git still marks as locked or clears a tree
-Git had not begun to fill. `ProcessGit::for_orders` starts no hook, and
-`GitPort::require_filters` refuses a filter the settings do not list and one that is a file of the tree;
-what counts as one is decided in the domain crate. [Typed orders](orders.md) holds the protocol and every
-state a kill can leave.
+up by `GitPort::resume_detached`, which checks the commit out again or clears a tree Git had not begun to
+fill. The tree is made when the registry's record becomes active; no state of Git stands for that.
+
+`ProcessGit::for_orders` starts no hook, asks no remote and takes no setting from the environment.
+`GitPort::require_filters` refuses a filter the settings do not list, and one whose command lacks an
+absolute path or names one in the tree; the domain crate decides about a command. The adapter adds a tree
+without files and asks that before the first file is written. `GitPort::require_finishable` measures a tree
+before anything of it is read. The desk finishes the tree of the registry's record, found by the id of the
+order, and never one that a path leads to.
+
+`process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
+process group. On Linux the group's leader is a guard, this program started once more (`order-git`): it
+watches the service and Git through process descriptors and ends the group when the service is gone first.
+
+A file or directory an archive takes from a tree is opened below its root, directory by directory and
+without following a link (`beneath.rs`). Git gets the file that is held open, not the file's path, and
+`write_patch` copies the patch from Git into its file. [Typed orders](orders.md) holds the protocol and
+every state a kill can leave.
 
 ### Seeding the Cargo target
 

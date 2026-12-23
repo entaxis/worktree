@@ -255,15 +255,20 @@ independent policy: every decision must come from the public façade.
   alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
   changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
   answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is somebody
-  else's work: Git starts no file of it, neither as a hook nor as a filter (`runs_file_of_tree`), and
-  hands it to no filter the settings do not list.
+  else's work: Git starts no file of it, neither as a hook nor as a filter (`filter_command_defect`,
+  `filter_names_tree`), and hands it to no filter the settings do not list. Every Git call of the
+  service comes from `tree::git` and runs through `process::run`: it has the time limit, no `GIT_*` of
+  the environment, no transport, and a guard that ends it with the service. A file or directory
+  an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a
+  walk holds one directory open.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.
 - CLI JSON protocol version 4, reconciliation version 4, inspection format
   `worktree.inspection/2`, archive manifest formats `worktree.archive/1` (no nested repository),
-  `worktree.archive/2` (adds `nested_repositories`) and `worktree.archive/3` (adds
-  `build_output`), hook protocol version 1, order protocol `orders/1`,
+  `worktree.archive/2` (adds `nested_repositories`), `worktree.archive/3` (adds
+  `build_output`) and `worktree.archive/4` (adds `remotes_asked`), hook protocol version 1, order
+  protocol `orders/1`,
   and configuration/workspace-policy version 1 are immutable after release. Cut a new surface
   version for a wire change.
 - Generated skill content comes from `worktree skill`; do not edit it by hand.

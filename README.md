@@ -209,10 +209,10 @@ modifies the tree, its index or the repository's refs:
 
 | File | Content |
 |---|---|
-| `commits.bundle` | every commit HEAD adds over the refs the configured remotes advertise, as `refs/worktree-archive/head`; absent when there are none |
+| `commits.bundle` | every commit HEAD adds over the refs the configured remotes advertise, or in a `/4` archive over the refs of the repository, as `refs/worktree-archive/head`; absent when there are none |
 | `dirty.patch` | a binary patch from HEAD that recreates every tracked, untracked and ignored file byte for byte, except build layout (cargo's, or a Flutter app's output); absent when the tree's content equals HEAD |
 | `nested-<n>.tar` | one per nested Git repository in the tree's files, `n` from 1 in path-byte order: its root directory and every entry below it, `.git` included, with permission bits, modification times and symlink targets; names are relative to the tree root |
-| `manifest.json` | format `worktree.archive/1`, `worktree.archive/2` when it images nested repositories, or `worktree.archive/3` when it left build layout out (cargo's, or a Flutter app's output): tree id, repository root, path, HEAD, branch, the unique commits, each file's SHA-256 and size, `worktree_tree` (the fingerprint of the tree's on-disk content outside every nested repository and the build layout left out), `nested_repositories` (each root's path, image file, fingerprint and entry count; only in `/2` and `/3`), `created_at`, and `build_output` (only in `/3`: per directory its `path`, `origin` (`archive` or `strip`), `files` and `bytes`, and the totals) |
+| `manifest.json` | format `worktree.archive/1`, `worktree.archive/2` when it images nested repositories, `worktree.archive/3` when it left build layout out (cargo's, or a Flutter app's output), or `worktree.archive/4` when `serve` wrote it without asking a remote: tree id, repository root, path, HEAD, branch, the unique commits, each file's SHA-256 and size, `worktree_tree` (the fingerprint of the tree's on-disk content outside every nested repository and the build layout left out), `nested_repositories` (each root's path, image file, fingerprint and entry count; not in `/1`), `created_at`, and `build_output` (only in `/3` and `/4`: per directory its `path`, `origin` (`archive` or `strip`), `files` and `bytes`, and the totals), and `remotes_asked` (only in `/4`, `false`) |
 
 Cargo's own build layout is left out, because the next build recreates it from tracked sources.
 Below a cargo target that `discard-cache` recognises by structure (a valid `CACHEDIR.TAG`, or an
@@ -490,7 +490,8 @@ Non-hook CLI JSON uses protocol version 4, reconciliation JSON uses version 4, i
 use `worktree.inspection/2`, archive manifests use `worktree.archive/1`, or `worktree.archive/2`
 when they image nested repositories (a 0.11 reader refuses `/2` as `archive-invalid`), or
 `worktree.archive/3` when they left build layout out (a 0.14 reader refuses `/3` as
-`archive-invalid`), and
+`archive-invalid`), or `worktree.archive/4` when `serve` wrote them without asking a remote
+(`remotes_asked` is false; a 0.24 reader refuses `/4` as `archive-invalid`), and
 lifecycle hooks remain on version 1. Version 3 and inspection 2 add the recovery proof `kind` and `equivalent_commits`
 fields. Version 4 adds the `archive` command, the `archive` recovery kind with its `archive`
 reference, and the cleanup assessment's `archive` path; both fields are omitted when no archive is
@@ -503,8 +504,9 @@ look what became of it, and finish it. It listens on a loopback address alone, o
 only a client with the certificate made for this right. An order is one JSON object on one line, and its
 id is its key: the same order gets its first answer again, also after a kill of either side. The service
 is off until somebody starts it. It starts no hook and no content filter that its settings do not list or
-that is a file of the tree, and makes no more trees than its settings allow. [Typed orders](docs/orders.md)
-is the whole protocol (`orders/1`).
+that lies in the tree, asks no remote, and gives each Git call a time limit. It makes no more trees than its
+settings allow and finishes none that is larger. [Typed orders](docs/orders.md) is the whole protocol
+(`orders/1`).
 
 ## Embed
 

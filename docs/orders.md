@@ -16,6 +16,8 @@ repository = "/srv/checkouts/example"
 base = "refs/remotes/origin/main"
 trees = 8
 filters = []
+git_seconds = 300
+tree_bytes = 2000000000
 certificate = "/run/worktree/server.pem"
 key = "/run/worktree/server.key"
 client_ca = "/run/worktree/client-ca.pem"
@@ -29,6 +31,8 @@ client_name = "checkouts.example.internal"
 | `base` | The branch an ordered commit has to be on: the commit is its tip or an ancestor of it. |
 | `trees` | How many trees of orders may stand at once, 1 or more. A finished tree stands until it is removed. |
 | `filters` | The names of the content filters that may be set for the repository, `[]` for none. See [What runs on the machine](#what-runs-on-the-machine). |
+| `git_seconds` | The longest one Git call of the service may take, in seconds, 1 or more. |
+| `tree_bytes` | The largest tree `finish` takes, in bytes, 1 or more. See [Finish](#finish). |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
 | `client_name` | The DNS name the client's certificate has to carry, letter for letter; upper and lower case are the same. |
@@ -42,7 +46,9 @@ The key has to be a regular file that others may neither read nor write (`mode &
 is refused at the start without being read, with its path: as `key-exposed` with its mode, or as
 `certificate-settings-invalid` when it is no regular file. The file's owner is not checked.
 
-The service never fetches. A commit the repository does not hold is unknown to it.
+The service asks no remote and fetches no commit. A commit the repository does not hold is unknown to it.
+The one thing Git may get for it is content of the ordered commit that a partial clone left out, while it
+fills the tree.
 
 ## Connection
 
@@ -55,14 +61,15 @@ One certificate name is one right, and one right is one caller: every holder of 
 and finishes the trees of every id. A wildcard stands for no name, so rights whose certificates one
 authority signs stay apart.
 
-- A handshake has 10 seconds.
+- A handshake has 10 seconds for all of it, however often the caller sends something.
 - A caller has 10 minutes to send a whole order, counted only while the service waits for one, and 10
   minutes to take an answer. The time the service works on an order counts for neither.
 - 16 connections are open at once; the next one is closed. A connection counts from its opening, so a
   process of the machine without a certificate can hold a place for the 10 seconds of a handshake.
-- When the service can accept no connection, for want of a free file descriptor for example, it ends with
-  the error. An order it was working on goes on when it is sent again after the next start, as after a
-  kill.
+- When the process or the system has no free file descriptor, the service notes that on its standard error
+  and accepts again a second later. The callers wait meanwhile. After any other lasting error of its
+  listener it ends with the error, and an order it was working on goes on when it is sent again after the
+  next start, as after a kill.
 
 ## Frame
 
@@ -122,17 +129,21 @@ ones. A string escapes only what JSON demands.
 | `order-unknown` | all | `order` names none of the three. |
 | `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. |
 | `id-has-other-content` | `make` | The id was used for another purpose or commit. |
-| `id-taken` | `make` | The id belongs to a tree or an order of somebody else. |
+| `id-taken` | `make` | The id belongs to a tree of somebody else, or to an order for another repository. |
 | `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
-| `filter-not-allowed` | `make`, `finish` | A content filter is set for the repository that `filters` does not list. |
-| `filter-in-tree` | `make`, `finish` | A listed content filter would run a file of the tree. |
+| `filter-not-allowed` | `make`, `finish` | A content filter is set that `filters` does not list, or not with a command of the form below. |
+| `filter-in-tree` | `make`, `finish` | The command of a listed content filter names a path in the tree. |
+| `time-limit` | `make`, `finish` | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
 | `tree-not-made` | `make` | Git did not make the tree. The same order tries again. |
 | `id-unknown` | `look`, `finish` | No order of this id was saved. |
 | `tree-not-ready` | `finish` | The `make` of this id has not ended, or was refused. |
 | `tree-in-use` | `finish` | A session holds a lease on the tree. |
 | `tree-locked` | `finish` | Git holds a lock in the tree, or an operation is in progress. |
+| `tree-too-large` | `finish` | The files of the tree are larger together than `tree_bytes`. |
+| `tree-too-deep` | `finish` | The directories of the tree go deeper than Git can look. |
+| `file-not-regular` | `finish` | A file of the tree that Git reads by its name is a link, a pipe or something else. |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
 | `tree-gone` | `finish` | The tree was retired without an order. |
 | `service-failed` | all | The service could not read or write its state. The same order goes on. |
@@ -148,17 +159,40 @@ Both lists are closed. A refusal carries no text besides its name.
 - `id-taken`, `commit-unknown` and `commit-not-on-base` are first answers too: they are saved, and
   another try takes a new id. After every other refusal of a `make` that was saved the order stays open,
   and `look` says `interrupted`.
+- An id that was saved for another repository is not saved again: every `make` with it is `id-taken`, and
+  `look` and `finish` say `id-unknown`.
 - An id is never free again: no order and no command deletes a saved one.
 - `finish` is saved before the service acts, and its `finished` is a first answer. A refused `finish`
   leaves the tree in work and may be sent again.
 - An order goes on to its end when its connection closes.
 - After a kill of the service, `look` says `interrupted`, and the same order goes on from where it was.
+- An order refused as `time-limit` goes on in the same way when it is sent again.
 
 ## Finish
 
-`finish` is `worktree finish --archive`: it refuses a live lease and a Git lock, writes an archive of
-whatever no remote holds, changes and ignored files included, and marks the tree finished. It deletes
-nothing. The tree is removed by `worktree gc`, which an operator applies.
+`finish` refuses a live lease and a Git lock, writes an archive of whatever only the tree holds, changes
+and ignored files included, and marks the tree finished. It deletes nothing. The tree is removed by
+`worktree gc`, which an operator applies.
+
+It is `worktree finish --archive` with two differences:
+
+- It asks no remote. A commit is held when a ref of the primary checkout holds it, a branch as well as
+  what the last fetch saw of a remote. Every other commit goes into the archive, whose manifest says
+  `remotes_asked` false. `worktree gc` asks the remotes: a tree whose commit a local branch alone holds is
+  finished without an archive, and `gc` keeps it until a remote holds the commit or somebody archives it.
+- It looks at the whole tree first and opens no file for it. It refuses
+  - `tree-too-large`: the lengths of all files and links together are more than `tree_bytes`. Ignored files
+    and build output count, although an archive leaves build output out.
+  - `tree-too-deep`: Git holds one file descriptor for each level of directories and leaves out, without
+    an error, what it cannot open. The levels and 64 more have to fit into the limit of the process
+    (`ulimit -n`), and the path of each directory into 4095 octets.
+  - `file-not-regular`: the `.git` of the tree, or a `.gitignore`, `.gitattributes`, `.gitmodules` or
+    `.worktreekeep` anywhere in it, is no regular file.
+
+None of these refusals is saved. The same `finish` tries again.
+
+Whoever writes in a tree can make its `finish` refuse for good, for example with a named pipe or with
+more than `tree_bytes`. Such a tree keeps its place among the `trees` until a person clears it.
 
 ## What runs on the machine
 
@@ -168,14 +202,19 @@ An ordered commit is somebody else's work, so the service lets Git start no file
   `hook.<name>.command` names, or the program `core.fsmonitor` names. Git 2.54 takes hooks from its
   configuration and cannot be told to start none; the service refuses to start with it as
   `git-version-not-supported`.
-- The repository's content filters stay in force, because they decide what a file holds. Before Git
-  fills a tree and before a `finish`, the service reads every `filter.<name>.clean`, `.smudge` and
-  `.process` in the settings Git would use, those of the machine and of the account included.
+- The repository's content filters stay in force, because they decide what a file holds. The service adds
+  a tree without its files, reads every `filter.<name>.clean`, `.smudge` and `.process` in the settings Git
+  uses in that tree, those of the machine and of the account included, and only then lets Git write the
+  files. It looks again before a `finish`.
   - A `<name>` that `filters` does not list is refused as `filter-not-allowed`, whatever the value is and
-    whether or not a file uses the filter. The same look at the start of the service refuses the start.
-  - A listed one that names a file of the tree is refused as `filter-in-tree`. A filter is a program
-    found on `PATH` or named by an absolute path outside the tree, and its arguments name nothing at the
-    top of the tree, no relative path, and nothing a shell puts together (`$` or a backtick).
+    whether or not a file uses the filter.
+  - The command of a listed one starts with an absolute path, for example
+    `/usr/bin/git-lfs clean -- %f`; `git-lfs` writes its own settings without one. No other word of it is a
+    relative path with a `/`. Any other command is `filter-not-allowed` too.
+  - The service looks for both at its start as well, and does not start when it finds one.
+  - A command with an absolute path into the tree is refused as `filter-in-tree`.
+  - A word that is no path refuses nothing. When the command means a file by it, a commit can hold a file
+    of that name.
 
 Git and its filters run in the root of a tree, where an entry of `PATH` that is empty, `.` or another
 relative path leads into the tree. The service refuses to start with one, or without `PATH`, as
@@ -186,7 +225,19 @@ reads settings from the tree follows the commit's: `git-lfs` reads `.lfsconfig`.
 may do so.
 
 A setting can hang on a condition (`includeIf`). One whose condition holds in the new tree alone is seen
-at `finish` and not at `make`, which looks before the tree stands.
+by `make` too, because the tree stands when the service looks.
+
+Git gets no setting from the environment of the service: every variable whose name starts with `GIT_` is
+taken away, those that name other settings files included.
+
+Every Git call has `git_seconds`. One that takes longer is ended with every process in its process group,
+the filters it started included.
+
+On Linux, from version 5.3, a Git call also ends with the service, however that ends: `worktree` starts
+itself once more for each call, as `worktree order-git`, and this guard ends the process group when the
+service is gone. It cannot reach a process that left the group, or one that stayed when Git had ended.
+Run the service as a systemd unit that keeps `KillMode=control-group`, its default, and those end as well.
+On another system there is no guard, and whatever starts the service has to end what it leaves.
 
 ## Durable state
 
@@ -201,18 +252,22 @@ order's time as its creation time; only a record with both is the order's own.
 | --- | --- | --- |
 | the order was saved | no record | creates the tree |
 | the record was reserved | a record in `provisioning`, no tree | creates the tree |
-| Git began | a tree Git still marks as locked | completes the checkout, or clears a tree without content and creates it |
-| Git ended | a complete tree, a record in `provisioning` | activates the record |
+| Git began | a tree without files or with some of them | checks the commit out again, or clears a tree Git had not begun to fill and creates it |
+| Git ended | a complete tree, a record in `provisioning` | checks the commit out again and activates the record |
 | the record became active | a tree without a saved answer | saves the answer |
 | `finish` was saved | an active tree, perhaps with an archive | finishes; an archive that holds the tree's state is used again |
 | the tree became finished | a finished record without a saved answer | saves the answer |
 
-A Git process can outlive a killed service. `git worktree add` therefore holds a lock on
-`worktree/orders/<id>.lock` in the state directory, as its standard input, for as long as it runs. Until
-it ends the order is `running`, and no second Git starts for it.
+A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
+locked, nor that it does not.
+
+A Git process can outlive the service, for a moment or where no guard runs. Each one that makes a tree
+therefore holds a lock on `worktree/orders/<id>.lock` in the state directory, as its standard input, for as
+long as it runs. Until it ends the order is `running`, and no second Git starts for it.
 
 An operator may clear an interrupted creation with `worktree reconcile`; the same order then creates the
 tree anew, because nobody was told of the first one.
 
-A checkout is completed with the `git reset --hard` that `git worktree add` runs itself. Nobody was told
-the path before, and a file Git does not track there stays.
+A checkout is made and completed with the `git reset --hard` that `git worktree add` runs itself. Nobody
+was told the path before. A file Git does not track there stays, a change to one it tracks does not, and a
+tree that somebody put on a branch or another commit meanwhile is refused as `tree-not-made`.
