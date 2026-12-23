@@ -436,14 +436,14 @@ where
         if let Some(answer) = saved.finish_answer() {
             return Ok(answer);
         }
-        let Some(path) = saved.path.clone() else {
+        if saved.path.is_none() {
             return Err(Stop::because(
                 OrderRefusal::TreeNotReady,
                 "order-has-no-tree",
                 "the tree of this id was not made",
             ));
-        };
-        let head = self.finish_tree(&saved, &path)?;
+        }
+        let head = self.finish_tree(&saved)?;
         self.manager
             .registry
             .record_finished(id, &head)
@@ -456,8 +456,9 @@ where
         ))
     }
 
-    /// Finish the tree at `path` unless it already is, and return the commit it stands at.
-    fn finish_tree(&self, saved: &OrderRecord, path: &Path) -> Result<String, Stop> {
+    /// Finish the tree of `saved` unless it already is, and return the commit it stands at. The
+    /// tree is the one the registry records for the order, not one its path leads to.
+    fn finish_tree(&self, saved: &OrderRecord) -> Result<String, Stop> {
         let gone = || {
             Stop::because(
                 OrderRefusal::TreeGone,
@@ -483,9 +484,9 @@ where
         let finished = self
             .manager
             .git
-            .require_finishable(path, self.largest.get())
-            .and_then(|()| self.require_filters(path))
-            .and_then(|()| self.manager.finish_with(path, options));
+            .require_finishable(&record.path, self.largest.get())
+            .and_then(|()| self.require_filters(&record.path))
+            .and_then(|()| self.manager.finish_record_with(&record, options));
         match finished {
             Ok(finished) => finished.evidence.head.ok_or_else(gone),
             Err(reason) => {

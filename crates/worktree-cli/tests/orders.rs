@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 31] = [
+    let tests: [(&str, fn()); 32] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -76,6 +76,10 @@ fn main() -> ExitCode {
         (
             "a_link_in_the_place_of_a_directory_is_not_followed",
             swapped,
+        ),
+        (
+            "a_tree_is_found_by_the_id_of_its_order",
+            other_tree_in_place,
         ),
         ("two_orders_do_not_take_one_place", last_place),
         ("no_hook_starts", no_hooks),
@@ -1708,6 +1712,26 @@ fn swapped() {
     let patch = world.patch("a");
     assert!(patch.contains("+of the tree\n"), "{patch}");
     assert!(!patch.contains("somebody else"), "{patch}");
+}
+
+fn other_tree_in_place() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    for id in ["a", "b"] {
+        assert_eq!(caller.state(&world.make(id)), "made");
+    }
+    let (own, other) = (world.tree("a"), world.tree("b"));
+    let away = world.base().join("away");
+    std::fs::rename(&own, &away).unwrap();
+    std::os::unix::fs::symlink(&other, &own).unwrap();
+    let refused = refusal("finish", "a", "tree-not-finished");
+    assert_eq!(caller.answer(&finish("a")), refused);
+    assert_eq!(caller.state(&look("b")), "made");
+    std::fs::remove_file(&own).unwrap();
+    std::fs::rename(&away, &own).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert_eq!(caller.state(&look("b")), "made");
 }
 
 /// Two orders for the last place, the first held at each of its Git calls in turn.

@@ -652,14 +652,21 @@ where
     /// An existing archive is refused unless `replace` is set, in which case it is moved aside,
     /// never deleted.
     pub fn archive(&self, path: &Path, replace: bool) -> Result<ArchiveEvidence, Refusal> {
-        let record = self.owned_record(path)?;
+        self.archive_record(&self.owned_record(path)?, replace)
+    }
+
+    fn archive_record(
+        &self,
+        record: &WorktreeRecord,
+        replace: bool,
+    ) -> Result<ArchiveEvidence, Refusal> {
         if !matches!(record.lifecycle, Lifecycle::Active | Lifecycle::Finished) {
             return Err(Refusal::new(
                 "not-archivable",
                 "only an active or finished worktree can be archived",
             ));
         }
-        let destination = self.archive_dir(&record)?.ok_or_else(|| {
+        let destination = self.archive_dir(record)?.ok_or_else(|| {
             Refusal::new(
                 "archive-root-unconfigured",
                 "this manager has no archive root",
@@ -677,7 +684,7 @@ where
             ));
         }
         let mut evidence = self.git.write_archive(&ArchiveRequest {
-            record: &record,
+            record,
             head: &snapshot.head,
             destination: &destination,
             replace,
@@ -1367,7 +1374,10 @@ where
 
     /// Mark a manager-owned worktree finished after checking it is idle and clean.
     pub fn finish(&self, path: &Path) -> Result<OperationEvidence, Refusal> {
-        let record = self.owned_record(path)?;
+        self.finish_record(self.owned_record(path)?)
+    }
+
+    fn finish_record(&self, record: WorktreeRecord) -> Result<OperationEvidence, Refusal> {
         if record.lifecycle != Lifecycle::Active {
             return Err(Refusal::new(
                 "not-active",
@@ -1405,31 +1415,39 @@ where
         path: &Path,
         options: FinishOptions,
     ) -> Result<FinishEvidence, Refusal> {
-        let record = self.owned_record(path)?;
+        self.finish_record_with(&self.owned_record(path)?, options)
+    }
+
+    /// [`Self::finish_with`] of the tree `record` names, whatever stands at its path now.
+    fn finish_record_with(
+        &self,
+        record: &WorktreeRecord,
+        options: FinishOptions,
+    ) -> Result<FinishEvidence, Refusal> {
         if record.lifecycle != Lifecycle::Active {
             return Err(Refusal::new(
                 "not-active",
                 "only an active worktree can be finished",
             ));
         }
-        self.require_idle(&record, self.clock.now())?;
+        self.require_idle(record, self.clock.now())?;
         let cache = if options.discard_cache {
-            Some(self.discard_record_cache(&record, true)?)
+            Some(self.discard_record_cache(record, true)?)
         } else {
             None
         };
         let archive = if options.archive {
-            self.archive_unless_recoverable(&record, path)?
+            self.archive_unless_recoverable(record)?
         } else {
             None
         };
         if let Some(cache) = cache.as_ref().filter(|_| archive.is_none()) {
             let snapshot = self.exact_worktree_snapshot(&record.repository_root, &record.path)?;
-            if snapshot.dirty && self.existing_archive(&record)?.is_none() {
+            if snapshot.dirty && self.existing_archive(record)?.is_none() {
                 return Err(retained_refusal(cache));
             }
         }
-        let evidence = self.finish(path)?;
+        let evidence = self.finish_record(self.current(record)?)?;
         Ok(FinishEvidence {
             evidence,
             cache,
@@ -1544,8 +1562,7 @@ where
                         ),
                     ));
                 } else {
-                    let path = item.record.path.clone();
-                    match self.archive_unless_recoverable(&item.record, &path) {
+                    match self.archive_unless_recoverable(&item.record) {
                         Ok(archive) => item.archive = archive,
                         Err(refusal) => item.refusal = Some(refusal),
                     }
@@ -1561,7 +1578,6 @@ where
     fn archive_unless_recoverable(
         &self,
         record: &WorktreeRecord,
-        path: &Path,
     ) -> Result<Option<ArchiveEvidence>, Refusal> {
         let snapshot = self.exact_worktree_snapshot(&record.repository_root, &record.path)?;
         if !snapshot.dirty {
@@ -1580,7 +1596,8 @@ where
         {
             return Ok(None);
         }
-        self.archive(path, existing.is_some()).map(Some)
+        self.archive_record(&self.current(record)?, existing.is_some())
+            .map(Some)
     }
 
     /// Assess cleanup candidates and optionally remove those with fresh recovery proof.
@@ -2058,6 +2075,19 @@ where
                  see `worktree status`"
             ),
         ))
+    }
+
+    /// What the registry says of the tree of `record` now.
+    fn current(&self, record: &WorktreeRecord) -> Result<WorktreeRecord, Refusal> {
+        self.registry
+            .find_by_id(record.id.as_str())?
+            .filter(|current| current.path == record.path)
+            .ok_or_else(|| {
+                Refusal::new(
+                    "unmanaged-worktree",
+                    format!("{} is not manager-owned", record.path.display()),
+                )
+            })
     }
 
     fn owned_record(&self, path: &Path) -> Result<WorktreeRecord, Refusal> {
