@@ -37,6 +37,8 @@ pub const TREE_TOO_LARGE: &str = "tree-too-large";
 /// Refusal code of a tree whose entries have paths that are longer together than the settings of
 /// a service for orders allow.
 pub const TREE_PATHS_TOO_LARGE: &str = "tree-paths-too-large";
+/// Refusal code of a tree of which as many archives are set aside as an order leaves standing.
+pub const ARCHIVES_SET_ASIDE: &str = "archives-set-aside";
 /// Refusal code of a tree with directories so deep that Git leaves them out.
 pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
@@ -748,6 +750,41 @@ where
                 )
             })?;
         Ok(Some(root.join(repository).join(record.id.as_str())))
+    }
+
+    /// Refuse a tree of which `most` archives are set aside, as an existing one is when another
+    /// is written over it. None is ever deleted here.
+    fn require_set_aside_below(&self, record: &WorktreeRecord, most: usize) -> Result<(), Refusal> {
+        let Some(directory) = self.archive_dir(record)? else {
+            return Ok(());
+        };
+        let archives = directory.parent().unwrap_or(&directory);
+        if path_absent(archives)? {
+            return Ok(());
+        }
+        let failed = |error: std::io::Error| {
+            Refusal::new(
+                "archive-root-invalid",
+                format!("{}: {error}", archives.display()),
+            )
+        };
+        let prefix = format!("{}.superseded-", record.id);
+        let mut aside = 0;
+        for entry in std::fs::read_dir(archives).map_err(failed)? {
+            let name = entry.map_err(failed)?.file_name();
+            aside += usize::from(name.as_encoded_bytes().starts_with(prefix.as_bytes()));
+        }
+        if aside < most {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            ARCHIVES_SET_ASIDE,
+            format!(
+                "{aside} archives of {} are set aside in {}; move those you still need elsewhere",
+                record.id,
+                archives.display()
+            ),
+        ))
     }
 
     /// The archive directory for a record, only when an archive is actually present there.

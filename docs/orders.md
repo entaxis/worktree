@@ -189,6 +189,7 @@ only what JSON demands.
 | `tree-paths-too-large` | `finish`, `keep` | The paths of the tree's entries are longer together than `tree_path_bytes`. |
 | `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
 | `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
+| `archives-set-aside` | `finish` | Three archives of the tree are set aside, and an operator has to clear them. See [Finish](#finish). |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
 | `tree-gone` | `finish`, `keep` | The tree was retired without an order. |
 | `tree-finished` | `keep` | The tree is finished. |
@@ -257,6 +258,12 @@ It is `worktree finish --archive` with two differences:
     (`ulimit -n`), and the path of each directory into 4095 octets. A directory beyond that is not opened.
   - `file-not-regular`: the `.git` of the tree, or a `.gitignore`, `.gitattributes`, `.gitmodules` or
     `.worktreekeep` anywhere in it, is no regular file.
+
+An archive of the tree that does not hold its state any more is set aside as `<id>.superseded-<time>` when
+another is written. The service deletes none. A `finish` that finds three of them for its tree is refused as
+`archives-set-aside`, whether or not it would write another, until an operator has cleared them. `worktree
+prune-archives` deletes no archive of a tree that still stands, so it takes moving them out of
+`worktree/archives/<repository>/` in the state directory, or deleting what nobody needs.
 
 None of these refusals is saved. The same `finish` tries again.
 

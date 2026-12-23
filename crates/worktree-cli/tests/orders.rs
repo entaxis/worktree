@@ -129,6 +129,10 @@ fn main() -> ExitCode {
         ("a_tree_in_use_is_not_kept", work::lease),
         ("each_bound_holds_at_its_limit", work::bounds),
         ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
+        (
+            "finish_leaves_three_archives_set_aside_to_an_operator",
+            archives_aside,
+        ),
         ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
         ("a_service_without_git_ends_no_order", guard::no_git),
     ];
@@ -1758,6 +1762,49 @@ fn tree_size() {
     std::fs::remove_file(&ignored).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
     assert!(world.patch("a").contains(&"x".repeat(1000)));
+}
+
+/// An archive that is written over another sets that one aside, and the service deletes none.
+fn archives_aside() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let archived = |id: &str, times: usize| {
+        assert_eq!(world.call(&service).state(&world.make(id)), "made");
+        let tree = world.tree(id);
+        for time in 0..times {
+            std::fs::write(tree.join("source"), format!("{time}\n")).unwrap();
+            world.ok(&["archive", "--replace", tree.to_str().unwrap()]);
+        }
+        std::fs::write(tree.join("source"), "the last\n").unwrap();
+        let mut archives = world.archives(id);
+        archives.sort();
+        assert_eq!(archives.len(), times);
+        archives
+    };
+
+    // Two are set aside, and the finish sets the third one aside.
+    let before = archived("a", 3);
+    assert_eq!(caller.state(&finish("a")), "finished");
+    let after = world.archives("a");
+    assert_eq!(after.len(), 4);
+    assert!(before.iter().all(|archive| after.contains(archive)));
+
+    let before = archived("b", 4);
+    let refused = refusal("finish", "b", "archives-set-aside");
+    for _ in 0..2 {
+        assert_eq!(caller.answer(&finish("b")), refused);
+        let mut after = world.archives("b");
+        after.sort();
+        assert_eq!(after, before);
+    }
+    assert_eq!(caller.state(&look("b")), "made");
+    // The operator puts one of them elsewhere.
+    let archives = world.base().join("state/worktree/archives/demo");
+    let aside = before.iter().find(|name| *name != "b").unwrap();
+    std::fs::rename(archives.join(aside), world.base().join("elsewhere")).unwrap();
+    assert_eq!(caller.state(&finish("b")), "finished");
+    assert_eq!(world.archives("b").len(), 4);
 }
 
 /// Empty files and directories have no bytes, but a path each.

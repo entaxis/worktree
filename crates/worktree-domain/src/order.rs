@@ -319,6 +319,8 @@ pub enum OrderRefusal {
     TreePathsTooLarge,
     /// The directories of the tree go deeper than Git looks.
     TreeTooDeep,
+    /// As many archives of the tree are set aside as the service leaves standing.
+    ArchivesSetAside,
     /// A file of the tree that Git reads is a link, a pipe or anything else but a file.
     FileNotRegular,
     /// The tree was retired without an order.

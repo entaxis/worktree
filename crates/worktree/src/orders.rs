@@ -6,9 +6,10 @@
 //! state a kill can leave.
 
 use crate::{
-    CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions,
-    GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort, TIME_LIMIT, TREE_PATHS_TOO_LARGE,
-    TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds, WorktreeManager, require_canonical_policy,
+    ARCHIVES_SET_ASIDE, CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE,
+    FILTER_NOT_ALLOWED, FinishOptions, GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort,
+    TIME_LIMIT, TREE_PATHS_TOO_LARGE, TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds, WorktreeManager,
+    require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -56,6 +57,9 @@ pub trait OrderPort: Send + Sync {
     /// Record the first file that shows a join.
     fn record_shown(&self, id: &OrderName, shown: &ShownFile) -> Result<(), Refusal>;
 }
+
+/// The archives of one tree that may be set aside before a `finish` of it is refused.
+const SET_ASIDE_LIMIT: usize = 3;
 
 /// What the settings of the service say of its orders.
 #[derive(Debug, Clone)]
@@ -142,6 +146,7 @@ impl Stop {
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
             TREE_PATHS_TOO_LARGE => OrderRefusal::TreePathsTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
+            ARCHIVES_SET_ASIDE => OrderRefusal::ArchivesSetAside,
             FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,
             LINK_IN_TREE => OrderRefusal::LinkInTree,
             REPOSITORY_IN_TREE => OrderRefusal::RepositoryInTree,
@@ -565,10 +570,11 @@ where
             archive: true,
         };
         // Before anything of the tree is read, by Git or here.
+        let git = &self.manager.git;
         let finished = self
             .manager
-            .git
-            .require_finishable(&record.path, &self.largest)
+            .require_set_aside_below(&record, SET_ASIDE_LIMIT)
+            .and_then(|()| git.require_finishable(&record.path, &self.largest))
             .and_then(|()| self.require_filters(&record.path))
             .and_then(|()| self.manager.finish_record_with(&record, options));
         match finished {
