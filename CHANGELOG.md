@@ -18,7 +18,7 @@
   elsewhere, is a link or a directory, or is missing is refused by name as
   `worktree-git-file-mismatch`, by `discard-cache`, `archive`, `finish`, `gc`, `sweep`, `inspect`
   and `reconcile`. The repository's own filters stay in force. No Git command in an existing
-  tree starts a hook, and the one that removes a tree starts no file system monitor.
+  tree starts a hook or a file system monitor.
 - A submodule's settings are not used either: whether a populated submodule holds a change is
   answered with settings of the tool's own. A change inside one now counts whatever
   `submodule.<name>.ignore` says, and one that cannot be read counts as changed.

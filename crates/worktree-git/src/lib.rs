@@ -1443,19 +1443,16 @@ impl GitPort for ProcessGit {
     fn remove(&self, repository: &Path, worktree: &Path) -> Result<(), Refusal> {
         ManagedTree::prove(repository, worktree)?;
         make_directories_owner_writable(worktree)?;
-        // Git runs its own `status` in the tree first. That needs no file system monitor and no
-        // hook; a filter decides which files count as changed, so the repository's stay in force.
+        // Git runs its own `status` in the tree first. That needs no hook; a filter decides which
+        // files count as changed, so the repository's stay in force.
+        let removal = ["worktree", "remove"].map(OsStr::new);
         Self::status(
             repository,
-            [
-                OsStr::new("-c"),
-                OsStr::new("core.fsmonitor=false"),
-                OsStr::new("-c"),
-                OsStr::new("core.hooksPath=/dev/null"),
-                OsStr::new("worktree"),
-                OsStr::new("remove"),
-                worktree.as_os_str(),
-            ],
+            tree::NO_HOOKS
+                .map(OsStr::new)
+                .into_iter()
+                .chain(removal)
+                .chain([worktree.as_os_str()]),
         )
     }
 

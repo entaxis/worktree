@@ -15,6 +15,24 @@ use std::process::Command;
 /// The refusal of a tree whose `.git` is not the one `git worktree add` made for it.
 const GIT_FILE_MISMATCH: &str = "worktree-git-file-mismatch";
 
+/// Settings under which a Git command starts no hook, be it a file of a hooks directory, one the
+/// configuration names (Git 2.55 and later can switch those off per event), or a file system
+/// monitor. A repository can keep each of them in the files of a tree.
+pub(crate) const NO_HOOKS: [&str; 12] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "hook.post-checkout.enabled=false",
+    "-c",
+    "hook.post-index-change.enabled=false",
+    "-c",
+    "hook.pre-auto-gc.enabled=false",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+];
+
 const GIT_ENTRY: &str = ".git";
 
 /// The longest file naming one path that is read: a path is at most 4096 bytes on Linux.
@@ -103,12 +121,12 @@ impl ManagedTree {
 
     /// A `git` command in the tree that is told its repository and does not look for one.
     ///
-    /// It starts no hook: no command of this tool in an existing tree needs one, and a repository
-    /// can keep its hooks in the files of a tree.
+    /// It starts no hook: no command of this tool in an existing tree needs one.
     pub(crate) fn git(&self) -> Command {
         let mut command = Command::new("git");
         command
-            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .args(NO_HOOKS)
+            .arg("-C")
             .arg(&self.path)
             .env("GIT_DIR", &self.git_dir)
             .env("GIT_WORK_TREE", &self.path);
