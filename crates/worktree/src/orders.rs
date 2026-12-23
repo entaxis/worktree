@@ -6,7 +6,7 @@
 
 use crate::{
     CREATION_RUNNING, Clock, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions, GitPort,
-    RegistryPort, WorktreeManager, require_canonical_policy,
+    RegistryPort, TIME_LIMIT, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -72,16 +72,32 @@ enum Stop {
 
 impl Stop {
     fn failed(refusal: Refusal) -> Self {
-        Self::Refused(OrderRefusal::ServiceFailed, refusal)
+        Self::named(refusal, OrderRefusal::ServiceFailed)
     }
 
     fn not_made(refusal: Refusal) -> Self {
-        match refusal.code.as_str() {
-            CREATION_RUNNING => Self::Running,
-            FILTER_IN_TREE => Self::Refused(OrderRefusal::FilterInTree, refusal),
-            FILTER_NOT_ALLOWED => Self::Refused(OrderRefusal::FilterNotAllowed, refusal),
-            _ => Self::Refused(OrderRefusal::TreeNotMade, refusal),
+        if refusal.code == CREATION_RUNNING {
+            Self::Running
+        } else {
+            Self::named(refusal, OrderRefusal::TreeNotMade)
         }
+    }
+
+    fn not_finished(refusal: Refusal) -> Self {
+        Self::named(refusal, OrderRefusal::TreeNotFinished)
+    }
+
+    /// The name of `refusal` in the protocol, `otherwise` where it has none of its own.
+    fn named(refusal: Refusal, otherwise: OrderRefusal) -> Self {
+        let name = match refusal.code.as_str() {
+            "live-session" => OrderRefusal::TreeInUse,
+            "worktree-locked" => OrderRefusal::TreeLocked,
+            FILTER_IN_TREE => OrderRefusal::FilterInTree,
+            FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
+            TIME_LIMIT => OrderRefusal::TimeLimit,
+            _ => otherwise,
+        };
+        Self::Refused(name, refusal)
     }
 
     fn because(refusal: OrderRefusal, code: &str, message: &str) -> Self {
@@ -471,14 +487,7 @@ where
                 registry
                     .save_finish(&saved.id, None)
                     .map_err(Stop::failed)?;
-                let refusal = match reason.code.as_str() {
-                    "live-session" => OrderRefusal::TreeInUse,
-                    "worktree-locked" => OrderRefusal::TreeLocked,
-                    FILTER_IN_TREE => OrderRefusal::FilterInTree,
-                    FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
-                    _ => OrderRefusal::TreeNotFinished,
-                };
-                Err(Stop::Refused(refusal, reason))
+                Err(Stop::not_finished(reason))
             }
         }
     }

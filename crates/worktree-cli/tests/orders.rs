@@ -16,6 +16,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::Arc;
@@ -39,7 +40,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 22] = [
+    let tests: [(&str, fn()); 24] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -61,6 +62,8 @@ fn main() -> ExitCode {
         ("the_service_listens_on_loopback_alone", addresses),
         ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
         ("finish_asks_no_remote", no_remote),
+        ("git_inherits_no_setting", inherited),
+        ("a_git_call_has_a_time_limit", time_limit),
         ("one_service_serves_a_registry", one_service),
         ("a_service_that_cannot_accept_ends", no_descriptor),
         ("no_hook_starts", no_hooks),
@@ -90,8 +93,15 @@ fn stand_in(args: &[OsString]) -> ExitCode {
         args.iter().any(|arg| arg == "core.hooksPath=/dev/null"),
         "every Git call of the service starts no hook: {args:?}"
     );
-    let step = std::env::var(STEP).unwrap_or_default();
     let adds = args.iter().any(|arg| arg == "add");
+    // The checkout alone may have to get content a partial clone left out.
+    let transports = std::env::var_os("GIT_ALLOW_PROTOCOL");
+    if adds || args.iter().any(|arg| arg == "reset") {
+        assert_eq!(transports, None, "{args:?}");
+    } else {
+        assert_eq!(transports, Some(OsString::new()), "{args:?}");
+    }
+    let step = std::env::var(STEP).unwrap_or_default();
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
     match what {
         "before" | "after" => {
@@ -117,6 +127,14 @@ fn stand_in(args: &[OsString]) -> ExitCode {
         "half" if adds => {
             leave_half_made(args, when);
             kill_the_service();
+        }
+        "stall" if args.iter().any(|arg| arg == when) => {
+            let Ok(gate) = TcpStream::connect(std::env::var(GATE).unwrap()) else {
+                return real(args);
+            };
+            // A process Git started holds its output, and both hold the gate.
+            let held = OwnedFd::from(gate.try_clone().unwrap());
+            Command::new("cat").stdin(held).status().unwrap();
         }
         "hold" | "orphan" if adds => {
             let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
@@ -361,6 +379,7 @@ impl World {
             format!(
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
                  base = 'refs/remotes/origin/main'\ntrees = {trees}\nfilters = []\n\
+                 git_seconds = 1000\n\
                  certificate = '{}'\nkey = '{}'\n\
                  client_ca = '{}'\nclient_name = '{RIGHT}'\n",
                 self.repository.display(),
@@ -374,11 +393,15 @@ impl World {
 
     /// List the content filter `name` in the settings.
     fn allow_filter(&self, name: &str) {
+        self.change_setting("filters = []", &format!("filters = ['{name}']"));
+    }
+
+    fn change_setting(&self, from: &str, to: &str) {
         let path = self.base().join("serve.toml");
         let settings = std::fs::read_to_string(&path).unwrap();
-        let listed = settings.replace("filters = []", &format!("filters = ['{name}']"));
-        assert_ne!(listed, settings);
-        std::fs::write(path, listed).unwrap();
+        let changed = settings.replace(from, to);
+        assert_ne!(changed, settings);
+        std::fs::write(path, changed).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -386,6 +409,7 @@ impl World {
         command
             .args(args)
             .current_dir(self.root.path())
+            .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -433,11 +457,15 @@ impl World {
     /// Start the service with Git doing `step`; `None` when it ended before it listened.
     fn start(&self, step: &str, gate: Option<SocketAddr>) -> Option<Service> {
         let mut command = self.service(step);
-        command.stdout(Stdio::piped());
         if let Some(gate) = gate {
             command.env(GATE, gate.to_string());
         }
-        let mut child = command.spawn().unwrap();
+        Self::listening(command)
+    }
+
+    /// Start the service `command` is; `None` when it ended before it listened.
+    fn listening(mut command: Command) -> Option<Service> {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -1266,6 +1294,69 @@ fn no_remote() {
     }
     let asked = silent.accept().map(|_| ()).unwrap_err();
     assert_eq!(asked.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+fn inherited() {
+    let world = World::new();
+    let mut command = world.service("");
+    let nowhere = world.base().join("nowhere");
+    for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
+        command.env(name, &nowhere);
+    }
+    command
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "filter.inherited.clean")
+        .env("GIT_CONFIG_VALUE_0", "/bin/false");
+    let service = World::listening(command).expect("the service listens");
+    let mut caller = world.call(&service);
+    let made = caller.answer(&world.make("a"));
+    world.assert_one_tree("a", &made);
+    std::fs::write(world.tree("a").join("untracked"), "untracked\n").unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert_eq!(world.archives("a"), ["a"]);
+}
+
+/// A Git call that does not end is ended with every process it started, and the same order, sent
+/// again, goes on.
+fn time_limit() {
+    let world = World::new();
+    world.change_setting("git_seconds = 1000", "git_seconds = 5");
+    for (verb, order) in [
+        ("add", "make"),
+        ("status", "finish"),
+        ("hash-object", "finish"),
+    ] {
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let step = format!("stall:{verb}");
+        let service = world
+            .start(&step, Some(gate.local_addr().unwrap()))
+            .unwrap();
+        let mut caller = world.call(&service);
+        let line = if order == "make" {
+            world.make(verb)
+        } else {
+            assert_eq!(world.call(&service).state(&look("add")), "made");
+            std::fs::write(world.tree("add").join("untracked"), verb).unwrap();
+            finish("add")
+        };
+        let id = "add";
+        assert_eq!(caller.answer(&line), refusal(order, id, "time-limit"));
+        let (mut held, _) = gate.accept().unwrap();
+        held.set_read_timeout(Some(PATIENCE)).unwrap();
+        held.read_to_end(&mut Vec::new())
+            .expect("no process of the call is left");
+        drop(gate);
+        if order == "make" {
+            assert_eq!(caller.state(&look(id)), "interrupted");
+            let made = caller.answer(&line);
+            world.assert_one_tree(id, &made);
+        } else if verb == "status" {
+            assert_eq!(caller.state(&look(id)), "made");
+        } else {
+            assert_eq!(caller.state(&line), "finished");
+            assert_eq!(world.archives(id), [id]);
+        }
+    }
 }
 
 fn one_service() {

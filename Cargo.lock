@@ -147,6 +147,7 @@ version = "0.24.2"
 dependencies = [
  "b10x-worktree",
  "b10x-worktree-domain",
+ "rustix",
  "serde_json",
  "sha2",
  "tar",

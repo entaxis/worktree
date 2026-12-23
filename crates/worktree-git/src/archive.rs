@@ -9,6 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
+use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git};
 use crate::{AdvertisedTips, ProcessGit, cache};
 use b10x_worktree::GitPort as _;
@@ -141,37 +142,8 @@ impl Scratch {
 
 /// Run one Git command, feeding `input` on stdin, and return stdout.
 fn run(command: &mut Command, input: Option<Vec<u8>>) -> Result<Vec<u8>, Refusal> {
-    let mut child = command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-    // Feed stdin from another thread so that a large output cannot deadlock against it.
-    let writer = input.map(|bytes| {
-        let mut stdin = child.stdin.take().expect("stdin was piped");
-        std::thread::spawn(move || stdin.write_all(&bytes))
-    });
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
-    if let Some(writer) = writer {
-        writer
-            .join()
-            .map_err(|_| Refusal::new("git-command-failed", "stdin writer panicked"))?
-            .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
-    }
-    if !output.status.success() {
-        return Err(Refusal::new(
-            "git-command-failed",
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(output.stdout)
+    let input = input.map_or(Input::Nothing, process::fed);
+    process::run(command, input, process::everything)?.success()
 }
 
 fn text(bytes: Vec<u8>) -> Result<String, Refusal> {

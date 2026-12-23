@@ -4,7 +4,8 @@
 //! standard input. A Git process that outlives its caller therefore keeps the lock until it ends,
 //! and no second one starts for the tree meanwhile.
 
-use crate::tree::{ManagedTree, git};
+use crate::process::{self, Input};
+use crate::tree::{ManagedTree, git, may_fetch};
 use crate::{ProcessGit, gitfile_points_into};
 use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, FILTER_NOT_ALLOWED, GitPort as _};
 use b10x_worktree_domain::{CreatePlan, Refusal, WorktreeId, runs_file_of_tree};
@@ -13,6 +14,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The lock of one tree's creation, held while the value or a Git process that got it lives.
 pub(crate) struct CreationLock {
@@ -59,12 +61,15 @@ impl CreationLock {
 impl ProcessGit {
     /// The adapter for orders of a program: no command starts a hook, every creation of a
     /// linked tree holds a lock file below `directory`, and what counts as held is what the refs
-    /// of the repository hold, without asking a remote.
+    /// of the repository hold, without asking a remote. No Git call of the process takes longer
+    /// than `limit`, has a setting from the environment (`GIT_*`) or asks a remote, but for a
+    /// checkout in a partial clone. This holds for the whole process, so there is one such adapter
+    /// in it and no other.
     ///
     /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
     /// hooks of an event, and with an entry of `PATH` that is no absolute path: Git and its filters
     /// run in the root of a tree, where such an entry leads into the tree.
-    pub fn for_orders(directory: PathBuf) -> Result<Self, Refusal> {
+    pub fn for_orders(directory: PathBuf, limit: Duration) -> Result<Self, Refusal> {
         // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
         let path = std::env::var_os("PATH").unwrap_or_default();
         if let Some(entry) = std::env::split_paths(&path).find(|entry| !entry.is_absolute()) {
@@ -73,6 +78,7 @@ impl ProcessGit {
                 format!("PATH has the entry `{}`", entry.display()),
             ));
         }
+        process::serve_orders(limit)?;
         let version = Self::finished(git().arg("version"))?;
         if version.starts_with(b"git version 2.54.") {
             return Err(Refusal::new(
@@ -187,10 +193,19 @@ impl ProcessGit {
             plan.path.as_os_str(),
             OsStr::new(plan.base.as_str()),
         ]);
-        if let Some(lock) = lock {
-            lock.lend(&mut command)?;
-        }
-        Self::finished(&mut command).map(|_| ())
+        may_fetch(&mut command);
+        Self::finished_under(lock, &mut command)
+    }
+
+    /// Run `command` to its end while it holds `lock`.
+    fn finished_under(lock: Option<&CreationLock>, command: &mut Command) -> Result<(), Refusal> {
+        let Some(lock) = lock else {
+            return Self::finished(command).map(|_| ());
+        };
+        lock.lend(command)?;
+        process::run(command, Input::Named, process::everything)?
+            .success()
+            .map(|_| ())
     }
 
     fn complete_checkout(
@@ -213,10 +228,8 @@ impl ProcessGit {
             "--no-recurse-submodules",
             plan.base.as_str(),
         ]);
-        if let Some(lock) = lock {
-            lock.lend(&mut command)?;
-        }
-        Self::finished(&mut command)?;
+        may_fetch(&mut command);
+        Self::finished_under(lock, &mut command)?;
         Self::worktree_command(plan, "unlock")
     }
 
@@ -337,19 +350,17 @@ impl ProcessGit {
 
     /// Every setting that names the program of a content filter, as `command` reads the settings.
     fn filters(command: &mut Command) -> Result<Vec<Filter>, Refusal> {
-        let settings = command
-            .args(["config", "-z", "--get-regexp", r"^filter\."])
-            .output()
-            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+        command.args(["config", "-z", "--get-regexp", r"^filter\."]);
+        let settings = process::run(command, Input::Nothing, process::everything)?;
         // One is the status for no setting of the names.
         if !matches!(settings.status.code(), Some(0 | 1)) {
             return Err(Refusal::new(
                 "git-command-failed",
-                String::from_utf8_lossy(&settings.stderr).trim().to_owned(),
+                String::from_utf8_lossy(&settings.errors).trim().to_owned(),
             ));
         }
         Ok(settings
-            .stdout
+            .taken
             .split(|octet| *octet == 0)
             .filter_map(|setting| {
                 let setting = String::from_utf8_lossy(setting);

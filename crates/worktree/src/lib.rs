@@ -26,6 +26,8 @@ pub const CREATION_RUNNING: &str = "creation-running";
 pub const FILTER_IN_TREE: &str = "filter-in-tree";
 /// Refusal code of a content filter that is set and that nobody allowed.
 pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
+/// Refusal code of a Git call that did not end within the time limit of a service for orders.
+pub const TIME_LIMIT: &str = "git-time-limit";
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {

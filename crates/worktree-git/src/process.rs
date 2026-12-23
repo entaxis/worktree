@@ -1,0 +1,212 @@
+//! How a process this adapter starts runs to its end.
+//!
+//! In a process that serves orders ([`serve_orders`]) every Git call has a time limit and a process
+//! group of its own. A call at its limit is ended with everything that is left in its group, and
+//! refused as [`TIME_LIMIT`]. Everywhere else a call runs as long as it takes, in the group of its
+//! caller, so that a signal from a terminal reaches it.
+
+use b10x_worktree::TIME_LIMIT;
+use b10x_worktree_domain::Refusal;
+use std::io::{Error, Read as _, Result as IoResult, Write as _};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+/// The time limit of a Git call in a process that serves orders.
+static LIMIT: OnceLock<Duration> = OnceLock::new();
+
+/// From now on this process serves orders, and `limit` is the longest a Git call of it may take.
+pub(crate) fn serve_orders(limit: Duration) -> Result<(), Refusal> {
+    LIMIT.set(limit).map_err(|_| {
+        Refusal::new(
+            "orders-already-served",
+            "this process already has an adapter for orders",
+        )
+    })
+}
+
+/// Whether this process serves orders.
+pub(crate) fn serves_orders() -> bool {
+    LIMIT.get().is_some()
+}
+
+/// Writes the standard input of a process.
+pub(crate) type Feed = Box<dyn FnOnce(ChildStdin) -> IoResult<()> + Send>;
+
+/// What a process reads as its standard input.
+pub(crate) enum Input {
+    Nothing,
+    /// What its command already names.
+    Named,
+    Fed(Feed),
+}
+
+/// `bytes` as the standard input of a process.
+pub(crate) fn fed(bytes: Vec<u8>) -> Input {
+    Input::Fed(Box::new(move |mut stdin| stdin.write_all(&bytes)))
+}
+
+/// How a process ended.
+pub(crate) struct Ended<T> {
+    pub(crate) status: ExitStatus,
+    /// What was taken from its standard output.
+    pub(crate) taken: T,
+    pub(crate) errors: Vec<u8>,
+    fed: IoResult<()>,
+}
+
+impl<T> Ended<T> {
+    /// What was taken, once the process succeeded and read its whole input.
+    pub(crate) fn success(self) -> Result<T, Refusal> {
+        if !self.status.success() {
+            return Err(failed(String::from_utf8_lossy(&self.errors).trim()));
+        }
+        self.fed.map_err(|error| failed(&error.to_string()))?;
+        Ok(self.taken)
+    }
+}
+
+fn failed(message: &str) -> Refusal {
+    Refusal::new("git-command-failed", message)
+}
+
+/// Everything a process writes to its standard output.
+pub(crate) fn everything(mut output: ChildStdout) -> IoResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    output.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// One thing that has to happen before a process has ended.
+enum Part<T> {
+    Fed(IoResult<()>),
+    Taken(IoResult<T>),
+    Errors(IoResult<Vec<u8>>),
+    Exited,
+}
+
+/// Run `command` to its end, or to its limit. `take` reads its standard output while `input` is
+/// written, so that neither pipe fills.
+pub(crate) fn run<T: Send + 'static>(
+    command: &mut Command,
+    input: Input,
+    take: impl FnOnce(ChildStdout) -> IoResult<T> + Send + 'static,
+) -> Result<Ended<T>, Refusal> {
+    let limit = LIMIT.get().copied();
+    let writer = match input {
+        Input::Nothing => {
+            command.stdin(Stdio::null());
+            None
+        }
+        Input::Named => None,
+        Input::Fed(feed) => {
+            command.stdin(Stdio::piped());
+            Some(feed)
+        }
+    };
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    if limit.is_some() {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+    let until = limit.map(|limit| (limit, Instant::now() + limit));
+
+    let (sender, receiver) = channel();
+    let mut left = 0;
+    let mut part = |work: Box<dyn FnOnce() -> Part<T> + Send>| {
+        let sender = sender.clone();
+        left += 1;
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+    };
+    if let (Some(writer), Some(stdin)) = (writer, child.stdin.take()) {
+        part(Box::new(move || Part::Fed(writer(stdin))));
+    }
+    if let Some(stdout) = child.stdout.take() {
+        part(Box::new(move || Part::Taken(take(stdout))));
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        part(Box::new(move || {
+            let mut errors = Vec::new();
+            Part::Errors(stderr.read_to_end(&mut errors).map(|_| errors))
+        }));
+    }
+    #[cfg(unix)]
+    if until.is_some() {
+        let process = rustix::process::Pid::from_child(&child);
+        part(Box::new(move || {
+            wait_without_reaping(process);
+            Part::Exited
+        }));
+    }
+    drop(sender);
+
+    let (mut fed, mut taken, mut errors) = (Ok(()), None, Vec::new());
+    while left > 0 {
+        let next = match until {
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some((_, until)) => {
+                receiver.recv_timeout(until.saturating_duration_since(Instant::now()))
+            }
+        };
+        match next {
+            Ok(Part::Fed(result)) => fed = result,
+            Ok(Part::Taken(result)) => taken = Some(result),
+            Ok(Part::Errors(result)) => errors = result.unwrap_or_default(),
+            Ok(Part::Exited) => {}
+            Err(reason) => {
+                end(&mut child);
+                return Err(match (reason, until) {
+                    (RecvTimeoutError::Timeout, Some((limit, _))) => Refusal::new(
+                        TIME_LIMIT,
+                        format!("Git did not end within {} s", limit.as_secs()),
+                    ),
+                    _ => failed("a thread that read or wrote for Git panicked"),
+                });
+            }
+        }
+        left -= 1;
+    }
+    let status = child.wait().map_err(|error| failed(&error.to_string()))?;
+    let taken = taken.unwrap_or_else(|| Err(Error::other("Git had no standard output")));
+    match taken {
+        Ok(taken) => Ok(Ended {
+            status,
+            taken,
+            errors,
+            fed,
+        }),
+        Err(_) if !status.success() => Err(failed(String::from_utf8_lossy(&errors).trim())),
+        Err(error) => Err(failed(&error.to_string())),
+    }
+}
+
+/// Wait until `process`, a child, has ended, and leave it to be reaped. Its id, and so the id of
+/// its group, belongs to nobody else before that.
+#[cfg(unix)]
+fn wait_without_reaping(process: rustix::process::Pid) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    while matches!(
+        waitid(
+            WaitId::Pid(process),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ),
+        Err(rustix::io::Errno::INTR)
+    ) {}
+}
+
+/// End `child` and what is left in its process group.
+fn end(child: &mut Child) {
+    #[cfg(unix)]
+    if serves_orders() {
+        let group = rustix::process::Pid::from_child(child);
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

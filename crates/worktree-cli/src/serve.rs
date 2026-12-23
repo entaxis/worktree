@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,6 +65,7 @@ struct Settings {
     base: String,
     trees: NonZeroUsize,
     filters: BTreeSet<String>,
+    git_seconds: NonZeroU64,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -353,7 +354,8 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
     let policy = resolve_policy(&config, &settings.repository).map_err(anyhow::Error::new)?;
-    let git = ProcessGit::for_orders(state.join("orders")).map_err(anyhow::Error::new)?;
+    let limit = Duration::from_secs(settings.git_seconds.get());
+    let git = ProcessGit::for_orders(state.join("orders"), limit).map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
     OrderDesk::new(

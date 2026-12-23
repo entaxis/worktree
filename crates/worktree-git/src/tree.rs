@@ -5,7 +5,7 @@
 //! add` wrote, without Git, and every command gets the administrative directory that comparison
 //! found. No command here looks for its repository in a tree.
 
-use crate::{ProcessGit, path_from_git_bytes};
+use crate::{ProcessGit, path_from_git_bytes, process};
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -40,10 +40,34 @@ const PATH_FILE_LIMIT: u64 = 64 * 1024;
 
 /// A `git` command that starts no hook. The one command of this tool that may start one is the
 /// `git worktree add` of a person's `create`.
+///
+/// In a process that serves orders it also takes no setting of Git from the environment, and gets
+/// nothing over any transport, not even content a partial clone left out ([`may_fetch`]).
 pub(crate) fn git() -> Command {
     let mut command = Command::new("git");
     command.args(NO_HOOKS);
+    if process::serves_orders() {
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(name);
+            }
+        }
+        for (name, value) in NO_TRANSPORT {
+            command.env(name, value);
+        }
+    }
     command
+}
+
+/// What keeps a Git command from every remote: no transport is allowed, and content a partial
+/// clone left out is not asked for.
+const NO_TRANSPORT: [(&str, &str); 2] = [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
+
+/// Let `command` get content a partial clone left out. The checkout of an ordered commit needs it.
+pub(crate) fn may_fetch(command: &mut Command) {
+    for (name, _) in NO_TRANSPORT {
+        command.env_remove(name);
+    }
 }
 
 /// A linked tree whose `.git` file names an administrative directory of the recorded repository

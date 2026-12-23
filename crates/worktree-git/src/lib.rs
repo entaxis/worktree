@@ -24,10 +24,12 @@ mod cache;
 mod creation;
 mod hidden;
 mod inspection;
+mod process;
 #[cfg(unix)]
 mod seed;
 mod tree;
 
+use process::Input;
 use tree::{ManagedTree, git};
 
 /// Confirmed advertised commits, each mapped to the `remote:ref` names advertising it.
@@ -122,16 +124,7 @@ impl ProcessGit {
 
     /// What a Git command wrote to standard output, once it succeeded.
     pub(crate) fn finished(command: &mut Command) -> Result<Vec<u8>, Refusal> {
-        let output = command
-            .output()
-            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-        if !output.status.success() {
-            return Err(Refusal::new(
-                "git-command-failed",
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        Ok(output.stdout)
+        process::run(command, Input::Nothing, process::everything)?.success()
     }
 
     fn output<I, S>(repository: &Path, args: I) -> Result<String, Refusal>
@@ -432,16 +425,15 @@ impl ProcessGit {
         let disabled_grafts = tempfile::NamedTempFile::new()
             .map_err(|error| Refusal::new("graft-isolation-failed", error.to_string()))?;
         let revision = format!("{object}^{{commit}}");
-        let output = access
-            .git()
+        let mut command = access.git();
+        command
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
             .args(["cat-file", "-e", revision.as_str()])
-            .env("GIT_GRAFT_FILE", disabled_grafts.path())
-            .output()
-            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-        Ok(output.status.success())
+            .env("GIT_GRAFT_FILE", disabled_grafts.path());
+        let ended = process::run(&mut command, Input::Nothing, process::everything)?;
+        Ok(ended.status.success())
     }
 
     /// Run one ancestry query with replacement objects and graft ancestry disabled.
@@ -452,21 +444,15 @@ impl ProcessGit {
     {
         let disabled_grafts = tempfile::NamedTempFile::new()
             .map_err(|error| Refusal::new("graft-isolation-failed", error.to_string()))?;
-        let output = git()
-            .arg("--no-replace-objects")
-            .arg("-C")
-            .arg(repository)
-            .args(args)
-            .env("GIT_GRAFT_FILE", disabled_grafts.path())
-            .output()
-            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-        if !output.status.success() {
-            return Err(Refusal::new(
-                "git-command-failed",
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        String::from_utf8(output.stdout)
+        let output = Self::finished(
+            git()
+                .arg("--no-replace-objects")
+                .arg("-C")
+                .arg(repository)
+                .args(args)
+                .env("GIT_GRAFT_FILE", disabled_grafts.path()),
+        )?;
+        String::from_utf8(output)
             .map_err(|error| Refusal::new("git-output-not-utf8", error.to_string()))
     }
 
@@ -622,47 +608,22 @@ impl ProcessGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = access
-            .git()
+        let mut command = access.git();
+        command
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
             .args(args)
-            .env("GIT_GRAFT_FILE", grafts)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-        let mut input = child
-            .stdin
-            .take()
-            .ok_or_else(|| Refusal::new("git-command-failed", "git stdin was unavailable"))?;
-        // Git writes a reply per input line while the input is still being
-        // written. Both pipes hold 64 KiB; feeding every line before reading
-        // the first reply deadlocks once the replies fill the stdout pipe
-        // (a remote advertising 3316 refs did). The writer runs beside the
-        // reader so neither pipe fills.
-        let stdin = stdin.to_vec();
-        let writer = std::thread::spawn(move || input.write_all(&stdin));
-        let output = child
-            .wait_with_output()
-            .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
-        let written = writer
-            .join()
-            .map_err(|_| Refusal::new("git-command-failed", "git stdin writer panicked"))?;
-        if let Err(error) = written
-            && output.status.success()
-        {
-            return Err(Refusal::new("git-command-failed", error.to_string()));
-        }
-        if !output.status.success() {
-            return Err(Refusal::new(
-                "git-command-failed",
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        String::from_utf8(output.stdout)
+            .env("GIT_GRAFT_FILE", grafts);
+        // Git writes a reply per input line while the input is still being written, more than a
+        // pipe holds for a remote that advertises some thousand refs. Both run side by side.
+        let output = process::run(
+            &mut command,
+            process::fed(stdin.to_vec()),
+            process::everything,
+        )?
+        .success()?;
+        String::from_utf8(output)
             .map_err(|error| Refusal::new("git-output-not-utf8", error.to_string()))
     }
 
@@ -1336,7 +1297,11 @@ impl GitPort for ProcessGit {
             repository,
             ["rev-parse", "--verify", "--end-of-options", commit.as_str()],
         )
-        .map_err(|error| Refusal::new("revision-not-found", error.message))?
+        .map_err(|error| match error.code.as_str() {
+            "git-command-failed" => Refusal::new("revision-not-found", error.message),
+            // Git gave no answer, so nothing is known of the revision.
+            _ => error,
+        })?
         .trim()
         .to_owned();
         Self::validate_object_id(&resolved)?;

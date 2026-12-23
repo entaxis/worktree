@@ -252,6 +252,8 @@ pub enum OrderRefusal {
     TreeNotFinished,
     /// The tree was retired without an order.
     TreeGone,
+    /// A Git call took longer than the settings allow.
+    TimeLimit,
     /// The service could not read or write its state.
     ServiceFailed,
 }
