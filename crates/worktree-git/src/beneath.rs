@@ -28,17 +28,25 @@ const GIT_DESCRIPTORS: u64 = 64;
 pub(crate) struct Beneath {
     address: PathBuf,
     #[cfg(target_os = "linux")]
-    _open: std::os::fd::OwnedFd,
+    open: std::os::fd::OwnedFd,
 }
 
 impl Beneath {
     /// The directory `relative` below `root`; an empty path is `root` itself.
     pub(crate) fn directory(root: &Path, relative: &Path) -> IoResult<Self> {
-        let names = relative.components().map(|component| match component {
-            Component::Normal(name) => Ok(name),
-            _ => Err(leads_out()),
-        });
-        Self::open(root, names)
+        Self::open(root, names(relative))
+    }
+
+    /// The directory `relative` below this directory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inside(&self, relative: &Path) -> IoResult<Self> {
+        Self::below(self.open.try_clone()?, names(relative))
+    }
+
+    /// The directory `relative` below this directory.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn inside(&self, relative: &Path) -> IoResult<Self> {
+        Self::directory(&self.address, relative)
     }
 
     /// The entry `relative` below `root`. The entry itself is not looked at.
@@ -52,17 +60,24 @@ impl Beneath {
 
     #[cfg(target_os = "linux")]
     fn open<'a>(root: &Path, names: impl Iterator<Item = IoResult<&'a OsStr>>) -> IoResult<Self> {
-        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use rustix::fs::{CWD, Mode, openat};
+        Self::below(openat(CWD, root, directory_only(), Mode::empty())?, names)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn below<'a>(
+        mut open: std::os::fd::OwnedFd,
+        names: impl Iterator<Item = IoResult<&'a OsStr>>,
+    ) -> IoResult<Self> {
+        use rustix::fs::{Mode, openat};
         use std::os::fd::AsRawFd as _;
 
-        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut open = openat(CWD, root, flags, Mode::empty())?;
         for name in names {
-            open = openat(&open, name?, flags, Mode::empty())?;
+            open = openat(&open, name?, directory_only(), Mode::empty())?;
         }
         Ok(Self {
             address: PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd())),
-            _open: open,
+            open,
         })
     }
 
@@ -88,6 +103,34 @@ impl Beneath {
     pub(crate) fn address(&self) -> &Path {
         &self.address
     }
+
+    /// The path that names this directory in a process this one starts.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn address_for_a_child(&self) -> PathBuf {
+        use std::os::fd::AsRawFd as _;
+        format!("/proc/{}/fd/{}", std::process::id(), self.open.as_raw_fd()).into()
+    }
+
+    /// The path that names this directory in a process this one starts.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn address_for_a_child(&self) -> PathBuf {
+        self.address.clone()
+    }
+}
+
+/// What opens a directory to go through it, and nothing else.
+#[cfg(target_os = "linux")]
+fn directory_only() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// The names on the way to `relative`.
+fn names(relative: &Path) -> impl Iterator<Item = IoResult<&OsStr>> {
+    relative.components().map(|component| match component {
+        Component::Normal(name) => Ok(name),
+        _ => Err(leads_out()),
+    })
 }
 
 fn leads_out() -> Error {

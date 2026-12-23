@@ -53,7 +53,8 @@
   tree starts a hook or a file system monitor.
 - A submodule's settings are not used either: whether a populated submodule holds a change is
   answered with settings of the tool's own. A change inside one now counts whatever
-  `submodule.<name>.ignore` says, and one that cannot be read counts as changed.
+  `submodule.<name>.ignore` says, and one that cannot be read counts as changed. On Linux, Git gets the
+  directory of the submodule as the open one that was looked at.
 - `--repo` with a path inside a managed tree means the repository its record names. A path in another
   repository inside a managed tree is refused as `repository-inside-managed-tree`.
 - `GitPort::last_activity` and `GitPort::seed_target` take the repository of the record as their first

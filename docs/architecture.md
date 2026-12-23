@@ -55,8 +55,9 @@ flowchart LR
 Git runs in a tree with the settings of the repository the record names. The Git adapter compares the
 tree's `.git` with what `git worktree add` wrote, without Git (`ManagedTree::prove`), and gives each
 Git command there the administrative directory it found as `GIT_DIR`. Whether a populated submodule
-holds a change is asked in a scratch Git directory with settings of its own (`submodule_unchanged`),
-and `--ignore-submodules=dirty` keeps Git from asking inside the submodule.
+holds a change is asked in a scratch Git directory with settings of its own (`SubmoduleView`), of the
+directory that was looked at and is held open since (`Checkout`), and `--ignore-submodules=dirty` keeps
+Git from asking inside the submodule.
 
 Dry-run garbage collection traverses the proof without claiming lifecycle state, writing the
 registry, or removing a worktree; it may refresh remote advertisements and fetch missing objects
