@@ -1908,7 +1908,6 @@ fn no_regular_files() {
     assert!(world.patch("a").contains("+kept\n"));
 }
 
-/// Git holds one descriptor per level and says nothing of a level it cannot open.
 #[cfg(target_os = "linux")]
 fn deep_tree() {
     let world = World::new();
@@ -2207,7 +2206,6 @@ fn other_tree_in_place() {
     assert_eq!(caller.state(&look("b")), "made");
 }
 
-/// Two orders for the last place, the first held at each of its Git calls in turn.
 /// A directory is the tree of a record when Git made it for that path.
 fn other_directory_in_place() {
     let world = World::new();
@@ -2248,6 +2246,7 @@ fn other_directory_in_place() {
     }
 }
 
+/// Two orders for the last place, the first held at each of its Git calls in turn.
 fn last_place() {
     let world = World::new();
     let calls = || {

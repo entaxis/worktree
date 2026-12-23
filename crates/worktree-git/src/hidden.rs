@@ -100,8 +100,7 @@ fn require_no_per_worktree_refs(tree: &ManagedTree) -> Result<(), Refusal> {
 /// Git lists nothing below a directory or file named `.git`, but removal deletes it.
 ///
 /// A directory in `covered` (relative to `root`) is a nested repository root a verified archive
-/// images byte for byte; it is not descended into. Neither does Git list anything in a directory
-/// deeper than it can look, so a tree with one is refused as well.
+/// images byte for byte; it is not descended into.
 fn require_no_nested_dot_git(root: &Path, covered: &[PathBuf]) -> Result<(), Refusal> {
     beneath::walk(root, Path::new(""), Reach::of_git(), |path, entry| {
         if covered.iter().any(|root| root == path) || path == Path::new(".git") {
