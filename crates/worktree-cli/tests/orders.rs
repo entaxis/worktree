@@ -30,6 +30,8 @@ const STEP: &str = "WORKTREE_TEST_GIT_STEP";
 const COUNT: &str = "WORKTREE_TEST_GIT_COUNT";
 /// Where the stand-in waits for the test.
 const GATE: &str = "WORKTREE_TEST_GATE";
+/// The directory of a tree that a link takes the place of while Git hashes files.
+const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
 
 const RIGHT: &str = "checkouts.orders.test";
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -40,7 +42,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 30] = [
+    let tests: [(&str, fn()); 31] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -71,6 +73,10 @@ fn main() -> ExitCode {
         ("a_file_git_would_wait_at_is_refused", no_regular_files),
         ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
         ("a_tree_has_a_largest_size", tree_size),
+        (
+            "a_link_in_the_place_of_a_directory_is_not_followed",
+            swapped,
+        ),
         ("two_orders_do_not_take_one_place", last_place),
         ("no_hook_starts", no_hooks),
         ("a_filter_is_named_by_an_absolute_path", filters),
@@ -131,6 +137,7 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             }
             kill_the_service();
         }
+        "swap" if args.iter().any(|arg| arg == "hash-object") => return swap_and_hash(args),
         "git-2.54" if args.iter().any(|arg| arg == "version") => {
             println!("git version 2.54.0");
         }
@@ -165,6 +172,27 @@ fn wait_for_the_test() {
     let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
     gate.write_all(b"here").unwrap();
     gate.read_to_end(&mut Vec::new()).unwrap();
+}
+
+/// Let a link to a directory outside the tree stand in the place of one of it while Git hashes.
+fn swap_and_hash(args: &[OsString]) -> ExitCode {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    let place = PathBuf::from(std::env::var_os(SWAPPED).unwrap());
+    let outside = PathBuf::from(std::env::var_os(COUNT).unwrap()).with_file_name("outside");
+    let away = outside.with_file_name("away");
+    std::fs::rename(&place, &away).unwrap();
+    std::os::unix::fs::symlink(outside, &place).unwrap();
+    let mut git = Command::new(std::env::var_os(REAL_GIT).unwrap())
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    git.stdin.take().unwrap().write_all(&input).unwrap();
+    let status = git.wait().unwrap();
+    std::fs::remove_file(&place).unwrap();
+    std::fs::rename(away, place).unwrap();
+    ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
 }
 
 fn real(args: &[OsString]) -> ExitCode {
@@ -1660,6 +1688,26 @@ fn tree_size() {
     std::fs::remove_file(&ignored).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
     assert!(world.patch("a").contains(&"x".repeat(1000)));
+}
+
+fn swapped() {
+    let world = World::new();
+    let outside = world.root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("note"), "of somebody else\n").unwrap();
+    let service = world.serve();
+    assert_eq!(world.call(&service).state(&world.make("a")), "made");
+    drop(service);
+    let inner = world.tree("a").join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join("note"), "of the tree\n").unwrap();
+    let mut command = world.service("swap");
+    command.env(SWAPPED, &inner);
+    let service = World::listening(command).unwrap();
+    assert_eq!(world.call(&service).state(&finish("a")), "finished");
+    let patch = world.patch("a");
+    assert!(patch.contains("+of the tree\n"), "{patch}");
+    assert!(!patch.contains("somebody else"), "{patch}");
 }
 
 /// Two orders for the last place, the first held at each of its Git calls in turn.

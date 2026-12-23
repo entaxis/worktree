@@ -9,7 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
-use crate::beneath;
+use crate::beneath::{self, Beneath, open_file};
 use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git};
 use crate::{AdvertisedTips, ProcessGit, cache};
@@ -28,11 +28,11 @@ use b10x_worktree_domain::{
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 mod held;
 pub(crate) use held::nested_held;
@@ -268,22 +268,23 @@ fn observe(worktree: &Path, relative: &[u8]) -> Result<Record, Refusal> {
             "paths containing a newline are not archived",
         ));
     }
-    let absolute = worktree.join(OsStr::from_bytes(relative));
+    let relative_path = Path::new(OsStr::from_bytes(relative));
     let unreadable =
-        |error: std::io::Error| io_refusal("worktree-state-unreadable", &absolute, &error);
-    let metadata = std::fs::symlink_metadata(&absolute).map_err(unreadable)?;
+        |error: std::io::Error| beneath::unreadable(&worktree.join(relative_path), &error);
+    let entry = Beneath::entry(worktree, relative_path).map_err(unreadable)?;
+    let metadata = std::fs::symlink_metadata(entry.address()).map_err(unreadable)?;
     let mode = metadata.mode() & 0o7777;
     let kind = metadata.file_type();
     let (kind, size, sha256) = if kind.is_symlink() {
-        let target = std::fs::read_link(&absolute).map_err(unreadable)?;
+        let target = std::fs::read_link(entry.address()).map_err(unreadable)?;
         let target = target.as_os_str().as_bytes();
         (Kind::Symlink, target.len() as u64, Some(sha256_hex(target)))
     } else if kind.is_dir() {
         (Kind::Directory, 0, None)
     } else if kind.is_file() {
-        let file = std::fs::File::open(&absolute).map_err(unreadable)?;
+        let file = open_file(entry.address()).map_err(unreadable)?;
         let opened = file.metadata().map_err(unreadable)?;
-        if !opened.is_file() || opened.ino() != metadata.ino() || opened.dev() != metadata.dev() {
+        if opened.ino() != metadata.ino() || opened.dev() != metadata.dev() {
             return Err(changed_while_read(relative));
         }
         let (sha256, size) = hash_reader(file).map_err(unreadable)?;
@@ -470,20 +471,19 @@ fn write_image(worktree: &Path, listing: &[Record], image: &Path) -> Result<(), 
     let file = std::fs::File::create_new(image).map_err(|error| failed(&error))?;
     let mut builder = tar::Builder::new(std::io::BufWriter::new(file));
     for record in listing {
-        let absolute = worktree.join(OsStr::from_bytes(&record.path));
-        let unreadable =
-            |error: std::io::Error| io_refusal("worktree-state-unreadable", &absolute, &error);
-        let metadata = std::fs::symlink_metadata(&absolute).map_err(unreadable)?;
+        let name = Path::new(OsStr::from_bytes(&record.path));
+        let unreadable = |error: std::io::Error| beneath::unreadable(&worktree.join(name), &error);
+        let entry = Beneath::entry(worktree, name).map_err(unreadable)?;
+        let metadata = std::fs::symlink_metadata(entry.address()).map_err(unreadable)?;
         let mut header = tar::Header::new_gnu();
         header.set_mode(metadata.mode() & 0o7777);
         header.set_mtime(u64::try_from(metadata.mtime()).unwrap_or(0));
         header.set_uid(u64::from(metadata.uid()));
         header.set_gid(u64::from(metadata.gid()));
         header.set_size(0);
-        let name = Path::new(OsStr::from_bytes(&record.path));
         let kind = metadata.file_type();
         let appended = if kind.is_symlink() {
-            let target = std::fs::read_link(&absolute).map_err(unreadable)?;
+            let target = std::fs::read_link(entry.address()).map_err(unreadable)?;
             header.set_entry_type(tar::EntryType::Symlink);
             append_symlink(
                 &mut builder,
@@ -495,10 +495,9 @@ fn write_image(worktree: &Path, listing: &[Record], image: &Path) -> Result<(), 
             header.set_entry_type(tar::EntryType::Directory);
             builder.append_data(&mut header, name, std::io::empty())
         } else if kind.is_file() {
-            let file = std::fs::File::open(&absolute).map_err(unreadable)?;
+            let file = open_file(entry.address()).map_err(unreadable)?;
             let opened = file.metadata().map_err(unreadable)?;
-            if !opened.is_file() || opened.ino() != metadata.ino() || opened.dev() != metadata.dev()
-            {
+            if opened.ino() != metadata.ino() || opened.dev() != metadata.dev() {
                 return Err(changed_while_read(&record.path));
             }
             header.set_entry_type(tar::EntryType::Regular);
@@ -1000,6 +999,68 @@ fn unlisted_roots(worktree: &Path, listed: &[Vec<u8>]) -> NestedRoots {
     found
 }
 
+/// The most files held open for Git that it has not hashed yet.
+const OPEN_FOR_GIT: usize = 32;
+
+/// A file for Git to hash, under the mode Git would index it with.
+struct Hashable {
+    path: Vec<u8>,
+    mode: &'static str,
+    /// What Git opens.
+    name: OsString,
+    /// The file `name` leads to, where it does so only while this is open.
+    open: Option<std::fs::File>,
+}
+
+impl Hashable {
+    /// The file at `path` below `worktree`. The target of a link is copied to a file in `links`,
+    /// named after `index`, because Git would follow the link.
+    fn at(worktree: &Path, path: Vec<u8>, links: &Path, index: usize) -> Result<Self, Refusal> {
+        let relative = Path::new(OsStr::from_bytes(&path));
+        let unreadable =
+            |error: std::io::Error| beneath::unreadable(&worktree.join(relative), &error);
+        let entry = Beneath::entry(worktree, relative).map_err(unreadable)?;
+        let metadata = std::fs::symlink_metadata(entry.address()).map_err(unreadable)?;
+        if metadata.is_symlink() {
+            let target = std::fs::read_link(entry.address()).map_err(unreadable)?;
+            let copy = links.join(index.to_string());
+            std::fs::create_dir_all(links)
+                .and_then(|()| std::fs::write(&copy, target.as_os_str().as_bytes()))
+                .map_err(|error| io_refusal("archive-scratch-failed", &copy, &error))?;
+            return Ok(Self {
+                path,
+                mode: "120000",
+                name: copy.into_os_string(),
+                open: None,
+            });
+        }
+        if !metadata.is_file() {
+            return Err(unsupported(
+                &path,
+                "only regular files and symlinks are archived",
+            ));
+        }
+        let open = open_file(entry.address()).map_err(unreadable)?;
+        let mode = open.metadata().map_err(unreadable)?.mode();
+        Ok(Self {
+            mode: if mode & 0o100 == 0 {
+                "100644"
+            } else {
+                "100755"
+            },
+            // Git gets the very file that is open here, whatever stands at its path by then.
+            name: if cfg!(target_os = "linux") {
+                use std::os::fd::AsRawFd as _;
+                format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd()).into()
+            } else {
+                relative.as_os_str().to_owned()
+            },
+            open: Some(open),
+            path,
+        })
+    }
+}
+
 /// Hash each file's raw bytes, without filters, as Git would store it. `write` keeps the blobs.
 fn hash_files(
     tree: &ManagedTree,
@@ -1007,40 +1068,6 @@ fn hash_files(
     paths: Vec<Vec<u8>>,
     write: bool,
 ) -> Result<Vec<Entry>, Refusal> {
-    let worktree = tree.path();
-    let links = scratch.path("links");
-    let mut modes = Vec::with_capacity(paths.len());
-    let mut input = Vec::new();
-    for (index, path) in paths.iter().enumerate() {
-        let absolute = worktree.join(OsStr::from_bytes(path));
-        let metadata = std::fs::symlink_metadata(&absolute)
-            .map_err(|error| io_refusal("worktree-state-unreadable", &absolute, &error))?;
-        let hashed = if metadata.file_type().is_symlink() {
-            let target = std::fs::read_link(&absolute)
-                .map_err(|error| io_refusal("worktree-state-unreadable", &absolute, &error))?;
-            std::fs::create_dir_all(&links)
-                .map_err(|error| io_refusal("archive-scratch-failed", &links, &error))?;
-            let copy = links.join(index.to_string());
-            std::fs::write(&copy, target.as_os_str().as_bytes())
-                .map_err(|error| io_refusal("archive-scratch-failed", &copy, &error))?;
-            modes.push("120000");
-            copy.into_os_string()
-        } else if metadata.is_file() {
-            modes.push(if metadata.permissions().mode() & 0o100 == 0 {
-                "100644"
-            } else {
-                "100755"
-            });
-            OsString::from(OsStr::from_bytes(path))
-        } else {
-            return Err(unsupported(
-                path,
-                "only regular files and symlinks are archived",
-            ));
-        };
-        input.extend_from_slice(hashed.as_bytes());
-        input.push(b'\n');
-    }
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -1050,24 +1077,54 @@ fn hash_files(
         command.arg("-w");
     }
     command.args(["--no-filters", "--stdin-paths"]);
-    let ids = text(run(&mut command, Some(input))?)?;
-    let ids = ids.lines().collect::<Vec<_>>();
-    if ids.len() != paths.len() {
-        return Err(Refusal::new(
-            "worktree-state-unreadable",
-            "git hash-object did not hash every file",
-        ));
-    }
-    Ok(paths
-        .into_iter()
-        .zip(modes)
-        .zip(ids)
-        .map(|((path, mode), id)| Entry {
-            path,
-            mode,
-            id: id.to_owned(),
-        })
-        .collect())
+    // Git writes each id as soon as it has it.
+    command.env("GIT_FLUSH", "1");
+
+    let (worktree, links) = (tree.path().to_path_buf(), scratch.path("links"));
+    let (sender, files) = std::sync::mpsc::sync_channel(OPEN_FOR_GIT);
+    // Nobody takes a file any more once Git has failed, and none comes after a refusal.
+    let feed = move |mut names: ChildStdin| {
+        for (index, path) in paths.into_iter().enumerate() {
+            let file = Hashable::at(&worktree, path, &links, index);
+            let name = file.as_ref().ok().map(|file| {
+                let mut name = file.name.as_bytes().to_vec();
+                name.push(b'\n');
+                name
+            });
+            if sender.send(file).is_err() {
+                break;
+            }
+            let Some(name) = name else { break };
+            names.write_all(&name)?;
+        }
+        Ok(())
+    };
+    let take = move |ids: ChildStdout| {
+        let mut ids = BufReader::new(ids);
+        let mut entries = Vec::new();
+        for file in files {
+            let file: Hashable = match file {
+                Ok(file) => file,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let mut id = String::new();
+            ids.read_line(&mut id)?;
+            if id.pop() != Some('\n') {
+                return Err(std::io::Error::other(
+                    "git hash-object did not hash every file",
+                ));
+            }
+            // Git has read the file.
+            drop(file.open);
+            entries.push(Entry {
+                path: file.path,
+                mode: file.mode,
+                id,
+            });
+        }
+        Ok(Ok(entries))
+    };
+    process::run(&mut command, Input::Fed(Box::new(feed)), take)?.taken()
 }
 
 /// Whether a capture leaves build layout out: cargo's, and a Flutter app's output.
