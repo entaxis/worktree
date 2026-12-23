@@ -19,6 +19,9 @@ pub const ARCHIVE_FORMAT: &str = "worktree.archive/1";
 /// Independent, immutable manifest format identifier of an archive that images at least one
 /// nested repository in [`ArchiveManifest::nested_repositories`].
 pub const ARCHIVE_FORMAT_V2: &str = "worktree.archive/2";
+/// Independent, immutable manifest format identifier of an archive written without asking a
+/// remote ([`ArchiveManifest::remotes_asked`]), whatever else it holds.
+pub const ARCHIVE_FORMAT_V4: &str = "worktree.archive/4";
 /// File name prefix of a nested repository image; the image of the `n`th root, counting from 1
 /// in path-byte order, is `nested-<n>.tar`.
 pub const ARCHIVE_IMAGE_PREFIX: &str = "nested-";
@@ -70,11 +73,12 @@ pub struct NestedRepositoryImage {
     pub entries: u64,
 }
 
-/// `manifest.json` of one archive, format [`ARCHIVE_FORMAT`], [`ARCHIVE_FORMAT_V2`] or
-/// [`ARCHIVE_FORMAT_V3`].
+/// `manifest.json` of one archive, format [`ARCHIVE_FORMAT`], [`ARCHIVE_FORMAT_V2`],
+/// [`ARCHIVE_FORMAT_V3`] or [`ARCHIVE_FORMAT_V4`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveManifest {
+    /// [`ARCHIVE_FORMAT_V4`] when no remote was asked ([`Self::remotes_asked`]), otherwise
     /// [`ARCHIVE_FORMAT_V3`] when [`Self::build_output`] is present, otherwise
     /// [`ARCHIVE_FORMAT_V2`] when [`Self::nested_repositories`] is not empty, otherwise
     /// [`ARCHIVE_FORMAT`].
@@ -89,7 +93,8 @@ pub struct ArchiveManifest {
     pub head: String,
     /// Checked-out branch at archive time; absent for a detached HEAD.
     pub branch: Option<String>,
-    /// Commits HEAD added over every advertised remote ref when the archive was written.
+    /// Commits HEAD added over every advertised remote ref when the archive was written, or, when
+    /// no remote was asked, over every ref of the repository itself.
     pub unique_commits: Vec<String>,
     /// Bundle carrying the unique commits as [`ARCHIVE_HEAD_REF`]; absent when there are none.
     pub bundle: Option<ArchiveFile>,
@@ -113,6 +118,14 @@ pub struct ArchiveManifest {
     /// [`ARCHIVE_FORMAT_V2`] byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_output: Option<BuildOutput>,
+    /// Whether the remotes were asked which commits they hold. Serialized only when they were
+    /// not, so every other archive stays what it was byte for byte.
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub remotes_asked: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl ArchiveManifest {
@@ -128,7 +141,9 @@ impl ArchiveManifest {
 
     /// The format identifier this manifest must carry for what it holds.
     pub fn expected_format(&self) -> &'static str {
-        if self.build_output.is_some() {
+        if !self.remotes_asked {
+            ARCHIVE_FORMAT_V4
+        } else if self.build_output.is_some() {
             ARCHIVE_FORMAT_V3
         } else {
             Self::format_for(&self.nested_repositories)
@@ -137,7 +152,8 @@ impl ArchiveManifest {
 
     /// Refuse a manifest whose format does not match what it holds: [`ARCHIVE_FORMAT`] names no
     /// image and leaves nothing out, [`ARCHIVE_FORMAT_V2`] names at least one image and leaves
-    /// nothing out, [`ARCHIVE_FORMAT_V3`] records a well-formed [`Self::build_output`]; each
+    /// nothing out, [`ARCHIVE_FORMAT_V3`] records a well-formed [`Self::build_output`],
+    /// [`ARCHIVE_FORMAT_V4`] says that no remote was asked and may hold both; each
     /// `nested-<n>.tar` in strictly increasing path-byte order, with a relative path and at least
     /// one entry, and whose bundle and patch are not [`ARCHIVE_BUNDLE_FILE`] and
     /// [`ARCHIVE_PATCH_FILE`].
@@ -145,25 +161,30 @@ impl ArchiveManifest {
         let invalid = |message: String| Err(Refusal::new("archive-invalid", message));
         if !matches!(
             self.format.as_str(),
-            ARCHIVE_FORMAT | ARCHIVE_FORMAT_V2 | ARCHIVE_FORMAT_V3
+            ARCHIVE_FORMAT | ARCHIVE_FORMAT_V2 | ARCHIVE_FORMAT_V3 | ARCHIVE_FORMAT_V4
         ) {
             return invalid(format!(
-                "archive format {:?} is none of {ARCHIVE_FORMAT}, {ARCHIVE_FORMAT_V2} and \
-                 {ARCHIVE_FORMAT_V3}",
+                "archive format {:?} is none of {ARCHIVE_FORMAT}, {ARCHIVE_FORMAT_V2}, \
+                 {ARCHIVE_FORMAT_V3} and {ARCHIVE_FORMAT_V4}",
                 self.format
             ));
         }
         let expected = self.expected_format();
         if self.format != expected {
             return invalid(format!(
-                "archive format {:?} with {} nested repository image(s) and {} build output must \
-                 be {expected}",
+                "archive format {:?} with {} nested repository image(s) and {} build output, \
+                 written {} asking a remote, must be {expected}",
                 self.format,
                 self.nested_repositories.len(),
                 if self.build_output.is_some() {
                     "a"
                 } else {
                     "no"
+                },
+                if self.remotes_asked {
+                    "after"
+                } else {
+                    "without"
                 }
             ));
         }
@@ -634,6 +655,7 @@ mod tests {
             created_at: 1,
             nested_repositories: Vec::new(),
             build_output: None,
+            remotes_asked: true,
         }
     }
 
@@ -688,6 +710,33 @@ mod tests {
                     .code,
                 "archive-invalid"
             );
+        }
+    }
+
+    #[test]
+    fn an_archive_written_without_asking_a_remote_says_so_in_version_4() {
+        for images in [Vec::new(), vec![image(1, "evidence/a")]] {
+            let asked = with_images(images);
+            let value = serde_json::to_value(&asked).unwrap();
+            assert!(value.get("remotes_asked").is_none(), "{value}");
+
+            let mut unasked = asked.clone();
+            unasked.remotes_asked = false;
+            assert_eq!(
+                unasked.require_format().unwrap_err().code,
+                "archive-invalid"
+            );
+            unasked.format = unasked.expected_format().into();
+            assert_eq!(unasked.format, ARCHIVE_FORMAT_V4);
+            assert!(unasked.require_format().is_ok());
+            let value = serde_json::to_value(&unasked).unwrap();
+            assert_eq!(value["remotes_asked"], false);
+            let parsed: ArchiveManifest = serde_json::from_value(value).unwrap();
+            assert_eq!(parsed, unasked);
+
+            let mut silent = unasked;
+            silent.remotes_asked = true;
+            assert_eq!(silent.require_format().unwrap_err().code, "archive-invalid");
         }
     }
 

@@ -10,7 +10,7 @@
 //! listing whose SHA-256 is the image's fingerprint.
 
 use crate::tree::{ManagedTree, git};
-use crate::{Access, AdvertisedTips, ProcessGit, SharedAdvertisements, cache};
+use crate::{AdvertisedTips, ProcessGit, cache};
 use b10x_worktree::GitPort as _;
 use b10x_worktree_domain::{
     ARCHIVE_BUNDLE_FILE, ARCHIVE_HEAD_REF, ARCHIVE_MANIFEST_FILE, ARCHIVE_PATCH_FILE,
@@ -1623,7 +1623,10 @@ fn write_manifest(path: &Path, manifest: &ArchiveManifest) -> Result<(), Refusal
 }
 
 /// Write, verify and publish one archive.
-pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Refusal> {
+pub(crate) fn write(
+    adapter: &ProcessGit,
+    request: &ArchiveRequest<'_>,
+) -> Result<ArchiveEvidence, Refusal> {
     let record = request.record;
     let worktree = record.path.as_path();
     let repository = record.repository_root.as_path();
@@ -1649,7 +1652,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
         .map_err(|error| io_refusal("archive-write-failed", parent, &error))?;
     let scratch = Scratch::new(repository, parent)?;
 
-    let (_, tips) = ProcessGit::observe_recovery(Access::User, None, repository, head)?;
+    let (_, tips) = adapter.holders(None, repository, head)?;
     let unique = ProcessGit::unique_commits(repository, head, &tips)?
         .into_iter()
         .map(|(commit, _)| commit)
@@ -1685,6 +1688,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
         created_at: request.created_at,
         nested_repositories,
         build_output,
+        remotes_asked: !adapter.asks_no_remote,
     };
     manifest.expected_format().clone_into(&mut manifest.format);
     write_manifest(&staging.path().join(ARCHIVE_MANIFEST_FILE), &manifest)?;
@@ -1887,10 +1891,10 @@ fn require_patch_recreates(
 
 /// Complete verification of an archive as recovery proof.
 ///
-/// With `shared`, the advertisement an assessment already read since sharing began serves this
+/// The advertisement an assessment already read since `adapter` began sharing serves this
 /// verification too; the verification before a removal runs after sharing ended, so it reads afresh.
 pub(crate) fn verify(
-    shared: Option<&SharedAdvertisements>,
+    adapter: &ProcessGit,
     record: &WorktreeRecord,
     archive: &Path,
     head: &str,
@@ -1910,7 +1914,7 @@ pub(crate) fn verify(
     };
     let parent = archive.parent().unwrap_or(archive);
     let scratch = Scratch::new(repository, parent)?;
-    let (_, tips) = ProcessGit::observe_recovery(Access::User, shared, repository, head)?;
+    let (_, tips) = adapter.holders(Some(&adapter.shared), repository, head)?;
     let commits = ProcessGit::unique_commits(repository, head, &tips)?
         .into_iter()
         .map(|(commit, _)| commit)
@@ -3640,6 +3644,7 @@ index 0000000000000000000000000000000000000000..78981922613b2afb6025042ff6bd878a
             created_at: 1,
             nested_repositories: Vec::new(),
             build_output: None,
+            remotes_asked: true,
         };
         (archive, manifest)
     }

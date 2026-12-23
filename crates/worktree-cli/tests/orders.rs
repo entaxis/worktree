@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 21] = [
+    let tests: [(&str, fn()); 22] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         ),
         ("the_service_listens_on_loopback_alone", addresses),
         ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
+        ("finish_asks_no_remote", no_remote),
         ("one_service_serves_a_registry", one_service),
         ("a_service_that_cannot_accept_ends", no_descriptor),
         ("no_hook_starts", no_hooks),
@@ -1213,6 +1214,58 @@ fn finish_guarantees() {
     for file in ["second", "untracked", "ignored"] {
         assert!(changes.contains(&format!("b/{file}")), "{changes}");
     }
+}
+
+/// What a ref of the repository holds needs no archive. Every other commit goes into one, and no
+/// remote is asked for it: one that is not there and one that never answers change nothing.
+fn no_remote() {
+    let world = World::new();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let hanging = format!("git://{}/demo", silent.local_addr().unwrap());
+    let absent = world.base().join("absent.git").display().to_string();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    for (name, remote) in [("absent", absent), ("hanging", hanging)] {
+        world.set("remote.origin.url", &remote);
+        let commit = |id: &str| {
+            let tree = world.tree(id);
+            std::fs::write(tree.join("source"), format!("{id}\n")).unwrap();
+            git(&tree, &["commit", "-am", id]);
+            git(&tree, &["rev-parse", "HEAD"])
+        };
+
+        let base = format!("{name}-base");
+        assert_eq!(caller.state(&world.make(&base)), "made");
+        assert_eq!(caller.state(&finish(&base)), "finished");
+        assert_eq!(world.archives(&base), [] as [String; 0]);
+
+        let branch = format!("{name}-branch");
+        assert_eq!(caller.state(&world.make(&branch)), "made");
+        let head = commit(&branch);
+        git(&world.repository, &["branch", &branch, &head]);
+        assert_eq!(caller.state(&finish(&branch)), "finished");
+        assert_eq!(world.archives(&branch), [] as [String; 0]);
+
+        let own = format!("{name}-own");
+        assert_eq!(caller.state(&world.make(&own)), "made");
+        let head = commit(&own);
+        assert_eq!(caller.state(&finish(&own)), "finished");
+        let archive = world.base().join("state/worktree/archives/demo").join(&own);
+        let manifest = std::fs::read(archive.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["format"], "worktree.archive/4");
+        assert_eq!(manifest["remotes_asked"], false);
+        assert_eq!(manifest["unique_commits"], serde_json::json!([head]));
+        let bundle = archive.join("commits.bundle");
+        let heads = git(
+            &world.repository,
+            &["bundle", "list-heads", bundle.to_str().unwrap()],
+        );
+        assert_eq!(heads, format!("{head} refs/worktree-archive/head"));
+    }
+    let asked = silent.accept().map(|_| ()).unwrap_err();
+    assert_eq!(asked.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 fn one_service() {

@@ -96,6 +96,7 @@ impl Access<'_> {
 pub struct ProcessGit {
     shared: Arc<SharedAdvertisements>,
     creation_locks: Option<PathBuf>,
+    asks_no_remote: bool,
 }
 
 impl ProcessGit {
@@ -719,6 +720,65 @@ impl ProcessGit {
         }
         refs.sort();
         refs.dedup();
+        Ok((refs, tips))
+    }
+
+    /// What holds commits for this adapter: the refs that contain `head`, and every tip.
+    ///
+    /// The adapter for orders asks the refs of the repository, every other one what the remotes
+    /// advertise, `shared` as in [`Self::observe_recovery`].
+    pub(crate) fn holders(
+        &self,
+        shared: Option<&SharedAdvertisements>,
+        repository: &Path,
+        head: &str,
+    ) -> Result<(Vec<String>, AdvertisedTips), Refusal> {
+        if self.asks_no_remote {
+            Self::observe_own_refs(repository, head)
+        } else {
+            Self::observe_recovery(Access::User, shared, repository, head)
+        }
+    }
+
+    /// The refs of `repository` containing `head`, and the object each ref points at. A ref of
+    /// one checkout alone holds nothing.
+    fn observe_own_refs(
+        repository: &Path,
+        head: &str,
+    ) -> Result<(Vec<String>, AdvertisedTips), Refusal> {
+        Self::validate_object_id(head)?;
+        Self::require_no_grafts(Access::User, repository)?;
+        if !Self::commitish_exists(Access::User, repository, head)? {
+            return Err(Refusal::new(
+                "invalid-recovery-head",
+                format!("{head} is not a commit"),
+            ));
+        }
+        let listing = Self::containment_output(
+            repository,
+            ["for-each-ref", "--format=%(objectname) %(refname)"],
+        )?;
+        let mut tips = AdvertisedTips::new();
+        for (tip, reference) in listing.lines().filter_map(|line| line.split_once(' ')) {
+            if !hidden::PER_WORKTREE_REFS
+                .iter()
+                .any(|namespace| reference.starts_with(namespace))
+            {
+                tips.entry(tip.to_owned())
+                    .or_default()
+                    .push(reference.to_owned());
+            }
+        }
+        let present = Self::present_commits(Access::User, repository, tips.keys())?;
+        tips.retain(|tip, _| present.contains_key(tip));
+        let containing =
+            Self::commits_containing(Access::User, repository, head, present.values())?;
+        let mut refs = tips
+            .iter()
+            .filter(|(tip, _)| containing.contains(&present[*tip]))
+            .flat_map(|(_, references)| references.iter().cloned())
+            .collect::<Vec<_>>();
+        refs.sort();
         Ok((refs, tips))
     }
 
@@ -1348,7 +1408,7 @@ impl GitPort for ProcessGit {
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {
-        Self::observe_recovery(Access::User, Some(&self.shared), repository, head)
+        self.holders(Some(&self.shared), repository, head)
             .map(|(refs, _)| refs)
     }
 
@@ -1417,9 +1477,8 @@ impl GitPort for ProcessGit {
         repository: &Path,
         head: &str,
     ) -> Result<RecoveryEvidence, Refusal> {
-        let (refs, tips) =
-            Self::observe_recovery(Access::User, Some(&self.shared), repository, head)?;
-        if !refs.is_empty() {
+        let (refs, tips) = self.holders(Some(&self.shared), repository, head)?;
+        if !refs.is_empty() || self.asks_no_remote {
             return Ok(RecoveryEvidence::ancestor(refs));
         }
         Self::patch_equivalence(repository, head, &tips)
@@ -1523,7 +1582,7 @@ impl GitPort for ProcessGit {
 
     #[cfg(unix)]
     fn write_archive(&self, request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Refusal> {
-        archive::write(request)
+        archive::write(self, request)
     }
 
     #[cfg(unix)]
@@ -1534,7 +1593,7 @@ impl GitPort for ProcessGit {
         head: &str,
         state: ArchiveStateCheck<'_>,
     ) -> Result<ArchiveReference, Refusal> {
-        archive::verify(Some(&self.shared), record, archive, head, state)
+        archive::verify(self, record, archive, head, state)
     }
 
     #[cfg(unix)]

@@ -5,7 +5,8 @@ use b10x_worktree_domain::Refusal;
 use std::path::{Path, PathBuf};
 
 /// Namespaces Git stores per worktree; removing the tree deletes every ref in them.
-const PER_WORKTREE_REFS: [&str; 3] = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
+pub(crate) const PER_WORKTREE_REFS: [&str; 3] =
+    ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
 
 /// Refuse the first kind of hidden state found in `tree`.
 ///

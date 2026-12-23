@@ -57,8 +57,9 @@ impl CreationLock {
 }
 
 impl ProcessGit {
-    /// The adapter for orders of a program: no command starts a hook, and every creation of a
-    /// linked tree holds a lock file below `directory`.
+    /// The adapter for orders of a program: no command starts a hook, every creation of a
+    /// linked tree holds a lock file below `directory`, and what counts as held is what the refs
+    /// of the repository hold, without asking a remote.
     ///
     /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
     /// hooks of an event, and with an entry of `PATH` that is no absolute path: Git and its filters
@@ -81,6 +82,7 @@ impl ProcessGit {
         }
         Ok(Self {
             creation_locks: Some(directory),
+            asks_no_remote: true,
             ..Self::default()
         })
     }
