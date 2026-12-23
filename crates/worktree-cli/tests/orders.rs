@@ -961,7 +961,11 @@ fn refused_start(mut command: Command) -> (String, String) {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "", "the service does not listen");
-    let refused: Value = serde_json::from_reader(service.child.stderr.take().unwrap()).unwrap();
+    let mut written = String::new();
+    let mut errors = service.child.stderr.take().unwrap();
+    errors.read_to_string(&mut written).unwrap();
+    let refused: Value =
+        serde_json::from_str(&written).unwrap_or_else(|error| panic!("{error}: {written}"));
     assert!(!service.child.wait().unwrap().success());
     let text = |field: &str| refused[field].as_str().unwrap().to_owned();
     (text("code"), text("message"))
@@ -1182,7 +1186,8 @@ fn no_orders() {
     assert_eq!(caller.ask(&look("a")), None, "a long line ends it");
 }
 
-/// Nothing was done for a refused `make`, so its order goes on once nothing stands against it.
+/// Nothing was made for a `make` that these refusals stopped, so the same order goes on once its commit
+/// is there and on the base.
 fn commits() {
     let world = World::new();
     git(&world.repository, &["tag", "-a", "-m", "tag", "tag"]);
