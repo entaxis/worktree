@@ -247,13 +247,19 @@ independent policy: every decision must come from the public façade.
   `target`, or whose `target/` Git does not ignore, is not seeded. Which units are the
   workspace's own is decided in `b10x-worktree-domain` (`seed.rs`) from the dep-info files
   alone: no Cargo is run and no manifest is read. Off by default.
+- `serve` takes three orders and no other: make, look, finish (`docs/orders.md`). It listens on a
+  loopback address alone and reads no octet of an order before the client showed the certificate of
+  this right. An order's text reaches Git only as a full hexadecimal commit id or as the closed
+  alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
+  changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
+  answer needs its kill case in `crates/worktree-cli/tests/orders.rs`.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.
 - CLI JSON protocol version 4, reconciliation version 4, inspection format
   `worktree.inspection/2`, archive manifest formats `worktree.archive/1` (no nested repository),
   `worktree.archive/2` (adds `nested_repositories`) and `worktree.archive/3` (adds
-  `build_output`), hook protocol version 1,
+  `build_output`), hook protocol version 1, order protocol `worktree.orders/1`,
   and configuration/workspace-policy version 1 are immutable after release. Cut a new surface
   version for a wire change.
 - Generated skill content comes from `worktree skill`; do not edit it by hand.

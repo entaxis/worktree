@@ -1,0 +1,481 @@
+//! `worktree serve`: the listener for the typed orders of a program (`docs/orders.md`).
+//!
+//! This is transport alone. What an order may do is decided in [`OrderDesk`].
+
+use crate::{archive_root, emit_success};
+use anyhow::Result;
+use b10x_worktree::{OrderDesk, SystemClock, WorktreeManager};
+use b10x_worktree_domain::{
+    CLI_PROTOCOL_VERSION, GitRevision, ORDER_LINE_LIMIT, ORDER_PROTOCOL_VERSION, OrderAnswer,
+    OrderMessage, OrderMessageVersion, OrderName, OrderRefusal, Refusal,
+};
+use b10x_worktree_git::ProcessGit;
+use b10x_worktree_state::{
+    SqliteRegistry, config_path, load_config, registry_path, resolve_policy, state_home,
+};
+use clap::Args;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::verify_server_name;
+use rustls::crypto::{CryptoProvider, ring};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, ServerConnection,
+    SignatureScheme, StreamOwned,
+};
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{Error, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// The version of the settings file.
+const SETTINGS_VERSION: u32 = 1;
+/// How long a caller has to show its certificate.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+/// How long an open connection may bring no whole order, or not take an answer.
+const SILENCE_LIMIT: Duration = Duration::from_secs(600);
+/// The most connections open at once, those without a certificate yet included.
+const CONNECTION_LIMIT: usize = 16;
+
+type Desk = OrderDesk<ProcessGit, SqliteRegistry, SystemClock>;
+
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    /// Settings of the service: address, repository, base branch and certificate files.
+    #[arg(long)]
+    settings: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    version: u32,
+    listen: SocketAddr,
+    repository: PathBuf,
+    base: String,
+    certificate: PathBuf,
+    key: PathBuf,
+    client_ca: PathBuf,
+    client_name: String,
+}
+
+#[derive(Serialize)]
+struct ListeningPayload {
+    listen: SocketAddr,
+}
+
+impl Settings {
+    fn read(path: &Path) -> Result<Self, Refusal> {
+        let source = std::fs::read_to_string(path).map_err(|error| {
+            Refusal::new(
+                "settings-read-failed",
+                format!("{}: {error}", path.display()),
+            )
+        })?;
+        let settings: Self = toml::from_str(&source)
+            .map_err(|error| Refusal::new("settings-invalid", error.to_string()))?;
+        if settings.version != SETTINGS_VERSION {
+            return Err(Refusal::new(
+                "settings-version-not-supported",
+                format!("settings version {} is not supported", settings.version),
+            ));
+        }
+        if !settings.listen.ip().is_loopback() {
+            return Err(Refusal::new(
+                "listen-address-not-loopback",
+                format!("{} is not a loopback address", settings.listen),
+            ));
+        }
+        for path in [
+            &settings.repository,
+            &settings.certificate,
+            &settings.key,
+            &settings.client_ca,
+        ] {
+            if !path.is_absolute() {
+                return Err(Refusal::new(
+                    "settings-path-not-absolute",
+                    path.display().to_string(),
+                ));
+            }
+        }
+        Ok(settings)
+    }
+
+    /// TLS 1.3 with the service's certificate, for callers with the certificate of this right.
+    fn tls(&self) -> Result<ServerConfig, Refusal> {
+        let invalid = |what: &str, error: &dyn std::fmt::Display| {
+            Refusal::new("certificate-settings-invalid", format!("{what}: {error}"))
+        };
+        let read = |path: &Path| -> Result<Vec<CertificateDer<'static>>, Refusal> {
+            let failed = |error| invalid(&path.display().to_string(), &error);
+            CertificateDer::pem_file_iter(path)
+                .map_err(failed)?
+                .collect::<Result<_, _>>()
+                .map_err(failed)
+        };
+        let provider = Arc::new(provider());
+        let mut roots = RootCertStore::empty();
+        for authority in read(&self.client_ca)? {
+            roots
+                .add(authority)
+                .map_err(|error| invalid("client_ca", &error))?;
+        }
+        let verifier = RightVerifier::new(roots, &provider, &self.client_name)
+            .map_err(|error| invalid("client_ca, client_name", &error))?;
+        let key =
+            PrivateKeyDer::from_pem_file(&self.key).map_err(|error| invalid("key", &error))?;
+        let mut tls = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| invalid("TLS 1.3", &error))?
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_single_cert(read(&self.certificate)?, key)
+            .map_err(|error| invalid("certificate, key", &error))?;
+        // A resumed session would not show the certificate again.
+        tls.session_storage = Arc::new(NoServerSessionStorage {});
+        tls.send_tls13_tickets = 0;
+        Ok(tls)
+    }
+}
+
+/// The cryptography of `ring`. It offers no post-quantum key exchange, which a connection that
+/// never leaves the machine does not need.
+#[expect(
+    deprecated,
+    reason = "the other provider brings a larger native library"
+)]
+fn provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
+/// Accepts a certificate the authorities signed for client authentication that carries the name
+/// of the right, and no connection without one.
+#[derive(Debug)]
+struct RightVerifier {
+    authorities: Arc<dyn ClientCertVerifier>,
+    name: ServerName<'static>,
+}
+
+impl RightVerifier {
+    fn new(
+        roots: RootCertStore,
+        provider: &Arc<CryptoProvider>,
+        name: &str,
+    ) -> Result<Self, String> {
+        let name = ServerName::try_from(name.to_owned()).map_err(|error| error.to_string())?;
+        if !matches!(name, ServerName::DnsName(_)) {
+            return Err("client_name is not a DNS name".into());
+        }
+        let authorities =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+                .build()
+                .map_err(|error| error.to_string())?;
+        Ok(Self { authorities, name })
+    }
+}
+
+impl ClientCertVerifier for RightVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.authorities.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .authorities
+            .verify_client_cert(end_entity, intermediates, now)?;
+        verify_server_name(&ParsedCertificate::try_from(end_entity)?, &self.name)?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.authorities
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.authorities
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.authorities.supported_verify_schemes()
+    }
+}
+
+/// Listen until the process ends.
+pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
+    let settings = Settings::read(&args.settings).map_err(anyhow::Error::new)?;
+    let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);
+    let state = state_home().map_err(anyhow::Error::new)?.join("worktree");
+    let _only = only_service(&state).map_err(anyhow::Error::new)?;
+    let desk = Arc::new(desk(&settings, &state)?);
+    let listener = TcpListener::bind(settings.listen)?;
+    let listen = listener.local_addr()?;
+    emit_success(
+        json,
+        CLI_PROTOCOL_VERSION,
+        ListeningPayload { listen },
+        || format!("listening on {listen}"),
+    )?;
+    let open = Arc::new(AtomicUsize::new(0));
+    for socket in listener.incoming() {
+        let Ok(socket) = socket else { continue };
+        let Some(place) = Place::take(&open) else {
+            continue;
+        };
+        let (tls, desk) = (Arc::clone(&tls), Arc::clone(&desk));
+        std::thread::spawn(move || {
+            let _place = place;
+            if let Err(error) = converse(socket, tls, &desk) {
+                note(format_args!("connection ended: {error}"));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The lock that keeps a second service away from the registry, held while the file is open.
+fn only_service(state: &Path) -> Result<File, Refusal> {
+    let failed = |error: Error| Refusal::new("orders-lock-failed", error.to_string());
+    std::fs::create_dir_all(state).map_err(failed)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("orders.lock"))
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Refusal::new(
+            "orders-already-served",
+            "another `worktree serve` runs for this registry",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
+    }
+}
+
+fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
+    let registry = SqliteRegistry::open(&registry_path().map_err(anyhow::Error::new)?)
+        .map_err(anyhow::Error::new)?;
+    registry.prepare_orders().map_err(anyhow::Error::new)?;
+    let config =
+        load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
+    let policy = resolve_policy(&config, &settings.repository).map_err(anyhow::Error::new)?;
+    let git = ProcessGit::default().with_creation_locks(state.join("orders"));
+    let manager =
+        WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
+    OrderDesk::new(
+        manager,
+        policy.clone(),
+        &settings.repository,
+        GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
+        report,
+    )
+    .map_err(anyhow::Error::new)
+}
+
+/// Write a line for the operator. Nobody reading it stops no order.
+fn note(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "worktree serve: {line}");
+}
+
+/// Name the reason of a refusal to the operator; the caller gets the refusal's name alone.
+fn report(id: &OrderName, refusal: OrderRefusal, reason: &Refusal) {
+    note(format_args!(
+        "{id}: {refusal:?}: {}: {}",
+        reason.code, reason.message
+    ));
+}
+
+/// One of the places for an open connection.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        let place = Self(Arc::clone(open));
+        (open.fetch_add(1, Ordering::SeqCst) < CONNECTION_LIMIT).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A socket whose reads and writes end at a moment, however slowly octets come.
+struct Timed {
+    socket: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        match self.until.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => Ok(Some(left)),
+            _ => Err(Error::new(ErrorKind::TimedOut, "no whole order in time")),
+        }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.set_read_timeout(self.left()?)?;
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.socket.set_write_timeout(self.left()?)?;
+        self.socket.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+/// Answer the orders of one connection. Nothing is read as an order before the caller's
+/// certificate was accepted.
+fn converse(socket: TcpStream, tls: Arc<ServerConfig>, desk: &Desk) -> std::io::Result<()> {
+    let mut timed = Timed {
+        socket,
+        until: Instant::now() + HANDSHAKE_LIMIT,
+    };
+    let mut session = ServerConnection::new(tls).map_err(Error::other)?;
+    while session.is_handshaking() {
+        session.complete_io(&mut timed)?;
+    }
+    let mut stream = StreamOwned::new(session, timed);
+    let mut received = Vec::new();
+    loop {
+        stream.sock.until = Instant::now() + SILENCE_LIMIT;
+        let (answer, last) = match next_line(&mut stream, &mut received)? {
+            Line::Whole(line) => (answer(&line, desk), false),
+            Line::TooLong => (not_readable(), true),
+            Line::End => return Ok(()),
+        };
+        stream.sock.until = Instant::now() + SILENCE_LIMIT;
+        let mut line = serde_json::to_vec(&answer).map_err(Error::other)?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        stream.flush()?;
+        if last {
+            stream.conn.send_close_notify();
+            return stream.flush();
+        }
+    }
+}
+
+/// What the caller sent next.
+enum Line {
+    /// One line without its line feed.
+    Whole(Vec<u8>),
+    /// More octets than a line may have.
+    TooLong,
+    /// The caller is done; a line it did not end is no order.
+    End,
+}
+
+fn next_line(stream: &mut impl Read, received: &mut Vec<u8>) -> std::io::Result<Line> {
+    loop {
+        if let Some(end) = received.iter().position(|octet| *octet == b'\n') {
+            if end >= ORDER_LINE_LIMIT {
+                return Ok(Line::TooLong);
+            }
+            let mut line: Vec<u8> = received.drain(..=end).collect();
+            line.pop();
+            return Ok(Line::Whole(line));
+        }
+        if received.len() >= ORDER_LINE_LIMIT {
+            return Ok(Line::TooLong);
+        }
+        let mut octets = [0; 1024];
+        match stream.read(&mut octets) {
+            Ok(0) => return Ok(Line::End),
+            Ok(read) => received.extend_from_slice(&octets[..read]),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(Line::End),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn not_readable() -> OrderAnswer {
+    OrderAnswer::refused(None, None, OrderRefusal::OrderNotReadable)
+}
+
+fn answer(line: &[u8], desk: &Desk) -> OrderAnswer {
+    match serde_json::from_slice::<OrderMessage>(line) {
+        Ok(message) => message
+            .check()
+            .map_or_else(|refused| refused, |order| desk.answer(order)),
+        // A line of another version may hold fields this one does not know.
+        Err(_) => match serde_json::from_slice::<OrderMessageVersion>(line) {
+            Ok(other) if other.version != ORDER_PROTOCOL_VERSION => {
+                OrderAnswer::refused(None, None, OrderRefusal::VersionNotSupported)
+            }
+            _ => not_readable(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(input: &[u8]) -> Vec<String> {
+        let mut input = input;
+        let mut received = Vec::new();
+        let mut seen = Vec::new();
+        loop {
+            match next_line(&mut input, &mut received).unwrap() {
+                Line::Whole(line) => seen.push(String::from_utf8(line).unwrap()),
+                Line::TooLong => {
+                    seen.push("too long".into());
+                    return seen;
+                }
+                Line::End => return seen,
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_ends_with_a_line_feed_and_an_unfinished_one_is_no_order() {
+        assert_eq!(lines(b"one\n\ntwo\nthr"), ["one", "", "two"]);
+        let longest = "x".repeat(ORDER_LINE_LIMIT - 1);
+        assert_eq!(lines(format!("{longest}\n").as_bytes()), [longest.as_str()]);
+        assert_eq!(lines(format!("{longest}x\n").as_bytes()), ["too long"]);
+        assert_eq!(lines("y".repeat(9000).as_bytes()), ["too long"]);
+    }
+}

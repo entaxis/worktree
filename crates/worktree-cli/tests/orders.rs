@@ -1,0 +1,1104 @@
+//! A program without a shell and without Git orders a tree, looks at it and finishes it
+//! (`docs/orders.md`), and the same order goes on after a kill at every step.
+//!
+//! This test runs without the libtest harness so that the test executable can also stand in for
+//! `git` in the service's `PATH`. The stand-in passes every call to the real Git and, at the step
+//! a test names, kills the service that called it.
+#![cfg(unix)]
+
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Names the real Git the stand-in hands its calls to.
+const REAL_GIT: &str = "WORKTREE_TEST_REAL_GIT";
+/// What the stand-in does, and when.
+const STEP: &str = "WORKTREE_TEST_GIT_STEP";
+/// A file that grows by one octet per call of the stand-in.
+const COUNT: &str = "WORKTREE_TEST_GIT_COUNT";
+/// Where the stand-in waits for the test.
+const GATE: &str = "WORKTREE_TEST_GATE";
+
+const RIGHT: &str = "checkouts.test";
+const PATIENCE: Duration = Duration::from_secs(120);
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os();
+    let invoked = args.next().unwrap_or_default();
+    if Path::new(&invoked).file_name() == Some("git".as_ref()) {
+        return stand_in(&args.collect::<Vec<_>>());
+    }
+    let tests: [(&str, fn()); 15] = [
+        ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
+        ("the_same_id_with_other_content_is_refused", other_content),
+        ("a_line_that_is_no_order_is_refused_by_name", no_orders),
+        ("only_a_commit_on_the_base_becomes_a_tree", commits),
+        ("a_tree_of_somebody_else_is_not_touched", somebody_else),
+        ("make_goes_on_after_a_kill_at_every_git_call", make_kills),
+        (
+            "finish_goes_on_after_a_kill_at_every_git_call",
+            finish_kills,
+        ),
+        ("a_half_made_tree_is_completed_or_made_anew", half_made),
+        ("an_answer_the_kill_took_is_given", unsaved_answers),
+        ("git_that_outlives_the_service_is_not_doubled", orphaned_git),
+        ("an_order_goes_on_when_its_caller_is_gone", caller_gone),
+        (
+            "a_caller_without_the_certificate_gets_nothing",
+            certificates,
+        ),
+        ("the_service_listens_on_loopback_alone", addresses),
+        ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
+        ("one_service_serves_a_registry", one_service),
+    ];
+    let only = args.next();
+    let mut ran = 0;
+    for (name, test) in tests {
+        if only.as_ref().is_some_and(|only| only != name) {
+            continue;
+        }
+        println!("orders: {name}");
+        test();
+        ran += 1;
+    }
+    println!("orders: {ran} passed");
+    ExitCode::SUCCESS
+}
+
+// ---- the stand-in for git ----
+
+fn stand_in(args: &[OsString]) -> ExitCode {
+    let step = std::env::var(STEP).unwrap_or_default();
+    let adds = args.iter().any(|arg| arg == "add");
+    let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
+    match what {
+        "before" | "after" => {
+            let path = std::env::var_os(COUNT).expect("the count is named");
+            let mut count = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            count.write_all(b".").unwrap();
+            let now = std::fs::metadata(&path).unwrap().len();
+            if now != when.parse::<u64>().unwrap() {
+                return real(args);
+            }
+            if what == "after" {
+                let _ = real(args);
+            }
+            kill_the_service();
+        }
+        "half" if adds => {
+            leave_half_made(args, when);
+            kill_the_service();
+        }
+        "hold" | "orphan" if adds => {
+            let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
+            if what == "orphan" {
+                kill_the_service();
+            }
+            gate.write_all(b"here").unwrap();
+            // The test closes its side to let Git go on, and reads to the end of this one.
+            gate.read_to_end(&mut Vec::new()).unwrap();
+            return real(args);
+        }
+        _ => return real(args),
+    }
+    ExitCode::SUCCESS
+}
+
+fn real(args: &[OsString]) -> ExitCode {
+    let status = Command::new(std::env::var_os(REAL_GIT).expect("the real git is named"))
+        .args(args)
+        .status()
+        .unwrap();
+    ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
+}
+
+fn kill_the_service() {
+    let service = std::os::unix::process::parent_id().to_string();
+    let killed = Command::new("kill")
+        .args(["-KILL", &service])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+}
+
+/// What a killed `git -C <repository> worktree add --detach <path> <commit>` can leave.
+fn leave_half_made(args: &[OsString], state: &str) {
+    let (repository, path, commit) = (Path::new(&args[1]), Path::new(&args[5]), &args[6]);
+    let admin = repository
+        .join(".git/worktrees")
+        .join(path.file_name().unwrap());
+    let git = std::env::var_os(REAL_GIT).unwrap();
+    let add = |content: bool| {
+        let mut command = Command::new(&git);
+        command.arg("-C").arg(repository).args(["worktree", "add"]);
+        if !content {
+            command.arg("--no-checkout");
+        }
+        let status = command.arg("--detach").arg(path).arg(commit).status();
+        assert!(status.unwrap().success());
+        std::fs::write(admin.join("locked"), "initializing").unwrap();
+    };
+    match state {
+        "content" => {
+            add(true);
+            std::fs::remove_file(path.join("source")).unwrap();
+            std::fs::write(path.join("second"), "sec").unwrap();
+            std::fs::write(path.join("of-somebody"), "stays\n").unwrap();
+            std::fs::write(admin.join("index.lock"), "").unwrap();
+        }
+        "no-content" => add(false),
+        "no-head" => {
+            add(false);
+            std::fs::remove_file(admin.join("HEAD")).unwrap();
+        }
+        "no-commondir" => {
+            add(false);
+            std::fs::remove_file(admin.join("commondir")).unwrap();
+        }
+        "no-directory" => {
+            add(false);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        "empty-directory" => std::fs::create_dir_all(path).unwrap(),
+        "only-the-lock" => {
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("locked"), "initializing").unwrap();
+        }
+        other => panic!("no such state: {other}"),
+    }
+}
+
+// ---- certificates ----
+
+struct Authority {
+    issuer: Issuer<'static, KeyPair>,
+    certificate: Certificate,
+}
+
+struct Identity {
+    certificate: Certificate,
+    key: KeyPair,
+}
+
+fn authority(name: &str) -> Authority {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params.distinguished_name.push(DnType::CommonName, name);
+    let key = KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    Authority {
+        issuer: Issuer::new(params, key),
+        certificate,
+    }
+}
+
+fn identity(
+    authority: &Authority,
+    name: &str,
+    usage: ExtendedKeyUsagePurpose,
+    expired: bool,
+) -> Identity {
+    let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+    params.extended_key_usages = vec![usage];
+    if expired {
+        params.not_before = date_time_ymd(2001, 1, 1);
+        params.not_after = date_time_ymd(2002, 1, 1);
+    }
+    let key = KeyPair::generate().unwrap();
+    let certificate = params.signed_by(&key, &authority.issuer).unwrap();
+    Identity { certificate, key }
+}
+
+// ---- the world of one test ----
+
+struct World {
+    root: tempfile::TempDir,
+    repository: PathBuf,
+    commit: String,
+    callers: Authority,
+    servers: Authority,
+    caller: Identity,
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim_end().into()
+}
+
+fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git is on PATH")
+}
+
+impl World {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let repository = base.join("workspace/demo");
+        std::fs::create_dir_all(&repository).unwrap();
+        git(&repository, &["init", "-b", "main"]);
+        std::fs::write(repository.join("source"), "original\n").unwrap();
+        std::fs::write(repository.join("second"), "second\n").unwrap();
+        std::fs::write(repository.join(".gitignore"), "ignored\n").unwrap();
+        git(&repository, &["add", "."]);
+        git(&repository, &["commit", "-m", "fixture"]);
+        let remote = base.join("remote.git");
+        let (from, to) = (repository.to_str().unwrap(), remote.to_str().unwrap());
+        git(&base, &["clone", "--bare", from, to]);
+        git(&repository, &["remote", "add", "origin", to]);
+        git(&repository, &["fetch", "--quiet", "origin"]);
+        let double = base.join("double");
+        std::fs::create_dir(&double).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), double.join("git")).unwrap();
+
+        let (callers, servers) = (authority("callers"), authority("servers"));
+        let caller = identity(&callers, RIGHT, ExtendedKeyUsagePurpose::ClientAuth, false);
+        let server = identity(
+            &servers,
+            "localhost",
+            ExtendedKeyUsagePurpose::ServerAuth,
+            false,
+        );
+        std::fs::write(base.join("server.pem"), server.certificate.pem()).unwrap();
+        std::fs::write(base.join("server.key"), server.key.serialize_pem()).unwrap();
+        std::fs::write(base.join("callers.pem"), callers.certificate.pem()).unwrap();
+        let world = Self {
+            commit: git(&repository, &["rev-parse", "HEAD"]),
+            root,
+            repository,
+            callers,
+            servers,
+            caller,
+        };
+        world.write_settings("127.0.0.1:0");
+        let profile = world.base().join("profile.toml");
+        std::fs::write(
+            &profile,
+            "version = 1\nname = 'test'\nexpire_after_seconds = 604800\nprotect_workspace_root = false\n",
+        )
+        .unwrap();
+        let workspace = world.base().join("workspace");
+        world.ok(&[
+            "activate",
+            "--profile",
+            profile.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ]);
+        world
+    }
+
+    fn base(&self) -> PathBuf {
+        std::fs::canonicalize(self.root.path()).unwrap()
+    }
+
+    fn write_settings(&self, listen: &str) {
+        let base = self.base();
+        let at = |name: &str| base.join(name).display().to_string();
+        std::fs::write(
+            base.join("serve.toml"),
+            format!(
+                "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
+                 base = 'refs/remotes/origin/main'\ncertificate = '{}'\nkey = '{}'\n\
+                 client_ca = '{}'\nclient_name = '{RIGHT}'\n",
+                self.repository.display(),
+                at("server.pem"),
+                at("server.key"),
+                at("callers.pem"),
+            ),
+        )
+        .unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_worktree"));
+        command
+            .args(args)
+            .current_dir(self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("WORKTREE_SEED_TARGET");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).arg("--json").output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "worktree {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Start the service with Git doing `step`; `None` when it ended before it listened.
+    fn start(&self, step: &str, gate: Option<SocketAddr>) -> Option<Service> {
+        let count = self.root.path().join("count");
+        let _ = std::fs::remove_file(&count);
+        let path = std::env::var_os("PATH").unwrap();
+        let directories =
+            std::iter::once(self.base().join("double")).chain(std::env::split_paths(&path));
+        let settings = self.base().join("serve.toml");
+        let mut command = self.command(&["serve", "--settings", settings.to_str().unwrap()]);
+        command
+            .env("PATH", std::env::join_paths(directories).unwrap())
+            .env(REAL_GIT, real_git())
+            .env(STEP, step)
+            .env(COUNT, count)
+            .stdout(Stdio::piped());
+        if let Some(gate) = gate {
+            command.env(GATE, gate.to_string());
+        }
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let mut service = Service {
+            child,
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
+        service.address = line.trim().strip_prefix("listening on ")?.parse().unwrap();
+        Some(service)
+    }
+
+    fn serve(&self) -> Service {
+        self.start("", None).expect("the service listens")
+    }
+
+    fn call(&self, service: &Service) -> Caller {
+        Caller::connect(self, service, Some(&self.caller))
+    }
+
+    fn make(&self, id: &str) -> String {
+        make(id, "refresh", &self.commit)
+    }
+
+    fn records(&self, id: &str) -> Vec<Value> {
+        let status = self.ok(&["status"]);
+        let records = status["records"].as_array().unwrap();
+        records
+            .iter()
+            .filter(|record| record["id"] == id)
+            .cloned()
+            .collect()
+    }
+
+    fn tree(&self, id: &str) -> PathBuf {
+        let records = self.records(id);
+        PathBuf::from(records[0]["path"].as_str().unwrap())
+    }
+
+    /// The order `id` has made one tree and nothing twice; it stands at the commit.
+    fn assert_one_tree(&self, id: &str, answer: &str) {
+        let records = self.records(id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["lifecycle"], "active", "{records:?}");
+        assert_eq!(records[0]["owner"], "typed-order");
+        let path = self.tree(id);
+        assert_eq!(
+            answer,
+            format!(
+                r#"{{"version":1,"ok":true,"order":"make","id":"{id}","state":"made","commit":"{}","path":"{}"}}"#,
+                self.commit,
+                path.display()
+            )
+        );
+        let listed = git(&self.repository, &["worktree", "list", "--porcelain"]);
+        let own = listed
+            .lines()
+            .filter(|line| *line == format!("worktree {}", path.display()))
+            .count();
+        assert_eq!(own, 1, "{listed}");
+        let locked = listed.lines().any(|line| line.starts_with("locked"));
+        assert!(!locked, "{listed}");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), self.commit);
+        assert_eq!(git(&path, &["status", "--porcelain", "-uno"]), "");
+        assert_eq!(
+            std::fs::read_to_string(path.join("source")).unwrap(),
+            "original\n"
+        );
+    }
+
+    fn archives(&self, id: &str) -> Vec<String> {
+        let root = self.root.path().join("state/worktree/archives/demo");
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name == id || name.starts_with(&format!("{id}.")))
+            .collect()
+    }
+
+    fn registry(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.root.path().join("state/worktree/registry.sqlite3"))
+            .unwrap()
+    }
+}
+
+struct Service {
+    child: Child,
+    address: SocketAddr,
+}
+
+impl Service {
+    /// Wait for the end a step of the stand-in brings.
+    fn ended(mut self) {
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn make(id: &str, purpose: &str, commit: &str) -> String {
+    format!(
+        r#"{{"version":1,"order":"make","id":"{id}","purpose":"{purpose}","commit":"{commit}"}}"#
+    )
+}
+
+fn look(id: &str) -> String {
+    format!(r#"{{"version":1,"order":"look","id":"{id}"}}"#)
+}
+
+fn finish(id: &str) -> String {
+    format!(r#"{{"version":1,"order":"finish","id":"{id}"}}"#)
+}
+
+fn refusal(order: &str, id: &str, refusal: &str) -> String {
+    format!(r#"{{"version":1,"ok":false,"order":"{order}","id":"{id}","refusal":"{refusal}"}}"#)
+}
+
+#[expect(deprecated, reason = "the service uses the same provider")]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+struct Caller {
+    stream: BufReader<StreamOwned<ClientConnection, TcpStream>>,
+}
+
+impl Caller {
+    fn connect(world: &World, service: &Service, identity: Option<&Identity>) -> Self {
+        let mut roots = RootCertStore::empty();
+        roots.add(world.servers.certificate.der().clone()).unwrap();
+        let provider = Arc::new(provider());
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots);
+        let config = match identity {
+            None => builder.with_no_client_auth(),
+            Some(identity) => {
+                let chain: Vec<CertificateDer<'static>> = vec![identity.certificate.der().clone()];
+                let key =
+                    PrivateKeyDer::from(PrivatePkcs8KeyDer::from(identity.key.serialize_der()));
+                builder.with_client_auth_cert(chain, key).unwrap()
+            }
+        };
+        let session =
+            ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        let socket = TcpStream::connect(service.address).unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        Self {
+            stream: BufReader::new(StreamOwned::new(session, socket)),
+        }
+    }
+
+    fn send(&mut self, line: &str) -> std::io::Result<()> {
+        let stream = self.stream.get_mut();
+        stream.write_all(format!("{line}\n").as_bytes())?;
+        stream.flush()
+    }
+
+    /// The next answer, or `None` when the connection ended without one.
+    fn read(&mut self) -> Option<String> {
+        let mut line = String::new();
+        self.stream.read_line(&mut line).ok()?;
+        line.strip_suffix('\n').map(str::to_owned)
+    }
+
+    fn ask(&mut self, line: &str) -> Option<String> {
+        self.send(line).ok()?;
+        self.read()
+    }
+
+    fn answer(&mut self, line: &str) -> String {
+        self.ask(line).expect("the service answers")
+    }
+
+    fn state(&mut self, line: &str) -> String {
+        let answer = self.answer(line);
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        answer["state"]
+            .as_str()
+            .or(answer["refusal"].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Look until nothing runs for `id` any more.
+    fn settled(&mut self, id: &str) -> String {
+        let patience = Instant::now() + PATIENCE;
+        loop {
+            let state = self.state(&look(id));
+            if state != "running" {
+                return state;
+            }
+            assert!(Instant::now() < patience, "{id} still runs");
+            std::thread::yield_now();
+        }
+    }
+}
+
+// ---- the tests ----
+
+fn whole_way() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(
+        caller.answer(&look("change-17")),
+        refusal("look", "change-17", "id-unknown")
+    );
+    let made = caller.answer(&world.make("change-17"));
+    world.assert_one_tree("change-17", &made);
+    assert_eq!(caller.state(&look("change-17")), "made");
+    assert_eq!(caller.answer(&world.make("change-17")), made);
+
+    let finished = caller.answer(&finish("change-17"));
+    assert_eq!(
+        finished,
+        format!(
+            r#"{{"version":1,"ok":true,"order":"finish","id":"change-17","state":"finished","commit":"{0}","head":"{0}","path":"{1}"}}"#,
+            world.commit,
+            world.tree("change-17").display()
+        )
+    );
+    assert_eq!(world.records("change-17")[0]["lifecycle"], "finished");
+    assert_eq!(caller.state(&look("change-17")), "finished");
+    drop(caller);
+    drop(service);
+
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.answer(&finish("change-17")), finished);
+    assert_eq!(caller.answer(&world.make("change-17")), made);
+    let repository = world.repository.to_str().unwrap();
+    world.ok(&["gc", "--repo", repository, "--apply", "--id", "change-17"]);
+    assert_eq!(caller.state(&look("change-17")), "removed");
+    assert_eq!(caller.answer(&finish("change-17")), finished);
+    assert_eq!(caller.answer(&world.make("change-17")), made);
+}
+
+fn other_content() {
+    let world = World::new();
+    std::fs::write(world.repository.join("source"), "newer\n").unwrap();
+    git(&world.repository, &["commit", "-am", "newer"]);
+    git(&world.repository, &["push", "--quiet", "origin", "main"]);
+    let newer = git(&world.repository, &["rev-parse", "HEAD"]);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let made = caller.answer(&world.make("a"));
+    for other in [
+        make("a", "another", &world.commit),
+        make("a", "refresh", &newer),
+    ] {
+        assert_eq!(
+            caller.answer(&other),
+            refusal("make", "a", "id-has-other-content")
+        );
+    }
+    world.assert_one_tree("a", &made);
+    caller.answer(&finish("a"));
+    assert_eq!(
+        caller.answer(&make("a", "another", &world.commit)),
+        refusal("make", "a", "id-has-other-content")
+    );
+}
+
+fn no_orders() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    for (line, name) in [
+        ("", "order-not-readable"),
+        ("make a tree", "order-not-readable"),
+        ("[]", "order-not-readable"),
+        (
+            r#"{"version":1,"order":"look","id":"a","path":"/"}"#,
+            "order-not-readable",
+        ),
+        (r#"{"version":2,"do":"look"}"#, "version-not-supported"),
+        (
+            r#"{"version":1,"order":"remove","id":"a"}"#,
+            "order-unknown",
+        ),
+        (&look("../a"), "id-not-allowed"),
+        (&look("-a"), "id-not-allowed"),
+        (&make("a", "--force", &world.commit), "purpose-not-allowed"),
+        (&make("a", "b", "HEAD"), "commit-not-allowed"),
+        (&make("a", "b", &world.commit[..12]), "commit-not-allowed"),
+    ] {
+        assert_eq!(caller.state(line), name, "{line}");
+    }
+    assert_eq!(caller.state(&look("a")), "id-unknown");
+    assert_eq!(caller.state(&"x".repeat(5000)), "order-not-readable");
+    assert_eq!(caller.ask(&look("a")), None, "a long line ends it");
+}
+
+fn commits() {
+    let world = World::new();
+    git(&world.repository, &["tag", "-a", "-m", "tag", "tag"]);
+    let tag = git(&world.repository, &["rev-parse", "tag"]);
+    git(&world.repository, &["switch", "--quiet", "-c", "side"]);
+    git(
+        &world.repository,
+        &["commit", "--allow-empty", "-m", "side"],
+    );
+    let side = git(&world.repository, &["rev-parse", "HEAD"]);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    for (id, commit, name) in [
+        ("absent", absent, "commit-unknown"),
+        ("tag", tag.as_str(), "commit-unknown"),
+        ("side", side.as_str(), "commit-not-on-base"),
+    ] {
+        let refused = refusal("make", id, name);
+        assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
+        assert_eq!(caller.state(&look(id)), "refused");
+        assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
+        assert_eq!(
+            caller.answer(&finish(id)),
+            refusal("finish", id, "tree-not-ready")
+        );
+        assert!(world.records(id).is_empty());
+    }
+    git(
+        &world.repository,
+        &["push", "--quiet", "origin", "side:main"],
+    );
+    assert_eq!(
+        caller.answer(&make("side", "refresh", &side)),
+        refusal("make", "side", "commit-not-on-base"),
+        "the first answer stays"
+    );
+    assert_eq!(caller.state(&make("side-2", "refresh", &side)), "made");
+}
+
+fn somebody_else() {
+    let world = World::new();
+    let repository = world.repository.to_str().unwrap();
+    world.ok(&[
+        "create",
+        "--repo",
+        repository,
+        "--id",
+        "theirs",
+        "--purpose",
+        "refresh",
+    ]);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("theirs")), "id-unknown");
+    assert_eq!(caller.state(&finish("theirs")), "id-unknown");
+    assert_eq!(caller.state(&world.make("theirs")), "id-taken");
+    assert_eq!(caller.state(&finish("theirs")), "tree-not-ready");
+    assert_eq!(world.records("theirs")[0]["lifecycle"], "active");
+
+    // The id of a tree of this right that was removed and then used by somebody else.
+    caller.answer(&world.make("mine"));
+    caller.answer(&finish("mine"));
+    world.ok(&["gc", "--repo", repository, "--apply", "--id", "mine"]);
+    world
+        .registry()
+        .execute("UPDATE typed_orders_1 SET head=NULL WHERE id='mine'", [])
+        .unwrap();
+    let again = ["create", "--repo", repository, "--id", "mine"];
+    world.ok(&[&again[..], &["--purpose", "refresh"]].concat());
+    assert_eq!(caller.state(&look("mine")), "removed");
+    assert_eq!(caller.state(&finish("mine")), "tree-gone");
+    assert_eq!(world.records("mine")[0]["lifecycle"], "active");
+
+    // Something stands where the tree would.
+    let path = world.tree("theirs").with_file_name("blocked");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("file"), "stays\n").unwrap();
+    for _ in 0..2 {
+        assert_eq!(caller.state(&world.make("blocked")), "tree-not-made");
+        assert_eq!(caller.state(&look("blocked")), "interrupted");
+        let kept = std::fs::read_to_string(path.join("file")).unwrap();
+        assert_eq!(kept, "stays\n");
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+    let made = caller.answer(&world.make("blocked"));
+    world.assert_one_tree("blocked", &made);
+}
+
+/// Kill the service at the first, second, ... Git call of `order` until one runs to its end, and
+/// after each kill let `again` repeat the order at a new service.
+fn kill_at_every_call(
+    world: &World,
+    name: &str,
+    prepare: impl Fn(&str),
+    order: impl Fn(&str) -> String,
+    again: impl Fn(&str, &mut Caller),
+) {
+    for when in ["before", "after"] {
+        let mut kills = 0;
+        for call in 1.. {
+            let id = format!("{name}-{when}-{call}");
+            prepare(&id);
+            if let Some(service) = world.start(&format!("{when}:{call}"), None) {
+                let answered = world.call(&service).ask(&order(&id));
+                if let Some(answer) = answered {
+                    assert!(answer.contains(r#""ok":true"#), "{answer}");
+                    break;
+                }
+                service.ended();
+                kills += 1;
+            }
+            let service = world.serve();
+            again(&id, &mut world.call(&service));
+        }
+        assert!(kills > 3, "{kills} kills {when} a call reached the order");
+    }
+}
+
+fn make_kills() {
+    let world = World::new();
+    kill_at_every_call(
+        &world,
+        "make",
+        |_| {},
+        |id| world.make(id),
+        |id, caller| {
+            let seen = caller.settled(id);
+            assert!(["id-unknown", "interrupted"].contains(&seen.as_str()));
+            let made = caller.answer(&world.make(id));
+            world.assert_one_tree(id, &made);
+            assert_eq!(caller.answer(&world.make(id)), made);
+            assert_eq!(
+                caller.state(&make(id, "another", &world.commit)),
+                "id-has-other-content"
+            );
+        },
+    );
+}
+
+fn finish_kills() {
+    let world = World::new();
+    kill_at_every_call(
+        &world,
+        "finish",
+        |id| {
+            let service = world.serve();
+            assert_eq!(world.call(&service).state(&world.make(id)), "made");
+            std::fs::write(world.tree(id).join("note"), "kept\n").unwrap();
+        },
+        finish,
+        |id, caller| {
+            let seen = caller.state(&look(id));
+            assert!(["made", "interrupted"].contains(&seen.as_str()), "{seen}");
+            let finished = caller.answer(&finish(id));
+            assert!(finished.contains(r#""state":"finished""#), "{finished}");
+            assert_eq!(caller.answer(&finish(id)), finished);
+            assert_eq!(world.records(id)[0]["lifecycle"], "finished");
+            assert_eq!(world.archives(id), [id], "one archive, none set aside");
+            let note = std::fs::read_to_string(world.tree(id).join("note")).unwrap();
+            assert_eq!(note, "kept\n");
+        },
+    );
+}
+
+fn half_made() {
+    let world = World::new();
+    for state in [
+        "content",
+        "no-content",
+        "no-head",
+        "no-commondir",
+        "no-directory",
+        "empty-directory",
+        "only-the-lock",
+    ] {
+        let service = world.start(&format!("half:{state}"), None).unwrap();
+        assert_eq!(world.call(&service).ask(&world.make(state)), None);
+        service.ended();
+        let service = world.serve();
+        let mut caller = world.call(&service);
+        assert_eq!(caller.settled(state), "interrupted", "{state}");
+        assert_eq!(caller.state(&finish(state)), "tree-not-ready", "{state}");
+        let made = caller.answer(&world.make(state));
+        world.assert_one_tree(state, &made);
+        assert_eq!(caller.answer(&world.make(state)), made);
+    }
+    let foreign = world.tree("content").join("of-somebody");
+    assert_eq!(std::fs::read_to_string(foreign).unwrap(), "stays\n");
+
+    // An operator clears an interrupted creation; its order was never answered.
+    let service = world.start("half:only-the-lock", None).unwrap();
+    assert_eq!(world.call(&service).ask(&world.make("cleared")), None);
+    service.ended();
+    let repository = world.repository.to_str().unwrap();
+    let repair = ["reconcile", "--repo", repository, "--apply"];
+    world.ok(&[&repair[..], &["--id", "cleared"]].concat());
+    let service = world.serve();
+    let made = world.call(&service).answer(&world.make("cleared"));
+    world.assert_one_tree("cleared", &made);
+}
+
+/// A kill between the last step of an order and the saving of its answer.
+fn unsaved_answers() {
+    let world = World::new();
+    let made = world.call(&world.serve()).answer(&world.make("a"));
+    let forget = |statement: &str| {
+        let changed = world.registry().execute(statement, []).unwrap();
+        assert_eq!(changed, 1);
+    };
+    forget("UPDATE typed_orders_1 SET path=NULL WHERE id='a'");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("a")), "interrupted");
+    assert_eq!(caller.answer(&world.make("a")), made);
+    world.assert_one_tree("a", &made);
+    let finished = caller.answer(&finish("a"));
+    drop(caller);
+    drop(service);
+    forget("UPDATE typed_orders_1 SET head=NULL WHERE id='a'");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("a")), "finished");
+    assert_eq!(caller.answer(&finish("a")), finished);
+}
+
+fn orphaned_git() {
+    let world = World::new();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = world
+        .start("orphan", Some(gate.local_addr().unwrap()))
+        .unwrap();
+    assert_eq!(world.call(&first).ask(&world.make("a")), None);
+    let (mut orphan, _) = gate.accept().unwrap();
+    first.ended();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("a")), "running");
+    assert_eq!(caller.state(&world.make("a")), "running");
+    assert_eq!(
+        caller.state(&make("a", "b", &world.commit)),
+        "id-has-other-content"
+    );
+    orphan.shutdown(Shutdown::Write).unwrap();
+    orphan.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(caller.settled("a"), "interrupted");
+    let made = caller.answer(&world.make("a"));
+    world.assert_one_tree("a", &made);
+}
+
+fn caller_gone() {
+    let world = World::new();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = world
+        .start("hold", Some(gate.local_addr().unwrap()))
+        .unwrap();
+    let mut first = world.call(&service);
+    first.send(&world.make("a")).unwrap();
+    let (mut held, _) = gate.accept().unwrap();
+    drop(first);
+    let mut second = world.call(&service);
+    assert_eq!(second.state(&world.make("a")), "running");
+    assert_eq!(second.state(&look("a")), "running");
+    assert_eq!(second.state(&finish("a")), "running");
+    held.shutdown(Shutdown::Write).unwrap();
+    held.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(second.settled("a"), "made");
+    let made = second.answer(&world.make("a"));
+    world.assert_one_tree("a", &made);
+}
+
+fn certificates() {
+    let world = World::new();
+    let service = world.serve();
+    let client = ExtendedKeyUsagePurpose::ClientAuth;
+    let stranger = authority("callers");
+    let callers = [
+        ("none", None),
+        (
+            "another authority of the same name",
+            Some(identity(&stranger, RIGHT, client.clone(), false)),
+        ),
+        (
+            "another right",
+            Some(identity(
+                &world.callers,
+                "releases.test",
+                client.clone(),
+                false,
+            )),
+        ),
+        (
+            "expired",
+            Some(identity(&world.callers, RIGHT, client, true)),
+        ),
+        (
+            "not for a client",
+            Some(identity(
+                &world.callers,
+                RIGHT,
+                ExtendedKeyUsagePurpose::ServerAuth,
+                false,
+            )),
+        ),
+    ];
+    for (what, identity) in &callers {
+        let mut caller = Caller::connect(&world, &service, identity.as_ref());
+        assert_eq!(caller.ask(&world.make("a")), None, "{what}");
+    }
+    let mut plain = TcpStream::connect(service.address).unwrap();
+    plain.set_read_timeout(Some(PATIENCE)).unwrap();
+    plain
+        .write_all(format!("{}\n", world.make("a")).as_bytes())
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = plain.read_to_end(&mut answer);
+    assert!(
+        !answer.contains(&b'{'),
+        "a caller without TLS reads no line"
+    );
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&look("a")), "id-unknown", "nothing was saved");
+    assert!(world.records("a").is_empty());
+    assert_eq!(caller.state(&world.make("a")), "made");
+}
+
+fn addresses() {
+    let world = World::new();
+    let settings = world.base().join("serve.toml");
+    for listen in [
+        "0.0.0.0:0",
+        "[::]:0",
+        "192.0.2.1:7421",
+        "[::ffff:127.0.0.1]:0",
+    ] {
+        world.write_settings(listen);
+        let output = world.run(&["serve", "--settings", settings.to_str().unwrap()]);
+        assert!(!output.status.success(), "{listen}");
+        let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(refused["code"], "listen-address-not-loopback", "{listen}");
+    }
+}
+
+fn finish_guarantees() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let tree = world.tree("a");
+    let path = tree.to_str().unwrap();
+
+    let session = ["--path", path, "--session", "somebody"];
+    world.ok(&[&["hook", "session-start"], &session[..]].concat());
+    assert_eq!(caller.state(&finish("a")), "tree-in-use");
+    assert_eq!(caller.state(&look("a")), "made", "it may be sent again");
+    world.ok(&[&["hook", "session-end"], &session[..]].concat());
+
+    git(&world.repository, &["worktree", "lock", path]);
+    assert_eq!(caller.state(&finish("a")), "tree-locked");
+    git(&world.repository, &["worktree", "unlock", path]);
+    let index_lock = world.repository.join(".git/worktrees/a/index.lock");
+    std::fs::write(&index_lock, "").unwrap();
+    assert_eq!(caller.state(&finish("a")), "tree-locked");
+    std::fs::remove_file(&index_lock).unwrap();
+    assert!(world.archives("a").is_empty());
+
+    std::fs::write(tree.join("source"), "committed\n").unwrap();
+    git(&tree, &["commit", "-am", "local only"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    std::fs::write(tree.join("second"), "changed\n").unwrap();
+    std::fs::write(tree.join("untracked"), "untracked\n").unwrap();
+    std::fs::write(tree.join("ignored"), "ignored\n").unwrap();
+    let finished: Value = serde_json::from_str(&caller.answer(&finish("a"))).unwrap();
+    assert_eq!(finished["state"], "finished", "{finished}");
+    assert_eq!(finished["head"], head.as_str());
+    assert_eq!(finished["commit"], world.commit.as_str());
+    for (file, content) in [
+        ("source", "committed\n"),
+        ("second", "changed\n"),
+        ("untracked", "untracked\n"),
+        ("ignored", "ignored\n"),
+    ] {
+        assert_eq!(std::fs::read_to_string(tree.join(file)).unwrap(), content);
+    }
+    let archive = world.root.path().join("state/worktree/archives/demo/a");
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(archive.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["unique_commits"].as_array().map(Vec::len), Some(1));
+    let patch = std::fs::read_to_string(archive.join("dirty.patch")).unwrap();
+    for file in ["second", "untracked", "ignored"] {
+        assert!(patch.contains(&format!("b/{file}")), "{patch}");
+    }
+}
+
+fn one_service() {
+    let world = World::new();
+    let _first = world.serve();
+    let settings = world.base().join("serve.toml");
+    let output = world.run(&["serve", "--settings", settings.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(refused["code"], "orders-already-served");
+}

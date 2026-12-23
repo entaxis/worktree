@@ -496,6 +496,15 @@ fields. Version 4 adds the `archive` command, the `archive` recovery kind with i
 reference, and the cleanup assessment's `archive` path; both fields are omitted when no archive is
 involved. Configuration and workspace-policy schemas also remain on version 1.
 
+## Orders of a program
+
+`worktree serve --settings <file>` lets a program without a shell and without Git make a tree at a commit,
+look what became of it, and finish it. It listens on a loopback address alone, over TLS 1.3, and accepts
+only a client with the certificate made for this right. An order is one JSON object on one line, and its
+id is its key: the same order gets its first answer again, also after a kill of either side. The service
+is off until somebody starts it. [Typed orders](docs/orders.md) is the whole protocol
+(`worktree.orders/1`).
+
 ## Embed
 
 Depend on `b10x-worktree` from this Git repository and implement `GitPort`, `RegistryPort`, and
@@ -511,8 +520,8 @@ See [docs/architecture.md](docs/architecture.md) for the dependency direction an
 - `b10x-worktree`: public application façade and ports.
 - `b10x-worktree-git`: process-backed Git adapter.
 - `b10x-worktree-state`: SQLite registry and XDG configuration.
-- `b10x-worktree-cli`: `worktree` binary, hook protocol and skill renderer.
+- `b10x-worktree-cli`: `worktree` binary, hook protocol, listener for typed orders and skill renderer.
 
 ## Documentation
 
-[Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/entaxis/worktree/releases)
+[Architecture](docs/architecture.md) · [Typed orders](docs/orders.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/entaxis/worktree/releases)

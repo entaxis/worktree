@@ -24,7 +24,9 @@ b10x-worktree = { path = "crates/worktree" }
 b10x-worktree-git = { path = "crates/worktree-git" }
 b10x-worktree-state = { path = "crates/worktree-state" }
 clap = { version = "4", features = ["derive"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

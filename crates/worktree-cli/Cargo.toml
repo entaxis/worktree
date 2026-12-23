@@ -20,11 +20,16 @@ b10x-worktree.workspace = true
 b10x-worktree-git.workspace = true
 b10x-worktree-state.workspace = true
 clap.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true
@@ -32,4 +37,9 @@ workspace = true
 [[test]]
 name = "old_git"
 path = "tests/old_git.rs"
+harness = false
+
+[[test]]
+name = "orders"
+path = "tests/orders.rs"
 harness = false

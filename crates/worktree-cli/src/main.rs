@@ -20,6 +20,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod serve;
+
 #[derive(Debug, Parser)]
 #[command(version, about = "Safe, policy-driven Git worktree lifecycle")]
 struct Cli {
@@ -54,6 +56,8 @@ enum Command {
     PruneArchives(PruneArchivesArgs),
     /// Reconcile interrupted provisioning, adopted paths, and missing records.
     Reconcile(ReconcileArgs),
+    /// Take typed orders of a program over TLS on a loopback address: make, look, finish.
+    Serve(serve::ServeArgs),
     /// Check configuration, registry and Git prerequisites.
     Doctor {
         /// Exit unsuccessfully if any check fails.
@@ -456,6 +460,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Gc(args) => gc(args, cli.json),
         Command::PruneArchives(args) => prune_archives(args, cli.json),
         Command::Reconcile(args) => reconcile(args, cli.json),
+        Command::Serve(args) => serve::serve(args, cli.json),
         Command::Doctor { check } => doctor(*check, cli.json),
         Command::Repo { command } => repo(command, cli.json),
         Command::Hook { command } => hook(command, cli.json),
