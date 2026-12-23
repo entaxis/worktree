@@ -211,7 +211,7 @@ only what JSON demands.
 | `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
 | `show-too-large` | `show` | The file is longer than `show_bytes`. |
 | `join-not-shown` | `show` | The file could not be written, or it would not be the one of the first answer. |
-| `service-failed` | all | The service could not read or write its state, or Git ended without an answer. The same order goes on. |
+| `service-failed` | all | The service could not read or write its state, Git ended without an answer, or Git could not read the repository when it looked for a commit. The same order goes on. |
 
 Both lists are closed. A refusal carries no text besides its name.
 
@@ -410,7 +410,8 @@ keeps `KillMode=control-group`, its default, and those end as well.
 The guard says over a pipe of its own that Git ended, and only then its exit code is Git's. A call without
 that word, and one that a signal ended, says nothing about what the service asked: the order is refused as
 `service-failed`, no refusal is saved, and the same order goes on. The service does not start after such a
-call either (`git-without-answer`).
+call either (`git-without-answer`). The same holds for a call that looks for a commit and ends with any
+status but the one with which Git says that the commit is not there.
 
 ## Durable state
 

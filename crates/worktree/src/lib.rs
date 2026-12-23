@@ -27,7 +27,8 @@ pub const FILTER_IN_TREE: &str = "filter-in-tree";
 pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
 /// Refusal code of a Git call that did not end within the time limit of a service for orders.
 pub const TIME_LIMIT: &str = "git-time-limit";
-/// Refusal code of a Git call of a service for orders whose guard did not see Git end by itself.
+/// Refusal code of a Git call that says nothing about what it asked: the guard of a service for
+/// orders did not see Git end by itself, or Git could not read the repository.
 pub const GIT_WITHOUT_ANSWER: &str = "git-without-answer";
 /// Refusal code of a Git call that did not start.
 pub const GIT_UNAVAILABLE: &str = "git-unavailable";
@@ -86,7 +87,8 @@ impl Clock for SystemClock {
 pub trait GitPort: Send + Sync {
     /// Resolve a repository path to stable facts.
     fn repository_snapshot(&self, repository: &Path) -> Result<RepositorySnapshot, Refusal>;
-    /// Resolve a caller-supplied revision to one immutable commit id.
+    /// Resolve a caller-supplied revision to one immutable commit id. `revision-not-found` is the
+    /// refusal of one that names no commit, and every other refusal says nothing of it.
     fn resolve_revision(&self, repository: &Path, revision: &str) -> Result<String, Refusal>;
     /// Inspect one linked worktree.
     fn worktree_snapshot(

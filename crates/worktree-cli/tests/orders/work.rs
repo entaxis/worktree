@@ -53,7 +53,7 @@ fn parents(world: &World, commit: &str) -> String {
     )
 }
 
-fn content(world: &World, commit: &str, path: &str) -> String {
+pub(crate) fn content(world: &World, commit: &str, path: &str) -> String {
     git(&world.repository, &["show", &format!("{commit}:{path}")])
 }
 

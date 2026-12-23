@@ -132,6 +132,10 @@ const CASES: &[(&str, fn())] = &[
         archives_aside,
     ),
     ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
+    (
+        "a_repository_git_cannot_read_ends_no_order",
+        guard::unreadable_repository,
+    ),
     ("a_service_without_git_ends_no_order", guard::no_git),
 ];
 

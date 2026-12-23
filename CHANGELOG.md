@@ -16,7 +16,8 @@
   `docs/orders.md` is the protocol, `orders/1`. The registry gets the tables `typed_orders_1` and
   `typed_steps_1` at the first start of the service; its version does not change.
 - An order of `worktree serve` is refused as `service-failed`, and goes on when it is sent again, when a Git
-  call ended without an answer of Git. `b10x-worktree` has `without_answer` for such a refusal.
+  call ended without an answer of Git, or could not read the repository when it looked for a commit.
+  `b10x-worktree` has `without_answer` for such a refusal.
 - The setting `tree_path_bytes` bounds the paths of a tree's entries together, and `finish` and `keep` refuse
   a tree above it as `tree-paths-too-large`. `GitPort::require_finishable` takes both bounds as `TreeBounds`.
 - `worktree serve` has 16 places for callers and 16 for handshakes. The oldest handshake that is not done

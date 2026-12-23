@@ -1,6 +1,6 @@
 //! Git CLI adapter. Commands are executed directly, never through a shell.
 
-use b10x_worktree::{GitPort, TreeBounds, without_answer};
+use b10x_worktree::{GIT_WITHOUT_ANSWER, GitPort, TreeBounds, without_answer};
 #[cfg(unix)]
 use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchiveReference, ArchiveRequest,
@@ -1302,17 +1302,32 @@ impl GitPort for ProcessGit {
 
     fn resolve_revision(&self, repository: &Path, revision: &str) -> Result<String, Refusal> {
         let commit = format!("{revision}^{{commit}}");
-        let resolved = Self::output(
-            repository,
-            ["rev-parse", "--verify", "--end-of-options", commit.as_str()],
-        )
-        .map_err(|error| match error.code.as_str() {
-            "git-command-failed" => Refusal::new("revision-not-found", error.message),
-            // Git gave no answer, so nothing is known of the revision.
-            _ => error,
-        })?
-        .trim()
-        .to_owned();
+        let mut command = git();
+        command.arg("-C").arg(repository).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            commit.as_str(),
+        ]);
+        let ended = process::run(&mut command, Input::Nothing, process::everything)?.answered()?;
+        match ended.status.code() {
+            Some(0) => {}
+            // With this status alone Git says that there is no such commit.
+            Some(1) => {
+                return Err(Refusal::new(
+                    "revision-not-found",
+                    format!("{revision} names no commit in {}", repository.display()),
+                ));
+            }
+            _ => {
+                return Err(Refusal::new(
+                    GIT_WITHOUT_ANSWER,
+                    String::from_utf8_lossy(&ended.errors).trim(),
+                ));
+            }
+        }
+        let resolved = String::from_utf8_lossy(&ended.taken).trim().to_owned();
         Self::validate_object_id(&resolved)?;
         Ok(resolved)
     }
@@ -2156,6 +2171,27 @@ mod tests {
                 .any(|item| item.path == linked)
         );
         true
+    }
+
+    #[test]
+    fn a_repository_git_cannot_read_says_nothing_of_a_commit() {
+        let temporary = tempdir().unwrap();
+        let repository = temporary.path().join("repo");
+        init_repository(&repository);
+        let head = commit_change(&repository, "two\n", "second");
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let code = |revision: &str| {
+            let resolved = ProcessGit::default().resolve_revision(&repository, revision);
+            resolved.map_err(|refusal| refusal.code)
+        };
+        assert_eq!(code("main"), Ok(head.clone()));
+        for revision in [absent, "refs/heads/none"] {
+            assert_eq!(code(revision).unwrap_err(), "revision-not-found");
+        }
+        std::fs::write(repository.join(".git/config"), "[broken").unwrap();
+        for revision in [absent, "refs/heads/none", head.as_str()] {
+            assert_eq!(code(revision).unwrap_err(), GIT_WITHOUT_ANSWER);
+        }
     }
 
     #[cfg(unix)]

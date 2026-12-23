@@ -2,9 +2,10 @@
 //!
 //! The service is `worktree serve` where Git cannot be started at all. Where the guard of one call
 //! alone fails, it is this test executable: a program that embeds the libraries, with a guard that
-//! fails when it is told to.
+//! fails when it is told to, or that runs a program in the place of Git which ends as Git does in
+//! a repository it cannot read.
 
-use super::work::{advance, field, join, keep, show, write};
+use super::work::{advance, content, field, join, keep, show, write};
 use super::{World, finish, look, make, refused_start, state};
 use b10x_worktree::work::{Author, WorkSettings};
 use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, TreeBounds, WorktreeManager};
@@ -22,8 +23,19 @@ use std::time::Duration;
 
 /// The first argument that makes this executable the embedding program.
 pub(crate) const EMBEDDER: &str = "an-embedder";
-/// Names the file with the number of the call whose guard fails.
+/// Names the file with the number of the call that fails.
 const FAILS: &str = "WORKTREE_TEST_GUARD_FAILS";
+/// What stands behind the number of an [`Unreadable`](Fault::Unreadable) call.
+const UNREADABLE: &str = " unreadable";
+
+/// What goes wrong with one call.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// Its guard ends before it starts Git.
+    Guard,
+    /// It looks for a commit, and Git cannot read the repository. Only such calls count.
+    Unreadable,
+}
 
 /// The file that grows by one octet per call, beside the one with the number.
 fn calls(fails: &Path) -> PathBuf {
@@ -33,18 +45,26 @@ fn calls(fails: &Path) -> PathBuf {
 /// The guard of the embedding program: `args` are the id of the service and the command.
 pub(crate) fn guard(args: &[OsString]) -> ExitCode {
     let fails = PathBuf::from(std::env::var_os(FAILS).expect("the file is named"));
-    let mut count = std::fs::OpenOptions::new()
-        .append(true)
-        .open(calls(&fails))
-        .unwrap();
-    count.write_all(b".").unwrap();
-    let now = count.metadata().unwrap().len();
-    if std::fs::read_to_string(&fails).unwrap() == now.to_string() {
-        // What a program ends with that found no way to start Git.
-        return ExitCode::FAILURE;
+    let told = std::fs::read_to_string(&fails).unwrap();
+    let unreadable = told.strip_suffix(UNREADABLE);
+    let mut command = args[1..].to_vec();
+    if unreadable.is_none() || command.iter().any(|arg| arg == "--verify") {
+        let mut count = std::fs::OpenOptions::new()
+            .append(true)
+            .open(calls(&fails))
+            .unwrap();
+        count.write_all(b".").unwrap();
+        let now = count.metadata().unwrap().len().to_string();
+        if told == now {
+            // What a program ends with that found no way to start Git.
+            return ExitCode::FAILURE;
+        }
+        if unreadable == Some(now.as_str()) {
+            command = ["sh", "-c", "exit 128"].map(OsString::from).to_vec();
+        }
     }
     let service = args[0].to_str().unwrap().parse().unwrap();
-    std::process::exit(b10x_worktree_git::guard(service, &args[1..]).unwrap())
+    std::process::exit(b10x_worktree_git::guard(service, &command).unwrap())
 }
 
 /// The embedding program: it reads one order per line and writes one answer per line.
@@ -140,20 +160,25 @@ impl Embedder {
         state(&self.answer(order))
     }
 
-    /// The answer when the guard of the call `number` of `order` fails, and whether it has so many.
-    fn failing(&mut self, number: u64, order: &str) -> (String, bool) {
+    /// The answer when the call `number` of `order` has `fault`, and whether it has so many.
+    fn failing(&mut self, fault: Fault, number: u64, order: &str) -> (String, bool) {
+        let mark = match fault {
+            Fault::Guard => "",
+            Fault::Unreadable => UNREADABLE,
+        };
         std::fs::write(calls(&self.fails), "").unwrap();
-        std::fs::write(&self.fails, number.to_string()).unwrap();
+        std::fs::write(&self.fails, format!("{number}{mark}")).unwrap();
         let answer = self.answer(order);
         std::fs::write(&self.fails, "none").unwrap();
         let made = std::fs::metadata(calls(&self.fails)).unwrap().len();
         (answer, made >= number)
     }
 
-    /// Let the guard of each call of an order fail in turn. `order` prepares and names the order
-    /// for an id. It is refused without a word of Git, is not over, and ends in `end`.
+    /// Let each call of an order have `fault` in turn. `order` prepares and names the order for an
+    /// id. It is refused without a word of Git, is not over, and ends in `end`.
     fn at_every_call(
         &mut self,
+        fault: Fault,
         name: &str,
         end: &str,
         mut order: impl FnMut(&mut Self, &str) -> String,
@@ -162,7 +187,7 @@ impl Embedder {
         for number in 1.. {
             let id = format!("{name}-{number}");
             let order = order(self, &id);
-            let (answer, reached) = self.failing(number, &order);
+            let (answer, reached) = self.failing(fault, number, &order);
             if !reached {
                 assert_eq!(state(&answer), end, "{answer}");
                 break;
@@ -175,7 +200,11 @@ impl Embedder {
             assert_ne!(looked, "refused", "call {number} of {order}");
             assert_eq!(self.state(&order), end, "call {number} of {order}");
         }
-        assert!(refused > 3, "{refused} calls of {name}");
+        let least = match fault {
+            Fault::Guard => 4,
+            Fault::Unreadable => 1,
+        };
+        assert!(refused >= least, "{refused} calls of {name}");
     }
 }
 
@@ -196,15 +225,16 @@ pub(crate) fn failed_guard() {
         write(&world.tree(id).join("source"), "changed\n");
     };
 
-    embedder.at_every_call("made", "made", |_, id| make(id, "refresh", &commit));
-    embedder.at_every_call("finished", "finished", |embedder, id| {
+    let fault = Fault::Guard;
+    embedder.at_every_call(fault, "made", "made", |_, id| make(id, "refresh", &commit));
+    embedder.at_every_call(fault, "finished", "finished", |embedder, id| {
         changed(embedder, id);
         finish(id)
     });
     changed(&mut embedder, "t");
-    embedder.at_every_call("kept", "kept", |_, id| keep(id, "t"));
-    embedder.at_every_call("joined", "joined", |_, id| join(id, "t"));
-    embedder.at_every_call("shown", "shown", |embedder, id| {
+    embedder.at_every_call(fault, "kept", "kept", |_, id| keep(id, "t"));
+    embedder.at_every_call(fault, "joined", "joined", |_, id| join(id, "t"));
+    embedder.at_every_call(fault, "shown", "shown", |embedder, id| {
         assert_eq!(embedder.state(&join(id, "t")), "joined");
         show(id)
     });
@@ -223,7 +253,7 @@ pub(crate) fn failed_guard() {
     );
     for number in 1.. {
         let order = make(&format!("filtered-{number}"), "refresh", &commit);
-        let (answer, reached) = embedder.failing(number, &order);
+        let (answer, reached) = embedder.failing(fault, number, &order);
         assert_eq!(world.started(), "", "call {number}: {answer}");
         if !reached {
             assert_eq!(state(&answer), "filter-not-allowed");
@@ -233,6 +263,32 @@ pub(crate) fn failed_guard() {
         assert_eq!(embedder.state(&order), "filter-not-allowed");
         assert_eq!(world.started(), "", "call {number}");
     }
+}
+
+/// Git that cannot read the repository says nothing of a commit it is asked for.
+pub(crate) fn unreadable_repository() {
+    let world = World::new();
+    let mut embedder = Embedder::start(&world);
+    let fault = Fault::Unreadable;
+    let made = |id: &str| make(id, "refresh", &world.commit);
+    embedder.at_every_call(fault, "made", "made", |_, id| made(id));
+    assert_eq!(embedder.state(&made("t")), "made");
+    let source = world.tree("t").join("source");
+    write(&source, "changed\n");
+    embedder.at_every_call(fault, "kept", "kept", |_, id| keep(id, "t"));
+    embedder.at_every_call(fault, "joined", "joined", |_, id| join(id, "t"));
+
+    // The commit that was saved stays that of the order, whatever the tree holds by now.
+    for _ in 0..2 {
+        let (answer, _) = embedder.failing(fault, 1, &keep("k", "t"));
+        assert_eq!(state(&answer), "service-failed", "{answer}");
+        write(&source, "changed again\n");
+    }
+    let kept = embedder.answer(&keep("k", "t"));
+    assert_eq!(
+        content(&world, &field(&kept, "commit"), "source"),
+        "changed"
+    );
 }
 
 pub(crate) fn no_git() {
