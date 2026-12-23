@@ -209,7 +209,7 @@ pub trait GitPort: Send + Sync {
     /// The latest Git activity observed in the tree itself, in Unix seconds, or `None` when the
     /// adapter cannot tell. A sweep counts idle time from the later of this and the record's own
     /// activity. The default observes nothing.
-    fn last_activity(&self, _worktree: &Path) -> Option<i64> {
+    fn last_activity(&self, _repository: &Path, _worktree: &Path) -> Option<i64> {
         None
     }
     /// Copy the dependency artifacts of a built checkout into the `target/` of the new tree
@@ -217,7 +217,12 @@ pub trait GitPort: Send + Sync {
     /// repository, the primary one first; the adapter picks the one built last that the rustc
     /// the new tree runs built and in which no Cargo is building, reads it without changing
     /// it, and writes only below `worktree`'s `target/`. The default copies nothing.
-    fn seed_target(&self, _candidates: &[PathBuf], _worktree: &Path) -> TargetSeed {
+    fn seed_target(
+        &self,
+        _repository: &Path,
+        _candidates: &[PathBuf],
+        _worktree: &Path,
+    ) -> TargetSeed {
         TargetSeed::skipped(
             SeedSkip::Unsupported,
             "this Git adapter cannot seed a Cargo target",
@@ -1005,6 +1010,42 @@ where
         }
     }
 
+    /// Where Git is asked for the repository `path` lies in: for a path in a managed tree, the
+    /// repository its record names, so that Git never looks for one in the tree; else `path`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a path in another repository inside a managed tree: only that repository's own
+    /// settings could answer for it.
+    pub fn repository_at(&self, path: &Path) -> Result<PathBuf, Refusal> {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return Ok(path.to_path_buf());
+        };
+        let mut nested: Option<&Path> = None;
+        for directory in canonical.ancestors() {
+            if let Some(record) = self.registry.find_by_path(directory)?
+                && !matches!(record.lifecycle, Lifecycle::Removed | Lifecycle::Failed)
+            {
+                return match nested {
+                    None => Ok(record.repository_root),
+                    Some(nested) => Err(Refusal::new(
+                        "repository-inside-managed-tree",
+                        format!(
+                            "{} is a repository inside the managed tree {}; Git does not run with \
+                             its settings",
+                            nested.display(),
+                            directory.display()
+                        ),
+                    )),
+                };
+            }
+            if nested.is_none() && !path_absent(&directory.join(".git"))? {
+                nested = Some(directory);
+            }
+        }
+        Ok(path.to_path_buf())
+    }
+
     /// Access the registry port for status-oriented integrations.
     pub fn registry(&self) -> &R {
         &self.registry
@@ -1173,9 +1214,10 @@ where
         }
         let snapshot = self.exact_worktree_snapshot(&plan.repository_root, &plan.path)?;
         let seed = if options.seed_target {
+            let candidates = self.seed_candidates(plan)?;
             let seed = self
                 .git
-                .seed_target(&self.seed_candidates(plan)?, &plan.path);
+                .seed_target(&plan.repository_root, &candidates, &plan.path);
             self.registry.record_seed(plan.id.as_str(), &seed)?;
             Some(seed)
         } else {
@@ -1360,7 +1402,7 @@ where
             }
             let activity = self
                 .git
-                .last_activity(&record.path)
+                .last_activity(&record.repository_root, &record.path)
                 .map_or(record.last_seen_at, |seen| seen.max(record.last_seen_at));
             let idle_seconds = now.saturating_sub(activity);
             if idle_seconds < options.discard_after_seconds {
@@ -3713,7 +3755,12 @@ mod tests {
         }
 
         /// Copies nothing and names the candidates it was given, in order, as the reason.
-        fn seed_target(&self, candidates: &[PathBuf], _worktree: &Path) -> TargetSeed {
+        fn seed_target(
+            &self,
+            _repository: &Path,
+            candidates: &[PathBuf],
+            _worktree: &Path,
+        ) -> TargetSeed {
             self.observations.lock().unwrap().push("seed");
             TargetSeed::skipped(
                 SeedSkip::NoBuiltCheckout,

@@ -1,6 +1,7 @@
 //! Non-following, bounded filesystem and Git observations.
 
 use crate::ProcessGit;
+use crate::tree::ManagedTree;
 use b10x_worktree::{GitPort, InspectionPort};
 use b10x_worktree_domain::{InspectionDetails, Refusal, StorageEntry, StorageObservation};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,18 +18,12 @@ impl InspectionPort for ProcessGit {
         max_entries: u64,
     ) -> Result<InspectionDetails, Refusal> {
         let snapshot = self.worktree_snapshot(repository, worktree)?;
-        let source = Self::output(
-            worktree,
-            [
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignored=matching",
-            ],
-        )?;
-        let branch = Self::output(worktree, ["branch", "--show-current"])?
+        let tree = ManagedTree::prove(repository, worktree)?;
+        let source =
+            String::from_utf8(tree.status(&["--untracked-files=all", "--ignored=matching"])?)
+                .map_err(|error| Refusal::new("git-output-not-utf8", error.to_string()))?;
+        let branch = tree
+            .output(["branch", "--show-current"])?
             .trim_end()
             .to_owned();
         let storage = measure(worktree, max_entries)?;

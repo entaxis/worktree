@@ -472,6 +472,11 @@ fn manager() -> Result<Manager> {
     )
 }
 
+/// The repository `--repo` means, found without Git where the path lies in a managed tree.
+fn repository_at(path: &Path) -> Result<PathBuf> {
+    manager()?.repository_at(path).map_err(anyhow::Error::new)
+}
+
 /// Archives live beside the registry, under `<state home>/worktree/archives`.
 fn archive_root() -> Result<PathBuf> {
     Ok(state_home()
@@ -619,7 +624,7 @@ fn sweep(args: &SweepArgs, json: bool) -> Result<()> {
         config.profiles.iter().collect::<Vec<_>>()
     } else {
         let repository = ProcessGit::default()
-            .repository_snapshot(&args.repo)
+            .repository_snapshot(&repository_at(&args.repo)?)
             .map_err(anyhow::Error::new)?;
         vec![resolve_policy(&config, &repository.root).map_err(anyhow::Error::new)?]
     };
@@ -736,7 +741,7 @@ fn cache_lines(cache: &b10x_worktree_domain::CacheDiscard) -> String {
 fn inspect(args: &InspectArgs, json: bool) -> Result<()> {
     let service = manager()?;
     let repository = ProcessGit::default()
-        .repository_snapshot(&args.repo)
+        .repository_snapshot(&repository_at(&args.repo)?)
         .map_err(anyhow::Error::new)?;
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
@@ -846,7 +851,7 @@ fn activate(args: &ActivateArgs, json: bool) -> Result<()> {
 fn create(args: &CreateArgs, json: bool) -> Result<()> {
     let service = manager()?;
     let repository = ProcessGit::default()
-        .repository_snapshot(&args.repo)
+        .repository_snapshot(&repository_at(&args.repo)?)
         .map_err(anyhow::Error::new)?;
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
@@ -963,7 +968,7 @@ fn gc(args: &GcArgs, json: bool) -> Result<()> {
         return Err(anyhow!("gc --apply requires at least one reviewed --id"));
     }
     let repository = ProcessGit::default()
-        .repository_snapshot(&args.repo)
+        .repository_snapshot(&repository_at(&args.repo)?)
         .map_err(anyhow::Error::new)?;
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
@@ -1039,7 +1044,7 @@ fn prune_archives(args: &PruneArchivesArgs, json: bool) -> Result<()> {
         )));
     }
     let repository = ProcessGit::default()
-        .repository_snapshot(&args.repo)
+        .repository_snapshot(&repository_at(&args.repo)?)
         .map_err(anyhow::Error::new)?;
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
@@ -1188,7 +1193,7 @@ fn reconcile(args: &ReconcileArgs, json: bool) -> Result<()> {
         ));
     }
     let repository = ProcessGit::default()
-        .repository_snapshot(&args.repo)
+        .repository_snapshot(&repository_at(&args.repo)?)
         .map_err(anyhow::Error::new)?;
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
@@ -1326,7 +1331,7 @@ fn repo(command: &RepoCommand, json: bool) -> Result<()> {
             let manager = manager()?;
             let records = manager.registry().list().map_err(anyhow::Error::new)?;
             let discovered = ProcessGit::default()
-                .list_worktrees(repo)
+                .list_worktrees(&repository_at(repo)?)
                 .map_err(anyhow::Error::new)?;
             let items = discovered
                 .into_iter()
@@ -1370,7 +1375,7 @@ fn repo(command: &RepoCommand, json: bool) -> Result<()> {
             owner,
         } => {
             let repository = ProcessGit::default()
-                .repository_snapshot(repo)
+                .repository_snapshot(&repository_at(repo)?)
                 .map_err(anyhow::Error::new)?;
             let config = load_config(&config_path().map_err(anyhow::Error::new)?)
                 .map_err(anyhow::Error::new)?;
@@ -1657,6 +1662,7 @@ One tree reference works in `finish`, `discard-cache`, `archive`, `gc --id` and 
 - Reclaim archive space only with `worktree prune-archives --repo <primary> --dry-run` (add `--scope profile` for every archive). It lists each archive directory with its bytes and verdict; only `Removable` (the tree is gone, no `dirty.patch`, nothing the manifest does not name, HEAD and every unique commit are ancestors of a freshly advertised ref, where a rebased copy does not count, and every nested image is a repository one of its own remotes holds whole: each ref and HEAD under a freshly advertised ref, no other object, working files exactly HEAD's) may be deleted, with `worktree prune-archives --repo <primary> --apply --id <reviewed-directory>`. Every other verdict (`CommitsNotOnRemote`, `UncommittedState`, `NestedRepositories`, `TreeStillPresent`, `RemoteProofUnavailable`, `UnrecordedContent`, `InvalidManifest`) is kept, and no flag overrides it; `NestedRepositories` names the image and what no remote holds of it (a commit, a stash, an uncommitted or untracked file, a hook, no remote at all, or a remote that could not be asked without account credentials: a nested remote is asked without your Git configuration, credential helpers, `.netrc` or ssh keys); deleting such an archive by hand loses the only copy of its work and is the operator's decision, never an agent's. Loose files in the archive root are listed as skipped and never deleted.
 - An archive refused as `UncommittedState` only because its `dirty.patch` holds build output (cargo's, or a Flutter app's `build/` and `.dart_tool/` beside a `pubspec.yaml`, in archives written before `archive` left that output out) or ignored output (an untracked file both HEAD's `.gitignore` files and the archived tree's ignore; `info/exclude` and `core.excludesFile` are never read, and what `.worktreekeep` keeps stays) shrinks with `worktree prune-archives --strip-build-output --repo <primary> --dry-run`, which writes nothing below the archive root and lists the bytes and sections it would strip and the prune verdict afterwards; then `worktree prune-archives --strip-build-output --repo <primary> --apply --id <reviewed-directory>` rewrites only `Strippable` ones (it keeps tracked changes, undecodable paths and nested images, verifies the new patch over HEAD, and never deletes an archive). Removal stays `prune-archives --apply --id` under its own rule.
 - `worktree-hidden-state` (assume-unchanged or skip-worktree entries, staged content only the index holds, a nested `.git` no archive images) and `worktree-local-refs` (refs under `refs/worktree/`, `refs/bisect/`, `refs/rewritten/`) retain a tree whether or not it is archived, because Git status does not show that state and removal would destroy it. Resolve the named state yourself; never clear it just to make GC pass.
+- `worktree-git-file-mismatch` names a tree whose `.git` is not the file `git worktree add` made for it, so no Git command was run there. Find out what replaced it before anything else; `git worktree repair <tree>`, run in the repository, writes the file again.
 - Run `worktree doctor --check` for prerequisites and configuration. It exits non-zero and names each failure, including `no active profile` when no workspace profile is activated.
 - Only after a human explicitly decides an existing linked tree should become manager-owned, run `worktree repo adopt --repo <primary> --path <linked-tree> --id <stable-id> --purpose <purpose>`. Then review `reconcile --dry-run` and use exact-id apply only if migration is intended.
 

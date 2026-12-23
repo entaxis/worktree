@@ -29,6 +29,16 @@ independent policy: every decision must come from the public façade.
   fed through `--stdin` carry no option lines (`--not` included; Git before 2.42 refuses them),
   so an exclusion there is `^<rev>`. `crates/worktree-cli/tests/old_git.rs` runs `archive`
   through such a Git.
+- Git runs with the settings of the repository the record names, never with those a tree or a
+  repository inside it names. Every Git call in a managed tree goes through `ManagedTree`
+  (`crates/worktree-git/src/tree.rs`): it proves without Git that the tree's `.git` is the file
+  `git worktree add` made (a regular file naming an administrative directory of that repository
+  which names the tree back), refuses any other as `worktree-git-file-mismatch`, and hands Git the
+  proven directory as `GIT_DIR`. No Git call of the tool looks for its repository in a tree.
+  A `status` or `diff-files` there passes `--ignore-submodules=dirty`, since Git otherwise runs
+  inside each populated submodule; the tool answers for a submodule itself, with settings of its
+  own. `git worktree remove` runs a `status` of its own in the tree, so it gets no hook and no
+  file system monitor; filters stay, since they decide which files count as changed.
 - Never remove a worktree with `--force`.
 - Every removal requires an exact linked-worktree member whose HEAD remains stable across the final
   proof and intent observations, no tracked, untracked, or ignored state, no live lease or Git

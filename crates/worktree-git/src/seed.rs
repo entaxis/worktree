@@ -14,8 +14,8 @@
 //! the new tree's `target/`, which this module creates itself and removes again only when its
 //! own copy failed.
 
-use crate::ProcessGit;
 use crate::cache::{full_cargo_profile, signed_tag};
+use crate::tree::ManagedTree;
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CARGO_PROFILE_DEPS, CARGO_PROFILE_LOCKS, CARGO_PROFILE_MARKER,
     CARGO_RUSTC_INFO, CARGO_SEED_PROFILE, CARGO_SEED_TARGET, CARGO_UNIT_BUILD, SeedMembers,
@@ -38,14 +38,15 @@ const DEP_INFO_EXTENSION: &str = "d";
 type Skip = (SeedSkip, String);
 
 /// Copy the dependency artifacts of the newest built checkout among `candidates` into the
-/// `target/` of the new tree `worktree`, or say in one line why nothing was copied.
+/// `target/` of the new tree `tree`, or say in one line why nothing was copied.
 ///
 /// A candidate is built when its `target/` is a real directory with a valid `CACHEDIR.TAG` and a
 /// `debug` profile only Cargo leaves ([`full_cargo_profile`]). The built candidates are tried
 /// newest first ([`built_at`], [`seed_order`]); the first whose `.rustc_info.json` names the
 /// rustc the new tree runs, whose profile locks are free and which holds a dependency unit is
 /// copied. When none passes, the line names what the newest one failed.
-pub(crate) fn seed_target(candidates: &[PathBuf], worktree: &Path) -> TargetSeed {
+pub(crate) fn seed_target(candidates: &[PathBuf], tree: &ManagedTree) -> TargetSeed {
+    let worktree = tree.path();
     let destination = worktree.join(CARGO_SEED_TARGET);
     match std::fs::symlink_metadata(&destination) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -86,7 +87,7 @@ pub(crate) fn seed_target(candidates: &[PathBuf], worktree: &Path) -> TargetSeed
             );
         }
     };
-    if !target_ignored(worktree) {
+    if !target_ignored(tree) {
         return TargetSeed::skipped(
             SeedSkip::TargetNotIgnored,
             format!("Git does not ignore {CARGO_SEED_TARGET}/ in the new tree"),
@@ -158,17 +159,10 @@ fn rustc_verbose_version(worktree: &Path) -> Result<String, String> {
 
 /// Whether Git ignores `target/` in the new tree. A seed in a directory Git does not ignore
 /// would leave the new tree with untracked files.
-fn target_ignored(worktree: &Path) -> bool {
-    ProcessGit::status(
-        worktree,
-        [
-            OsStr::new("check-ignore"),
-            OsStr::new("--quiet"),
-            OsStr::new("--"),
-            OsStr::new(&format!("{CARGO_SEED_TARGET}/")),
-        ],
-    )
-    .is_ok()
+fn target_ignored(tree: &ManagedTree) -> bool {
+    let target = format!("{CARGO_SEED_TARGET}/");
+    tree.output_bytes(["check-ignore", "--quiet", "--", target.as_str()])
+        .is_ok()
 }
 
 /// The first line of the `rustc -vV` output `text` holds, as `rustc 1.99.1 (…)`.

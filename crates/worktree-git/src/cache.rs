@@ -16,7 +16,7 @@
 //! consulted again immediately before each one. `archive` reads the keep file through
 //! [`KeepSnapshot`]: a kept path is never build layout.
 
-use crate::ProcessGit;
+use crate::tree::ManagedTree;
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CACHEDIR_TAG_SIGNATURE, CARGO_MANIFEST, CARGO_PROFILE_DEPS,
     CARGO_PROFILE_MARKER, CARGO_TARGET_METADATA, CARGO_TARGET_TMP, CARGO_UNIT_BUILD,
@@ -96,8 +96,8 @@ pub(crate) struct KeepSnapshot {
 
 impl KeepSnapshot {
     /// Read the keep files and what they keep. Only a failing Git refuses.
-    pub(crate) fn read(worktree: &Path) -> Result<Self, Refusal> {
-        Ok(match keep_files(worktree, None) {
+    pub(crate) fn read(tree: &ManagedTree) -> Result<Self, Refusal> {
+        Ok(match keep_files(tree.path(), None) {
             Err(invalid) => Self {
                 contents: KeepFiles::new(),
                 invalid: Some(invalid),
@@ -105,7 +105,7 @@ impl KeepSnapshot {
             },
             Ok(contents) if contents.is_empty() => Self::none(),
             Ok(contents) => Self {
-                kept: kept_paths(worktree, None, &contents)?,
+                kept: kept_paths(tree, None, &contents)?,
                 contents,
                 invalid: None,
             },
@@ -289,8 +289,9 @@ struct Guard {
 impl Guard {
     /// Read the tree's keep file, root device and mount points. A keep file that is not a
     /// readable regular file refuses as `keep-file-invalid`.
-    fn read(worktree: &Path) -> Result<Self, Refusal> {
-        let keep = KeepSnapshot::read(worktree)?;
+    fn read(tree: &ManagedTree) -> Result<Self, Refusal> {
+        let worktree = tree.path();
+        let keep = KeepSnapshot::read(tree)?;
         if let Some(invalid) = &keep.invalid {
             return Err(invalid.clone());
         }
@@ -409,14 +410,15 @@ impl Guard {
     /// keep file read again, scoped to the path), a mount point or holds one (`mountinfo` read
     /// again), a repository, on another device or unreadable, or, as a directory, holds any of
     /// those. A keep file that became invalid keeps everything.
-    fn protected_now(&self, worktree: &Path, relative: &Path) -> Result<bool, Refusal> {
+    fn protected_now(&self, tree: &ManagedTree, relative: &Path) -> Result<bool, Refusal> {
+        let worktree = tree.path();
         if self.kept(relative) {
             return Ok(true);
         }
         match keep_files(worktree, Some(relative)) {
             Err(_) => return Ok(true),
             Ok(files) if !files.is_empty() => {
-                if !kept_paths(worktree, Some(relative), &files)?.is_empty() {
+                if !kept_paths(tree, Some(relative), &files)?.is_empty() {
                     return Ok(true);
                 }
             }
@@ -646,7 +648,7 @@ fn keep_file(path: &Path, named: &Path) -> Result<Option<Vec<u8>>, Refusal> {
 /// so a listed directory with nothing listed below it is one a pattern names, and one with
 /// something listed below it is such a parent, which is not kept.
 fn kept_paths(
-    worktree: &Path,
+    tree: &ManagedTree,
     scope: Option<&Path>,
     files: &KeepFiles,
 ) -> Result<BTreeSet<PathBuf>, Refusal> {
@@ -664,12 +666,13 @@ fn kept_paths(
             literal.push(scope);
             args.push(literal);
         }
-        ProcessGit::output_bytes(worktree, args)?
+        tree.output_bytes(args)?
             .split(|byte| *byte == 0)
             .filter(|field| !field.is_empty())
             .map(|field| crate::path_from_git_bytes(field.strip_suffix(b"/").unwrap_or(field)))
             .collect()
     };
+    let worktree = tree.path();
     let mut kept = listing(false)?;
     let listed = listing(true)?;
     for directory in &listed {
@@ -792,18 +795,18 @@ fn repository(path: &Path) -> bool {
         }
 }
 
-pub(crate) fn discard(worktree: &Path, apply: bool) -> Result<CacheClassification, Refusal> {
-    let guard = Guard::read(worktree)?;
-    let plan = classify_tree(worktree, &guard)?;
-    finish_discard(worktree, plan, &guard, apply)
+pub(crate) fn discard(tree: &ManagedTree, apply: bool) -> Result<CacheClassification, Refusal> {
+    let guard = Guard::read(tree)?;
+    let plan = classify_tree(tree, &guard)?;
+    finish_discard(tree, plan, &guard, apply)
 }
 
 /// The cargo targets `discard-cache` recognises among the tree's ignored entries, relative to the
 /// tree root, in path order: each holds at least one profile and is tagged or counts as tagged.
 /// Archives leave the build layout below them out ([`b10x_worktree_domain::is_build_layout`]).
 /// The keep file plays no part: archiving never deletes anything.
-pub(crate) fn cargo_targets(worktree: &Path) -> Result<Vec<PathBuf>, Refusal> {
-    let mut targets = classify_tree(worktree, &Guard::structural())?.targets;
+pub(crate) fn cargo_targets(tree: &ManagedTree) -> Result<Vec<PathBuf>, Refusal> {
+    let mut targets = classify_tree(tree, &Guard::structural())?.targets;
     targets.sort();
     targets.dedup();
     Ok(targets)
@@ -847,22 +850,22 @@ pub(crate) fn signed_tag(directory: &Path) -> bool {
 }
 
 /// Classify every ignored entry of the tree.
-fn classify_tree(worktree: &Path, guard: &Guard) -> Result<Plan, Refusal> {
-    let status = ProcessGit::output_bytes(
-        worktree,
-        [
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignored=matching",
-        ],
-    )?;
+fn classify_tree(tree: &ManagedTree, guard: &Guard) -> Result<Plan, Refusal> {
+    // Only ignored entries count here, and a submodule is none.
+    let status = tree.output_bytes([
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=dirty",
+    ])?;
     let mut walk = Walk {
-        worktree,
+        tree,
+        worktree: tree.path(),
         guard,
-        tracked: tracked_paths(worktree)?,
+        tracked: tracked_paths(tree)?,
         committed: None,
     };
     let mut plan = Plan::default();
@@ -877,11 +880,12 @@ fn classify_tree(worktree: &Path, guard: &Guard) -> Result<Plan, Refusal> {
 
 /// Report the classified entries and, with `apply`, delete the disposable ones.
 fn finish_discard(
-    worktree: &Path,
+    tree: &ManagedTree,
     plan: Plan,
     guard: &Guard,
     apply: bool,
 ) -> Result<CacheClassification, Refusal> {
+    let worktree = tree.path();
     // A path that is not UTF-8 cannot be reported, so nothing is deleted that the report could
     // not name.
     if let Some((relative, _)) = plan
@@ -906,7 +910,7 @@ fn finish_discard(
     for (relative, kind) in plan.discarded {
         // Re-observed immediately before deletion, whatever the kind: a kept path or a
         // repository that appeared at or below the entry since it was classified keeps it.
-        if guard.protected_now(worktree, &relative)? {
+        if guard.protected_now(tree, &relative)? {
             retained.push(relative);
             continue;
         }
@@ -972,8 +976,8 @@ fn ignored_entries(status: &[u8]) -> Result<Vec<(PathBuf, bool)>, Refusal> {
 }
 
 /// Every path the tree's index tracks.
-pub(crate) fn tracked_paths(worktree: &Path) -> Result<BTreeSet<PathBuf>, Refusal> {
-    ProcessGit::output_bytes(worktree, ["ls-files", "-z"])?
+pub(crate) fn tracked_paths(tree: &ManagedTree) -> Result<BTreeSet<PathBuf>, Refusal> {
+    tree.output_bytes(["ls-files", "-z"])?
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
         .map(crate::path_from_git_bytes)
@@ -982,6 +986,7 @@ pub(crate) fn tracked_paths(worktree: &Path) -> Result<BTreeSet<PathBuf>, Refusa
 
 /// One classification of a tree's ignored entries.
 struct Walk<'a> {
+    tree: &'a ManagedTree,
     worktree: &'a Path,
     guard: &'a Guard,
     /// The index's paths.
@@ -1297,7 +1302,7 @@ impl Walk<'_> {
             Some(paths) => paths,
             None => self
                 .committed
-                .insert(head_or_index_paths(self.worktree, "HEAD")?),
+                .insert(head_or_index_paths(self.tree, "HEAD")?),
         };
         let (worktree, tracked) = (self.worktree, &self.tracked);
         Ok(flutter_output_kind(directory, |directory, manifest| {
@@ -1324,14 +1329,12 @@ pub(crate) fn git_directory(directory: &Path) -> bool {
 /// Every path HEAD's tree (`head`) or the tree's index tracks, as raw bytes: such a file is
 /// never build layout, and a directory holding one is no Flutter output.
 pub(crate) fn head_or_index_paths(
-    worktree: &Path,
+    tree: &ManagedTree,
     head: &str,
 ) -> Result<BTreeSet<Vec<u8>>, Refusal> {
-    let indexed = ProcessGit::output_bytes(worktree, ["ls-files", "-z"])?;
-    let committed = ProcessGit::output_bytes(
-        worktree,
-        ["ls-tree", "-r", "-z", "--name-only", "--full-tree", head],
-    )?;
+    let indexed = tree.output_bytes(["ls-files", "-z"])?;
+    let committed =
+        tree.output_bytes(["ls-tree", "-r", "-z", "--name-only", "--full-tree", head])?;
     Ok(indexed
         .split(|byte| *byte == 0)
         .chain(committed.split(|byte| *byte == 0))
@@ -1547,17 +1550,15 @@ fn file_allocation(metadata: &std::fs::Metadata) -> u64 {
 /// The latest change to the tree's own Git index, HEAD or HEAD log, in Unix seconds.
 ///
 /// `git status`, staging, commits and checkouts touch these; a build does not.
-pub(crate) fn last_activity(worktree: &Path) -> Option<i64> {
-    let gitfile = std::fs::read_to_string(worktree.join(".git")).ok()?;
-    let admin = PathBuf::from(gitfile.strip_prefix("gitdir:")?.trim());
-    let admin = if admin.is_absolute() {
-        admin
-    } else {
-        worktree.join(admin)
-    };
+pub(crate) fn last_activity(tree: &ManagedTree) -> Option<i64> {
     ["index", "HEAD", "logs/HEAD"]
         .iter()
-        .filter_map(|name| std::fs::metadata(admin.join(name)).ok()?.modified().ok())
+        .filter_map(|name| {
+            std::fs::metadata(tree.git_dir().join(name))
+                .ok()?
+                .modified()
+                .ok()
+        })
         .filter_map(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
         .max()
@@ -1771,7 +1772,7 @@ mod tests {
         for (index, kind) in KINDS.into_iter().enumerate() {
             for shape in ["file", "directory", "symlink"] {
                 let root = tempfile::tempdir().unwrap();
-                let guard = Guard::read(root.path()).unwrap();
+                let guard = Guard::read(&ManagedTree::of_repository(root.path())).unwrap();
                 let relative = PathBuf::from(format!("cache-{index}"));
                 let nested = root.path().join(&relative).join("deep/fixture");
                 std::fs::create_dir_all(&nested).unwrap();
@@ -1787,7 +1788,9 @@ mod tests {
                     ..Plan::default()
                 };
 
-                let result = finish_discard(root.path(), plan, &guard, true).unwrap();
+                let result =
+                    finish_discard(&ManagedTree::of_repository(root.path()), plan, &guard, true)
+                        .unwrap();
                 assert!(result.discarded.is_empty(), "{kind:?} with a {shape} .git");
                 assert_eq!(result.retained_ignored, [relative]);
                 assert!(
@@ -1913,7 +1916,7 @@ mod tests {
     #[test]
     fn a_file_in_target_tmp_is_discarded_as_target_tmp() {
         let root = tempfile::tempdir().unwrap();
-        let guard = Guard::read(root.path()).unwrap();
+        let guard = Guard::read(&ManagedTree::of_repository(root.path())).unwrap();
         let relative = PathBuf::from("target/tmp/output.log");
         std::fs::create_dir_all(root.path().join("target/tmp")).unwrap();
         std::fs::write(root.path().join(&relative), "scratch\n").unwrap();
@@ -1922,7 +1925,8 @@ mod tests {
             ..Plan::default()
         };
 
-        let result = finish_discard(root.path(), plan, &guard, true).unwrap();
+        let result =
+            finish_discard(&ManagedTree::of_repository(root.path()), plan, &guard, true).unwrap();
         assert_eq!(result.discarded.len(), 1);
         assert_eq!(result.discarded[0].path, relative);
         assert_eq!(result.retained_ignored, [] as [PathBuf; 0]);
@@ -1941,7 +1945,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("output/evidence")).unwrap();
         std::fs::write(root.path().join("output/evidence/run.json"), "{}\n").unwrap();
         std::fs::write(root.path().join("app.log"), "log\n").unwrap();
-        let guard = Guard::read(root.path()).unwrap();
+        let guard = Guard::read(&ManagedTree::of_repository(root.path())).unwrap();
         assert!(guard.keep.kept.is_empty());
         let plan = Plan {
             discarded: vec![
@@ -1953,7 +1957,8 @@ mod tests {
         };
         std::fs::write(root.path().join(KEEP_FILE), "records/\noutput/evidence/\n").unwrap();
 
-        let result = finish_discard(root.path(), plan, &guard, true).unwrap();
+        let result =
+            finish_discard(&ManagedTree::of_repository(root.path()), plan, &guard, true).unwrap();
         assert_eq!(
             result
                 .discarded
@@ -1981,7 +1986,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("records")).unwrap();
         std::fs::write(root.path().join("records/notes.md"), "a record\n").unwrap();
         std::fs::write(root.path().join("app.log"), "log\n").unwrap();
-        let guard = Guard::read(root.path()).unwrap();
+        let guard = Guard::read(&ManagedTree::of_repository(root.path())).unwrap();
         assert!(guard.kept(Path::new("records/notes.md")));
         let plan = Plan {
             discarded: vec![(PathBuf::from("app.log"), CacheKind::IgnoredOutput)],
@@ -1990,7 +1995,8 @@ mod tests {
         std::fs::remove_file(root.path().join(KEEP_FILE)).unwrap();
         std::os::unix::fs::symlink("elsewhere", root.path().join(KEEP_FILE)).unwrap();
 
-        let result = finish_discard(root.path(), plan, &guard, true).unwrap();
+        let result =
+            finish_discard(&ManagedTree::of_repository(root.path()), plan, &guard, true).unwrap();
         assert_eq!(result.discarded, []);
         assert_eq!(result.retained_ignored, [PathBuf::from("app.log")]);
         assert!(root.path().join("app.log").is_file());
@@ -2074,9 +2080,9 @@ mod tests {
         std::fs::write(root.path().join(KEEP_FILE), "only/mounts/\n").unwrap();
 
         let files = keep_files(root.path(), None).unwrap();
-        let kept = kept_paths(root.path(), None, &files).unwrap();
+        let kept = kept_paths(&ManagedTree::of_repository(root.path()), None, &files).unwrap();
         assert_eq!(kept, BTreeSet::from([PathBuf::from("only/mounts")]));
-        let keep = KeepSnapshot::read(root.path()).unwrap();
+        let keep = KeepSnapshot::read(&ManagedTree::of_repository(root.path())).unwrap();
         assert!(keep.keeps(Path::new("only/mounts/data")));
         assert!(!keep.keeps(Path::new("only")));
         assert!(keep.holds_kept(Path::new("only")));
@@ -2125,7 +2131,7 @@ mod tests {
         )
         .unwrap();
 
-        let keep = KeepSnapshot::read(tree).unwrap();
+        let keep = KeepSnapshot::read(&ManagedTree::of_repository(tree)).unwrap();
         assert!(keep.keeps(Path::new("tool/cases/a")));
         assert!(keep.keeps(Path::new("tool/.worktreekeep")));
         assert!(!keep.keeps(Path::new("tool/cache/b")));

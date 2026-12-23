@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Git runs with the settings of the repository the record names. Before the first Git command in a
+  managed tree, `worktree` compares the tree's `.git` with the file `git worktree add` made, and
+  gives every Git command there the administrative directory it found. A tree whose `.git` leads
+  elsewhere, is a link or a directory, or is missing is refused by name as
+  `worktree-git-file-mismatch`, by `discard-cache`, `archive`, `finish`, `gc`, `sweep`, `inspect`
+  and `reconcile`. The repository's own filters and hooks stay in force, but the Git call that
+  removes a tree runs no hook and no file system monitor.
+- A submodule's settings are not used either: whether a populated submodule holds a change is
+  answered with settings of the tool's own. A change inside one now counts whatever
+  `submodule.<name>.ignore` says, and one that cannot be read counts as changed.
+- `--repo` with a path inside a managed tree means the repository its record names. A path in another
+  repository inside a managed tree is refused as `repository-inside-managed-tree`.
+- `GitPort::last_activity` and `GitPort::seed_target` take the repository of the record as their first
+  argument, for an embedder with a port of its own.
 - `worktree create` in a repository with no commit names the missing commit and the command
   that makes one (`repository-without-commit`). It gave Git's own `ambiguous argument 'HEAD'`.
 - Removed `b10x.docs.yaml` and `changes/`, which nothing read.

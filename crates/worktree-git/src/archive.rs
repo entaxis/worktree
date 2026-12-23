@@ -9,6 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
+use crate::tree::ManagedTree;
 use crate::{Access, AdvertisedTips, ProcessGit, SharedAdvertisements, cache};
 use b10x_worktree::GitPort as _;
 use b10x_worktree_domain::{
@@ -60,7 +61,16 @@ struct Scratch {
 
 impl Scratch {
     fn new(repository: &Path, parent: &Path) -> Result<Self, Refusal> {
-        let source = ProcessGit::absolute_git_path(repository, "--git-common-dir")?.join("objects");
+        let common = ProcessGit::absolute_git_path(repository, "--git-common-dir")?;
+        Self::over_objects(common.join("objects"), parent)
+    }
+
+    /// Over the objects of the repository a proven tree belongs to.
+    fn of_tree(tree: &ManagedTree, parent: &Path) -> Result<Self, Refusal> {
+        Self::over_objects(tree.common_dir().join("objects"), parent)
+    }
+
+    fn over_objects(source: PathBuf, parent: &Path) -> Result<Self, Refusal> {
         let dir = tempfile::Builder::new()
             .prefix(".worktree-scratch-")
             .tempdir_in(parent)
@@ -83,12 +93,20 @@ impl Scratch {
         self.dir.path().join(format!("{name}-{next}"))
     }
 
-    /// A Git command in `cwd` whose new objects land in scratch and whose index is `index`.
-    fn git(&self, cwd: &Path, index: Option<&Path>) -> Command {
+    /// A Git command in `repository` whose new objects land in scratch and whose index is `index`.
+    fn git(&self, repository: &Path, index: Option<&Path>) -> Command {
         let mut command = Command::new("git");
+        command.arg("-C").arg(repository);
+        self.redirect(command, index)
+    }
+
+    /// The same in a proven tree.
+    fn git_in(&self, tree: &ManagedTree, index: Option<&Path>) -> Command {
+        self.redirect(tree.git(), index)
+    }
+
+    fn redirect(&self, mut command: Command, index: Option<&Path>) -> Command {
         command
-            .arg("-C")
-            .arg(cwd)
             .env("GIT_OBJECT_DIRECTORY", &self.objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.source);
         if let Some(index) = index {
@@ -402,10 +420,9 @@ fn require_self_contained(root: &[u8], listing: &[Record]) -> Result<(), Refusal
 
 /// Refuse a nested repository at or below which HEAD or the tree's index records anything: such
 /// a path is tracked content, not untracked state an image may hold.
-fn require_untracked(worktree: &Path, head: &str, roots: &[Vec<u8>]) -> Result<(), Refusal> {
-    let committed =
-        ProcessGit::output_bytes(worktree, ["ls-tree", "-r", "-z", "--full-tree", head])?;
-    let indexed = ProcessGit::output_bytes(worktree, ["ls-files", "-z", "--stage"])?;
+fn require_untracked(tree: &ManagedTree, head: &str, roots: &[Vec<u8>]) -> Result<(), Refusal> {
+    let committed = tree.output_bytes(["ls-tree", "-r", "-z", "--full-tree", head])?;
+    let indexed = tree.output_bytes(["ls-files", "-z", "--stage"])?;
     for (source, listing) in [("HEAD", committed), ("the index", indexed)] {
         for entry in listing
             .split(|byte| *byte == 0)
@@ -604,7 +621,7 @@ fn read_image(image: &Path) -> Result<Vec<Record>, String> {
 
 /// Image every nested repository root, in path-byte order, into `staging`.
 fn write_images(
-    worktree: &Path,
+    tree: &ManagedTree,
     head: &str,
     roots: &[Vec<u8>],
     staging: &Path,
@@ -612,7 +629,8 @@ fn write_images(
     if roots.is_empty() {
         return Ok(Vec::new());
     }
-    require_untracked(worktree, head, roots)?;
+    require_untracked(tree, head, roots)?;
+    let worktree = tree.path();
     let mut images = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
         let path = String::from_utf8(root.clone()).map_err(|_| {
@@ -879,7 +897,8 @@ fn read_manifest(
 /// The nested repository roots, relative to `worktree`, whose images in `archive` still match
 /// the tree: every image has its recorded digest, and the roots on disk are exactly those imaged,
 /// each with its recorded fingerprint. Anything else refuses.
-pub(crate) fn covered_roots(worktree: &Path, archive: &Path) -> Result<Vec<PathBuf>, Refusal> {
+pub(crate) fn covered_roots(tree: &ManagedTree, archive: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    let worktree = tree.path();
     let (manifest, _) = parse_manifest(archive)?;
     if manifest.path != worktree {
         return Err(Refusal::new(
@@ -892,8 +911,8 @@ pub(crate) fn covered_roots(worktree: &Path, archive: &Path) -> Result<Vec<PathB
             ),
         ));
     }
-    let scratch = Scratch::new(worktree, archive.parent().unwrap_or(archive))?;
-    let (_, roots) = list_files(worktree, &scratch, None)?;
+    let scratch = Scratch::of_tree(tree, archive.parent().unwrap_or(archive))?;
+    let (_, roots) = list_files(tree, &scratch, None)?;
     require_images(&manifest, archive, worktree, &roots)?;
     Ok(manifest
         .nested_repositories
@@ -907,7 +926,7 @@ pub(crate) fn covered_roots(worktree: &Path, archive: &Path) -> Result<Vec<PathB
 /// slash), and each directory holding a `.git` directory Git does not take for a repository
 /// ([`unlisted_roots`]). No file at or below a root is listed, and no root below another root.
 fn list_files(
-    worktree: &Path,
+    tree: &ManagedTree,
     scratch: &Scratch,
     index: Option<&Path>,
 ) -> Result<(Vec<Vec<u8>>, NestedRoots), Refusal> {
@@ -917,7 +936,7 @@ fn list_files(
     let index = index.unwrap_or(&empty);
     let listing = run(
         scratch
-            .git(worktree, Some(index))
+            .git_in(tree, Some(index))
             .args(["ls-files", "-z", "--others"]),
         None,
     )?;
@@ -938,7 +957,7 @@ fn list_files(
             None => paths.push(path.to_vec()),
         }
     }
-    let unlisted = unlisted_roots(worktree, &roots);
+    let unlisted = unlisted_roots(tree.path(), &roots);
     if unlisted.is_empty() {
         roots.sort();
         return Ok((paths, roots));
@@ -1014,11 +1033,12 @@ fn unlisted_roots(worktree: &Path, listed: &[Vec<u8>]) -> NestedRoots {
 
 /// Hash each file's raw bytes, without filters, as Git would store it. `write` keeps the blobs.
 fn hash_files(
-    worktree: &Path,
+    tree: &ManagedTree,
     scratch: &Scratch,
     paths: Vec<Vec<u8>>,
     write: bool,
 ) -> Result<Vec<Entry>, Refusal> {
+    let worktree = tree.path();
     let links = scratch.path("links");
     let mut modes = Vec::with_capacity(paths.len());
     let mut input = Vec::new();
@@ -1055,7 +1075,7 @@ fn hash_files(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut command = scratch.git(worktree, None);
+    let mut command = scratch.git_in(tree, None);
     command.arg("hash-object");
     if write {
         command.arg("-w");
@@ -1178,8 +1198,8 @@ impl Layout {
 /// structural rule ([`cache::archive_target`]) recognises on disk. One tracked file below a target
 /// hides the target from the first and never from the second; the tracked file itself stays
 /// archived because it is never build layout.
-fn recognised_targets(worktree: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refusal> {
-    let mut targets = cache::cargo_targets(worktree)?
+fn recognised_targets(tree: &ManagedTree, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refusal> {
+    let mut targets = cache::cargo_targets(tree)?
         .into_iter()
         .map(|target| target.into_os_string().into_vec())
         .collect::<BTreeSet<_>>();
@@ -1213,10 +1233,10 @@ fn recognised_targets(worktree: &Path, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>
     }
     candidates.retain(|candidate| !targets.contains(candidate));
     if !candidates.is_empty() {
-        let tracked = cache::tracked_paths(worktree)?;
+        let tracked = cache::tracked_paths(tree)?;
         for candidate in candidates {
             let relative = Path::new(OsStr::from_bytes(&candidate));
-            if cache::archive_target(worktree, relative, &tracked)? {
+            if cache::archive_target(tree.path(), relative, &tracked)? {
                 targets.insert(candidate);
             }
         }
@@ -1277,12 +1297,12 @@ struct Recognised<'a> {
 impl<'a> Recognised<'a> {
     /// Observe the directories `paths` may be build layout below, at `head`.
     fn observe(
-        worktree: &'a Path,
+        tree: &'a ManagedTree,
         head: &str,
         paths: &[Vec<u8>],
         only: Option<&BTreeSet<Vec<u8>>>,
     ) -> Result<Self, Refusal> {
-        let mut targets = recognised_targets(worktree, paths)?;
+        let mut targets = recognised_targets(tree, paths)?;
         if let Some(only) = only {
             targets.retain(|target| only.contains(target));
         }
@@ -1290,20 +1310,20 @@ impl<'a> Recognised<'a> {
         let tracked = if targets.is_empty() && !flutter {
             BTreeSet::new()
         } else {
-            cache::head_or_index_paths(worktree, head)?
+            cache::head_or_index_paths(tree, head)?
         };
         let indexed = if flutter {
-            cache::tracked_paths(worktree)?
+            cache::tracked_paths(tree)?
         } else {
             BTreeSet::new()
         };
         Ok(Self {
-            worktree,
+            worktree: tree.path(),
             targets,
             tracked,
             indexed,
             only: only.cloned(),
-            keep: cache::KeepSnapshot::read(worktree)?,
+            keep: cache::KeepSnapshot::read(tree)?,
         })
     }
 
@@ -1369,12 +1389,13 @@ fn git_directory_on_disk(worktree: &Path, directory: &[u8]) -> bool {
 /// Which of `paths` are build layout below a directory recognised on disk, restricted to `only`
 /// when given.
 fn observe_layout(
-    worktree: &Path,
+    tree: &ManagedTree,
     head: &str,
     paths: &[Vec<u8>],
     only: Option<&BTreeSet<Vec<u8>>>,
 ) -> Result<Layout, Refusal> {
-    let recognised = Recognised::observe(worktree, head, paths, only)?;
+    let worktree = tree.path();
+    let recognised = Recognised::observe(tree, head, paths, only)?;
     if recognised.targets.is_empty() && !names_flutter_output(paths) {
         return Ok(Layout::default());
     }
@@ -1439,20 +1460,18 @@ fn observe_layout(
 /// never by this tree. Files below a `.git` file or symbolic link stay invisible here;
 /// [`crate::hidden`] refuses removal for them.
 fn capture(
-    worktree: &Path,
+    tree: &ManagedTree,
     scratch: &Scratch,
     write: bool,
     leave_out: LeaveOut<'_>,
 ) -> Result<(String, Vec<Entry>, NestedRoots, Layout), Refusal> {
-    let (mut paths, roots) = list_files(worktree, scratch, None)?;
+    let (mut paths, roots) = list_files(tree, scratch, None)?;
     let layout = match leave_out {
         LeaveOut::Nothing => Layout::default(),
-        LeaveOut::BuildLayout { head, only } => {
-            observe_layout(worktree, head, &paths, only.as_ref())?
-        }
+        LeaveOut::BuildLayout { head, only } => observe_layout(tree, head, &paths, only.as_ref())?,
     };
     paths.retain(|path| !layout.files.contains_key(path));
-    let entries = hash_files(worktree, scratch, paths, write)?;
+    let entries = hash_files(tree, scratch, paths, write)?;
     let index = scratch.path("state-index");
     let mut info = Vec::new();
     for entry in &entries {
@@ -1462,17 +1481,17 @@ fn capture(
     }
     run(
         scratch
-            .git(worktree, Some(&index))
+            .git_in(tree, Some(&index))
             .args(["update-index", "-z", "--index-info"]),
         Some(info),
     )?;
-    let mut write_tree = scratch.git(worktree, Some(&index));
+    let mut write_tree = scratch.git_in(tree, Some(&index));
     write_tree.arg("write-tree");
     if !write {
         write_tree.arg("--missing-ok");
     }
-    let tree = text(run(&mut write_tree, None)?)?.trim().to_owned();
-    Ok((tree, entries, roots, layout))
+    let written = text(run(&mut write_tree, None)?)?.trim().to_owned();
+    Ok((written, entries, roots, layout))
 }
 
 /// Refuse a bundle that Git rejects or that does not itself carry every object HEAD adds over
@@ -1611,6 +1630,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
     let record = request.record;
     let worktree = record.path.as_path();
     let repository = record.repository_root.as_path();
+    let tree = ManagedTree::prove(repository, worktree)?;
     let head = request.head;
     ProcessGit::validate_object_id(head)?;
     let parent = request.destination.parent().ok_or_else(|| {
@@ -1637,9 +1657,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
         .into_iter()
         .map(|(commit, _)| commit)
         .collect::<Vec<_>>();
-    let branch = ProcessGit::output(worktree, ["branch", "--show-current"])?
-        .trim()
-        .to_owned();
+    let branch = tree.output(["branch", "--show-current"])?.trim().to_owned();
     let bundle = if unique.is_empty() {
         None
     } else {
@@ -1654,8 +1672,8 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
     // Fingerprint every archive, even of a tree Git reports clean: status can be told not to look.
     // Build layout, cargo's or a Flutter app's, is left out: the next build recreates it.
     let (worktree_tree, patch, roots, build_output) =
-        write_patch(worktree, head, staging.path(), &scratch)?;
-    let nested_repositories = write_images(worktree, head, &roots, staging.path())?;
+        write_patch(&tree, head, staging.path(), &scratch)?;
+    let nested_repositories = write_images(&tree, head, &roots, staging.path())?;
     let mut manifest = ArchiveManifest {
         format: String::new(),
         id: record.id.clone(),
@@ -1678,7 +1696,7 @@ pub(crate) fn write(request: &ArchiveRequest<'_>) -> Result<ArchiveEvidence, Ref
     // repositories, each re-walked to its recorded fingerprint.
     let after = ProcessGit::default().worktree_snapshot(repository, worktree)?;
     let (after_tree, _, after_roots, _) =
-        capture(worktree, &scratch, false, LeaveOut::everything(head))?;
+        capture(&tree, &scratch, false, LeaveOut::everything(head))?;
     if after.head != head
         || after_tree != manifest.worktree_tree
         || !nested_state_matches(&manifest, worktree, &after_roots)?
@@ -1755,7 +1773,7 @@ fn write_bundle(
 /// when it differs from HEAD, write and verify the binary patch that recreates it over HEAD. Also
 /// return the nested repository roots the fingerprint excludes and the build layout it left out.
 fn write_patch(
-    worktree: &Path,
+    proven: &ManagedTree,
     head: &str,
     staging: &Path,
     scratch: &Scratch,
@@ -1768,14 +1786,14 @@ fn write_patch(
     ),
     Refusal,
 > {
-    let (tree, _, roots, layout) = capture(worktree, scratch, true, LeaveOut::everything(head))?;
+    let (tree, _, roots, layout) = capture(proven, scratch, true, LeaveOut::everything(head))?;
     let build_output = layout.build_output();
-    let head_tree = ProcessGit::output(worktree, ["rev-parse", &format!("{head}^{{tree}}")])?;
+    let head_tree = proven.output(["rev-parse", &format!("{head}^{{tree}}")])?;
     if head_tree.trim() == tree {
         return Ok((tree, None, roots, build_output));
     }
     let patch = run(
-        scratch.git(worktree, None).args([
+        scratch.git_in(proven, None).args([
             "diff",
             "--binary",
             "--full-index",
@@ -1794,7 +1812,7 @@ fn write_patch(
     let patch_path = staging.join(ARCHIVE_PATCH_FILE);
     std::fs::write(&patch_path, &patch)
         .map_err(|error| io_refusal("archive-write-failed", &patch_path, &error))?;
-    require_patch_recreates(worktree, scratch, head, &patch_path, &tree)?;
+    require_patch_recreates(proven, scratch, head, &patch_path, &tree)?;
     Ok((
         tree,
         Some(describe(staging, ARCHIVE_PATCH_FILE)?),
@@ -1833,7 +1851,7 @@ fn publish(
 
 /// Refuse a patch that does not recreate exactly the captured tree over HEAD.
 fn require_patch_recreates(
-    worktree: &Path,
+    proven: &ManagedTree,
     scratch: &Scratch,
     head: &str,
     patch: &Path,
@@ -1842,19 +1860,19 @@ fn require_patch_recreates(
     let index = scratch.path("apply-index");
     run(
         scratch
-            .git(worktree, Some(&index))
+            .git_in(proven, Some(&index))
             .args(["read-tree", head]),
         None,
     )?;
     run(
         scratch
-            .git(worktree, Some(&index))
+            .git_in(proven, Some(&index))
             .args(["apply", "--cached", "--binary", "--whitespace=nowarn"])
             .arg(patch),
         None,
     )?;
     let recreated = text(run(
-        scratch.git(worktree, Some(&index)).arg("write-tree"),
+        scratch.git_in(proven, Some(&index)).arg("write-tree"),
         None,
     )?)?;
     if recreated.trim() != tree {
@@ -1889,7 +1907,8 @@ pub(crate) fn verify(
     let worktree_tree = match state {
         ArchiveStateCheck::Unlinked => None,
         ArchiveStateCheck::Linked { worktree } => {
-            Some(require_state(&manifest, archive, worktree)?.0)
+            let tree = ManagedTree::prove(repository, worktree)?;
+            Some(require_state(&manifest, archive, &tree)?.0)
         }
     };
     let parent = archive.parent().unwrap_or(archive);
@@ -1935,19 +1954,19 @@ pub(crate) fn verify(
 fn require_state(
     manifest: &ArchiveManifest,
     archive: &Path,
-    worktree: &Path,
+    proven: &ManagedTree,
 ) -> Result<(String, Vec<Entry>, Scratch), Refusal> {
     if let Some(patch) = &manifest.patch {
         require_file(archive, patch, ARCHIVE_PATCH_FILE)?;
     }
-    let scratch = Scratch::new(worktree, archive.parent().unwrap_or(archive))?;
+    let scratch = Scratch::of_tree(proven, archive.parent().unwrap_or(archive))?;
     let (tree, entries, roots, _) =
-        capture(worktree, &scratch, false, LeaveOut::for_manifest(manifest))?;
+        capture(proven, &scratch, false, LeaveOut::for_manifest(manifest))?;
     if tree != manifest.worktree_tree {
         if manifest.build_output.is_some() {
             let recorded = left_out_targets(manifest);
-            let (paths, _) = list_files(worktree, &scratch, None)?;
-            let layout = observe_layout(worktree, &manifest.head, &paths, None)?;
+            let (paths, _) = list_files(proven, &scratch, None)?;
+            let layout = observe_layout(proven, &manifest.head, &paths, None)?;
             if let Some(other) = layout
                 .used_targets()
                 .into_iter()
@@ -1965,7 +1984,7 @@ fn require_state(
         }
         return Err(stale_state(archive));
     }
-    require_images(manifest, archive, worktree, &roots)?;
+    require_images(manifest, archive, proven.path(), &roots)?;
     Ok((tree, entries, scratch))
 }
 
@@ -1980,7 +1999,7 @@ impl<'a> LeftOut<'a> {
     /// out below. A format 1 or 2 archive left nothing out.
     fn observe(
         manifest: &ArchiveManifest,
-        worktree: &'a Path,
+        tree: &'a ManagedTree,
         paths: &[Vec<u8>],
     ) -> Result<Self, Refusal> {
         let recorded = left_out_targets(manifest)
@@ -1991,7 +2010,7 @@ impl<'a> LeftOut<'a> {
             None
         } else {
             Some(Recognised::observe(
-                worktree,
+                tree,
                 &manifest.head,
                 paths,
                 Some(&recorded),
@@ -2087,7 +2106,8 @@ pub(crate) fn verify_state(
     head: &str,
 ) -> Result<(), Refusal> {
     let (manifest, _) = read_manifest(record, archive, head)?;
-    require_state(&manifest, archive, &record.path).map(|_| ())
+    let tree = ManagedTree::prove(&record.repository_root, &record.path)?;
+    require_state(&manifest, archive, &tree).map(|_| ())
 }
 
 /// Return a verified archived tree to HEAD, discarding only content that still matches the
@@ -2100,8 +2120,9 @@ pub(crate) fn verify_state(
 /// write bit cannot stop the discard halfway.
 pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Result<(), Refusal> {
     let (manifest, _) = read_manifest(record, archive, head)?;
-    let worktree = record.path.as_path();
-    let (_, entries, scratch) = require_state(&manifest, archive, worktree)?;
+    let tree = ManagedTree::prove(&record.repository_root, &record.path)?;
+    let worktree = tree.path();
+    let (_, entries, scratch) = require_state(&manifest, archive, &tree)?;
     let archived = entries
         .into_iter()
         .map(|entry| (entry.path, (entry.mode, entry.id)))
@@ -2117,27 +2138,24 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
         )
     };
 
-    run(
-        Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["read-tree", "--reset", "HEAD"]),
-        None,
-    )?;
+    run(tree.git().args(["read-tree", "--reset", "HEAD"]), None)?;
     // `--refresh` exits non-zero when files differ, which is exactly the case being handled.
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
+    let _ = tree
+        .git()
         .args(["update-index", "-q", "--refresh"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     let differing = run(
-        Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["diff-files", "-z", "--name-only"]),
+        // Without the option Git runs inside a submodule to answer for it; a tree with a
+        // populated one has no archive.
+        tree.git().args([
+            "diff-files",
+            "-z",
+            "--name-only",
+            "--ignore-submodules=dirty",
+        ]),
         None,
     )?;
     for path in differing
@@ -2151,7 +2169,7 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
             }
             Err(error) => return Err(io_refusal("worktree-state-unreadable", &absolute, &error)),
             Ok(_) => {
-                let current = hash_files(worktree, &scratch, vec![path.to_vec()], false)?;
+                let current = hash_files(&tree, &scratch, vec![path.to_vec()], false)?;
                 current.first().map(|entry| (entry.mode, entry.id.clone()))
                     == archived.get(path).cloned()
             }
@@ -2161,23 +2179,15 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
         }
         make_parents_owner_writable(worktree, path)?;
         run(
-            Command::new("git")
-                .arg("-C")
-                .arg(worktree)
+            tree.git()
                 .args(["checkout-index", "--force", "-u", "--"])
                 .arg(OsStr::from_bytes(path)),
             None,
         )?;
     }
 
-    let index = PathBuf::from(
-        ProcessGit::output(
-            worktree,
-            ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        )?
-        .trim(),
-    );
-    let (others, roots) = list_files(worktree, &scratch, Some(&index))?;
+    let index = tree.git_dir().join("index");
+    let (others, roots) = list_files(&tree, &scratch, Some(&index))?;
     let imaged = manifest
         .nested_repositories
         .iter()
@@ -2187,9 +2197,9 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
     }
     // The index is HEAD now, so every path here is untracked. Build layout the archive left out
     // is deleted as cache; everything else must still match the archive.
-    let left_out = LeftOut::observe(&manifest, worktree, &others)?;
+    let left_out = LeftOut::observe(&manifest, &tree, &others)?;
     let (layout, others) = left_out.split(others);
-    for entry in hash_files(worktree, &scratch, others, false)? {
+    for entry in hash_files(&tree, &scratch, others, false)? {
         if archived.get(&entry.path) != Some(&(entry.mode, entry.id.clone())) {
             return Err(changed(&entry.path));
         }
@@ -2203,7 +2213,7 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
     // Git reports an empty ignored directory as ignored state, and no archive holds a directory
     // without files, so empty directories go too. The caller re-observes the tree afterwards.
     prune_empty_directories(worktree, true);
-    restore_gitlink_directories(worktree)
+    restore_gitlink_directories(&tree)
 }
 
 /// Recreate the empty directory of every gitlink in the index.
@@ -2212,14 +2222,8 @@ pub(crate) fn discard(record: &WorktreeRecord, archive: &Path, head: &str) -> Re
 /// writes nothing for a gitlink and the pruning above removes the directory, after which Git
 /// reports the path deleted and the tree is never clean again. An initialised submodule never
 /// reaches here: its `.git` file refuses the archive as `archive-unsupported-entry`.
-fn restore_gitlink_directories(worktree: &Path) -> Result<(), Refusal> {
-    let listing = run(
-        Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["ls-files", "-z", "--stage"]),
-        None,
-    )?;
+fn restore_gitlink_directories(tree: &ManagedTree) -> Result<(), Refusal> {
+    let listing = tree.output_bytes(["ls-files", "-z", "--stage"])?;
     for entry in listing.split(|byte| *byte == 0) {
         let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
             continue;
@@ -2227,7 +2231,7 @@ fn restore_gitlink_directories(worktree: &Path) -> Result<(), Refusal> {
         if !entry.starts_with(b"160000 ") {
             continue;
         }
-        let path = worktree.join(OsStr::from_bytes(&entry[tab + 1..]));
+        let path = tree.path().join(OsStr::from_bytes(&entry[tab + 1..]));
         std::fs::create_dir_all(&path)
             .map_err(|error| io_refusal("archive-discard-failed", &path, &error))?;
     }

@@ -52,6 +52,12 @@ flowchart LR
     verify --> evidence["atomically record lifecycle + evidence<br/>and clear intent"]
 ```
 
+Git runs in a tree with the settings of the repository the record names. The Git adapter compares the
+tree's `.git` with what `git worktree add` wrote, without Git (`ManagedTree::prove`), and gives each
+Git command there the administrative directory it found as `GIT_DIR`. Whether a populated submodule
+holds a change is asked in a scratch Git directory with settings of its own (`submodule_unchanged`),
+and `--ignore-submodules=dirty` keeps Git from asking inside the submodule.
+
 Dry-run garbage collection traverses the proof without claiming lifecycle state, writing the
 registry, or removing a worktree; it may refresh remote advertisements and fetch missing objects
 into the local object database. It reads each repository's remotes once for every tree it

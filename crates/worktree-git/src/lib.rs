@@ -4,7 +4,8 @@ use b10x_worktree::GitPort;
 #[cfg(unix)]
 use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchiveReference, ArchiveRequest,
-    ArchiveStateCheck, NestedObservation, PatchStripPlan, ScannedPatch, TargetSeed, WorktreeRecord,
+    ArchiveStateCheck, NestedObservation, PatchStripPlan, ScannedPatch, SeedSkip, TargetSeed,
+    WorktreeRecord,
 };
 use b10x_worktree_domain::{
     CacheClassification, CreatePlan, DiscoveredWorktree, RecoveryEvidence, RecoveryKind, Refusal,
@@ -24,6 +25,9 @@ mod hidden;
 mod inspection;
 #[cfg(unix)]
 mod seed;
+mod tree;
+
+use tree::ManagedTree;
 
 /// Confirmed advertised commits, each mapped to the `remote:ref` names advertising it.
 type AdvertisedTips = BTreeMap<String, Vec<String>>;
@@ -110,11 +114,12 @@ impl ProcessGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = access
-            .git()
-            .arg("-C")
-            .arg(repository)
-            .args(args)
+        Self::finished(access.git().arg("-C").arg(repository).args(args))
+    }
+
+    /// What a Git command wrote to standard output, once it succeeded.
+    pub(crate) fn finished(command: &mut Command) -> Result<Vec<u8>, Refusal> {
+        let output = command
             .output()
             .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
         if !output.status.success() {
@@ -1134,9 +1139,8 @@ impl ProcessGit {
         Ok(false)
     }
 
-    fn has_operational_lock(repository: &Path) -> Result<bool, Refusal> {
-        let git_dir = Self::absolute_git_path(repository, "--git-dir")?;
-        let common_dir = Self::absolute_git_path(repository, "--git-common-dir")?;
+    fn has_operational_lock(tree: &ManagedTree) -> Result<bool, Refusal> {
+        let (git_dir, common_dir) = (tree.git_dir(), tree.common_dir());
 
         // Git can report a perfectly clean index while a sequencer operation is paused. These
         // per-worktree markers are therefore as removal-blocking as an actual lock file: deleting
@@ -1302,21 +1306,12 @@ impl GitPort for ProcessGit {
                     ),
                 )
             })?;
-        let head = Self::output(&path, ["rev-parse", "HEAD"])?
-            .trim()
-            .to_owned();
-        let dirty = !Self::output(
-            &path,
-            [
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignored=matching",
-            ],
-        )?
-        .is_empty();
-        let locked = linked.locked || Self::has_operational_lock(&path)?;
+        let tree = ManagedTree::prove(repository, &path)?;
+        let head = tree.output(["rev-parse", "HEAD"])?.trim().to_owned();
+        let dirty = !tree
+            .status(&["--untracked-files=all", "--ignored=matching"])?
+            .is_empty();
+        let locked = linked.locked || Self::has_operational_lock(&tree)?;
         Ok(WorktreeSnapshot {
             path,
             head,
@@ -1463,10 +1458,17 @@ impl GitPort for ProcessGit {
     }
 
     fn remove(&self, repository: &Path, worktree: &Path) -> Result<(), Refusal> {
+        ManagedTree::prove(repository, worktree)?;
         make_directories_owner_writable(worktree)?;
+        // Git runs its own `status` in the tree first. That needs no file system monitor and no
+        // hook; a filter decides which files count as changed, so the repository's stay in force.
         Self::status(
             repository,
             [
+                OsStr::new("-c"),
+                OsStr::new("core.fsmonitor=false"),
+                OsStr::new("-c"),
+                OsStr::new("core.hooksPath=/dev/null"),
                 OsStr::new("worktree"),
                 OsStr::new("remove"),
                 worktree.as_os_str(),
@@ -1559,14 +1561,15 @@ impl GitPort for ProcessGit {
 
     fn hidden_state(
         &self,
-        _repository: &Path,
+        repository: &Path,
         worktree: &Path,
         archive: Option<&Path>,
     ) -> Result<(), Refusal> {
-        hidden::require_none(worktree, || match archive {
+        let tree = ManagedTree::prove(repository, worktree)?;
+        hidden::require_none(&tree, || match archive {
             // Only the roots whose images this archive still proves against the tree.
             #[cfg(unix)]
-            Some(archive) => archive::covered_roots(worktree, archive),
+            Some(archive) => archive::covered_roots(&tree, archive),
             #[cfg(not(unix))]
             Some(_) => Ok(Vec::new()),
             None => Ok(Vec::new()),
@@ -1575,20 +1578,28 @@ impl GitPort for ProcessGit {
 
     fn discard_cache(
         &self,
-        _repository: &Path,
+        repository: &Path,
         worktree: &Path,
         apply: bool,
     ) -> Result<CacheClassification, Refusal> {
-        cache::discard(worktree, apply)
+        cache::discard(&ManagedTree::prove(repository, worktree)?, apply)
     }
 
-    fn last_activity(&self, worktree: &Path) -> Option<i64> {
-        cache::last_activity(worktree)
+    fn last_activity(&self, repository: &Path, worktree: &Path) -> Option<i64> {
+        cache::last_activity(&ManagedTree::prove(repository, worktree).ok()?)
     }
 
     #[cfg(unix)]
-    fn seed_target(&self, candidates: &[PathBuf], worktree: &Path) -> TargetSeed {
-        seed::seed_target(candidates, worktree)
+    fn seed_target(
+        &self,
+        repository: &Path,
+        candidates: &[PathBuf],
+        worktree: &Path,
+    ) -> TargetSeed {
+        match ManagedTree::prove(repository, worktree) {
+            Ok(tree) => seed::seed_target(candidates, &tree),
+            Err(refusal) => TargetSeed::skipped(SeedSkip::TargetNotIgnored, refusal.to_string()),
+        }
     }
 
     #[cfg(unix)]
