@@ -355,7 +355,8 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
     let policy = resolve_policy(&config, &settings.repository).map_err(anyhow::Error::new)?;
     let limit = Duration::from_secs(settings.git_seconds.get());
-    let git = ProcessGit::for_orders(state.join("orders"), limit).map_err(anyhow::Error::new)?;
+    let git = ProcessGit::for_orders(state.join("orders"), settings.filters.clone(), limit)
+        .map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
     OrderDesk::new(
@@ -364,7 +365,6 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         &settings.repository,
         GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
         settings.trees,
-        settings.filters.clone(),
         report,
     )
     .map_err(anyhow::Error::new)

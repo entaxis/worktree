@@ -40,7 +40,6 @@ pub struct OrderDesk<G, R, C> {
     repository: PathBuf,
     base: GitRevision,
     trees: NonZeroUsize,
-    filters: BTreeSet<String>,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
     report: fn(&OrderName, OrderRefusal, &Refusal),
@@ -112,8 +111,8 @@ where
     C: Clock,
 {
     /// A desk for the repository at `repository`, whose trees start from commits on `base` and of
-    /// which at most `trees` stand at once. `filters` names the content filters that may be set
-    /// there; with another one there is no desk.
+    /// which at most `trees` stand at once. There is no desk while a content filter is set there
+    /// that the Git adapter does not allow.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
@@ -122,20 +121,18 @@ where
         repository: &Path,
         base: GitRevision,
         trees: NonZeroUsize,
-        filters: BTreeSet<String>,
         report: fn(&OrderName, OrderRefusal, &Refusal),
     ) -> Result<Self, Refusal> {
         require_canonical_policy(&policy)?;
         let repository = manager.git.repository_snapshot(repository)?.root;
         manager.git.resolve_revision(&repository, base.as_str())?;
-        manager.git.require_filters(&repository, &filters, None)?;
+        manager.git.require_filters(&repository, None)?;
         Ok(Self {
             manager,
             policy,
             repository,
             base,
             trees,
-            filters,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
             report,
@@ -311,8 +308,8 @@ where
                 record.lifecycle,
                 Lifecycle::Provisioning | Lifecycle::Failed
             ) {
-                self.require_filters(&record.path)
-                    .and_then(|()| self.manager.resume_create(&self.policy, &record, commit))
+                self.manager
+                    .resume_create(&self.policy, &record, commit)
                     .map_err(Stop::not_made)?;
             }
             return Ok(record.path);
@@ -348,7 +345,7 @@ where
     fn require_filters(&self, tree: &Path) -> Result<(), Refusal> {
         self.manager
             .git
-            .require_filters(&self.repository, &self.filters, Some(tree))
+            .require_filters(&self.repository, Some(tree))
     }
 
     fn require_on_base(&self, commit: &str) -> Result<(), Stop> {

@@ -1,13 +1,16 @@
 //! Creation of a linked tree that a kill can interrupt at any point and a later call takes up.
 //!
-//! For the orders of a program, `git worktree add` starts no hook and holds the lock of its tree as
-//! standard input. A Git process that outlives its caller therefore keeps the lock until it ends,
-//! and no second one starts for the tree meanwhile.
+//! For the orders of a program the tree is added without content first. The settings that apply in
+//! it are checked where it stands, and only then is the commit checked out. Both Git processes
+//! start no hook and hold the lock of the tree as standard input. One that outlives its caller
+//! therefore keeps the lock until it ends, and no second one starts for the tree meanwhile.
 
 use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git, may_fetch};
 use crate::{ProcessGit, gitfile_points_into};
-use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, FILTER_NOT_ALLOWED, GitPort as _};
+use b10x_worktree::{
+    CREATION_RUNNING, FILTER_IN_TREE, FILTER_NOT_ALLOWED, GitPort as _, TIME_LIMIT,
+};
 use b10x_worktree_domain::{
     CreatePlan, Refusal, WorktreeId, filter_command_defect, filter_names_tree,
 };
@@ -16,10 +19,20 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
+/// What the adapter for the orders of a program works with.
+#[derive(Debug)]
+pub(crate) struct Orders {
+    /// The directory of the creation locks.
+    locks: PathBuf,
+    /// The names of the content filters that may be set.
+    filters: BTreeSet<String>,
+}
+
 /// The lock of one tree's creation, held while the value or a Git process that got it lives.
-pub(crate) struct CreationLock {
+struct CreationLock {
     file: File,
     path: PathBuf,
 }
@@ -44,14 +57,16 @@ impl CreationLock {
         }
     }
 
-    /// Hand the lock to `command` as its standard input.
-    fn lend(&self, command: &mut Command) -> Result<(), Refusal> {
+    /// Run `command` to its end. It holds the lock as its standard input.
+    fn run(&self, command: &mut Command) -> Result<(), Refusal> {
         let held = self
             .file
             .try_clone()
             .map_err(|error| Refusal::new("creation-lock-failed", error.to_string()))?;
         command.stdin(Stdio::from(held));
-        Ok(())
+        process::run(command, Input::Named, process::everything)?
+            .success()
+            .map(|_| ())
     }
 
     /// Remove the lock file of a tree that is made. A file that stays is only a file.
@@ -61,8 +76,9 @@ impl CreationLock {
 }
 
 impl ProcessGit {
-    /// The adapter for orders of a program: no command starts a hook, every creation of a
-    /// linked tree holds a lock file below `directory`, and what counts as held is what the refs
+    /// The adapter for orders of a program: no command starts a hook, no content filter may be set
+    /// but those `filters` names, every creation of a
+    /// linked tree holds a lock file below `locks`, and what counts as held is what the refs
     /// of the repository hold, without asking a remote. No Git call of the process takes longer
     /// than `limit`, has a setting from the environment (`GIT_*`) or asks a remote, but for a
     /// checkout in a partial clone. This holds for the whole process, so there is one such adapter
@@ -71,7 +87,11 @@ impl ProcessGit {
     /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
     /// hooks of an event, and with an entry of `PATH` that is no absolute path: Git and its filters
     /// run in the root of a tree, where such an entry leads into the tree.
-    pub fn for_orders(directory: PathBuf, limit: Duration) -> Result<Self, Refusal> {
+    pub fn for_orders(
+        locks: PathBuf,
+        filters: BTreeSet<String>,
+        limit: Duration,
+    ) -> Result<Self, Refusal> {
         // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
         let path = std::env::var_os("PATH").unwrap_or_default();
         if let Some(entry) = std::env::split_paths(&path).find(|entry| !entry.is_absolute()) {
@@ -89,31 +109,16 @@ impl ProcessGit {
             ));
         }
         Ok(Self {
-            creation_locks: Some(directory),
-            asks_no_remote: true,
+            orders: Some(Arc::new(Orders { locks, filters })),
             ..Self::default()
         })
     }
 
-    fn creation_lock(&self, id: &WorktreeId) -> Result<Option<CreationLock>, Refusal> {
-        let Some(directory) = &self.creation_locks else {
-            return Ok(None);
-        };
-        CreationLock::try_take(directory, id)?
-            .ok_or_else(|| {
-                Refusal::new(
-                    CREATION_RUNNING,
-                    format!("a Git process of an earlier call still creates {id}"),
-                )
-            })
-            .map(Some)
-    }
-
     /// Whether a Git process still creates the tree of `id`.
     pub(crate) fn creation_runs(&self, id: &WorktreeId) -> Result<bool, Refusal> {
-        match &self.creation_locks {
-            Some(directory) if Self::path_exists(&directory.join(format!("{id}.lock")))? => {
-                Ok(CreationLock::try_take(directory, id)?.is_none())
+        match &self.orders {
+            Some(orders) if Self::path_exists(&orders.locks.join(format!("{id}.lock")))? => {
+                Ok(CreationLock::try_take(&orders.locks, id)?.is_none())
             }
             _ => Ok(false),
         }
@@ -121,46 +126,70 @@ impl ProcessGit {
 
     /// Create the tree of `plan` at a path that does not exist.
     pub(crate) fn create_new(&self, plan: &CreatePlan) -> Result<(), Refusal> {
-        let lock = self.creation_lock(&plan.id)?;
-        Self::add_tree(plan, lock.as_ref())?;
-        lock.into_iter().for_each(CreationLock::retire);
+        let Some(orders) = &self.orders else {
+            Self::require_free_path(plan)?;
+            let mut command = Command::new("git");
+            return Self::finished(Self::add(&mut command, plan, &["--detach"])).map(|_| ());
+        };
+        let lock = orders.lock(&plan.id)?;
+        Self::add_empty(plan, &lock)?;
+        orders.fill(plan, &lock)?;
+        lock.retire();
         Ok(())
     }
 
-    /// Take up a creation that was interrupted before the tree was handed over.
+    /// Take up a creation for an order that was interrupted before the tree was handed over.
     ///
-    /// Git marks a tree as locked until its checkout is complete. A tree without that mark is
-    /// complete. One with it gets the `reset --hard` that `git worktree add` runs itself; a file
-    /// Git does not track there stays. A tree Git had not begun to fill is cleared and made anew.
+    /// Neither Git's mark on a tree that is being made nor its absence says how far that came, so
+    /// the commit is checked out again. A file Git does not track there stays. A tree Git had not
+    /// begun to fill is cleared and made anew.
     pub(crate) fn resume_creation(&self, plan: &CreatePlan) -> Result<(), Refusal> {
-        let lock = self.creation_lock(&plan.id)?;
+        let orders = self.orders()?;
+        let lock = orders.lock(&plan.id)?;
         Self::require_canonical_future_path(&plan.path)?;
-        if Self::path_exists(&plan.path)? {
-            if let Ok(tree) = ManagedTree::prove(&plan.repository_root, &plan.path)
-                && Self::path_exists(&tree.git_dir().join("HEAD"))?
-            {
-                Self::complete_checkout(&tree, plan, lock.as_ref())?;
-                lock.into_iter().for_each(CreationLock::retire);
-                return Ok(());
+        if !Self::stands(plan)? {
+            if Self::path_exists(&plan.path)? {
+                Self::clear_unfilled(plan)?;
             }
-            Self::clear_unfilled(plan)?;
-        }
-        let entry = self
-            .list_worktrees(&plan.repository_root)?
-            .into_iter()
-            .find(|entry| entry.path == plan.path && !entry.primary);
-        if let Some(entry) = entry {
-            if entry.locked {
-                Self::worktree_command(plan, "unlock")?;
+            let entry = self
+                .list_worktrees(&plan.repository_root)?
+                .into_iter()
+                .find(|entry| entry.path == plan.path && !entry.primary);
+            if let Some(entry) = entry {
+                if entry.locked {
+                    Self::worktree_command(plan, "unlock")?;
+                }
+                Self::worktree_command(plan, "remove")?;
             }
-            Self::worktree_command(plan, "remove")?;
+            Self::add_empty(plan, &lock)?;
         }
-        Self::add_tree(plan, lock.as_ref())?;
-        lock.into_iter().for_each(CreationLock::retire);
+        orders.fill(plan, &lock)?;
+        lock.retire();
         Ok(())
     }
 
-    fn add_tree(plan: &CreatePlan, lock: Option<&CreationLock>) -> Result<(), Refusal> {
+    fn orders(&self) -> Result<&Orders, Refusal> {
+        self.orders.as_deref().ok_or_else(|| {
+            Refusal::new(
+                "orders-unsupported",
+                "this Git adapter was not made for the orders of a program",
+            )
+        })
+    }
+
+    /// Whether Git has a tree of the repository at the path of `plan`, whatever it holds.
+    fn stands(plan: &CreatePlan) -> Result<bool, Refusal> {
+        if !Self::path_exists(&plan.path)? {
+            return Ok(false);
+        }
+        match ManagedTree::prove(&plan.repository_root, &plan.path) {
+            Ok(tree) => Self::path_exists(&tree.git_dir().join("HEAD")),
+            Err(refusal) if refusal.code == TIME_LIMIT => Err(refusal),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn require_free_path(plan: &CreatePlan) -> Result<(), Refusal> {
         match std::fs::symlink_metadata(&plan.path) {
             Ok(_) => {
                 return Err(Refusal::new(
@@ -182,57 +211,29 @@ impl ProcessGit {
                 Refusal::new("create-worktree-parent-failed", error.to_string())
             })?;
         }
-        Self::require_canonical_future_path(&plan.path)?;
-        let mut command = if lock.is_some() {
-            git()
-        } else {
-            Command::new("git")
-        };
-        command.arg("-C").arg(&plan.repository_root).args([
-            OsStr::new("worktree"),
-            OsStr::new("add"),
-            OsStr::new("--detach"),
-            plan.path.as_os_str(),
-            OsStr::new(plan.base.as_str()),
-        ]);
-        may_fetch(&mut command);
-        Self::finished_under(lock, &mut command)
+        Self::require_canonical_future_path(&plan.path)
     }
 
-    /// Run `command` to its end while it holds `lock`.
-    fn finished_under(lock: Option<&CreationLock>, command: &mut Command) -> Result<(), Refusal> {
-        let Some(lock) = lock else {
-            return Self::finished(command).map(|_| ());
-        };
-        lock.lend(command)?;
-        process::run(command, Input::Named, process::everything)?
-            .success()
-            .map(|_| ())
+    /// `git worktree add` with `options` for the tree of `plan`.
+    fn add<'a>(command: &'a mut Command, plan: &CreatePlan, options: &[&str]) -> &'a mut Command {
+        command
+            .arg("-C")
+            .arg(&plan.repository_root)
+            .args(["worktree", "add"])
+            .args(options)
+            .arg(&plan.path)
+            .arg(plan.base.as_str())
     }
 
-    fn complete_checkout(
-        tree: &ManagedTree,
-        plan: &CreatePlan,
-        lock: Option<&CreationLock>,
-    ) -> Result<(), Refusal> {
-        if !Self::path_exists(&tree.git_dir().join("locked"))? {
-            return Ok(());
-        }
-        // The creation's own Git is gone, and nobody else was told of the tree.
-        for left in ["index.lock", "HEAD.lock", "ORIG_HEAD.lock"] {
-            remove_if_present(&tree.git_dir().join(left))?;
-        }
-        let mut command = tree.git();
-        command.args([
-            "reset",
-            "--hard",
-            "--quiet",
-            "--no-recurse-submodules",
-            plan.base.as_str(),
-        ]);
-        may_fetch(&mut command);
-        Self::finished_under(lock, &mut command)?;
-        Self::worktree_command(plan, "unlock")
+    /// Add the tree of `plan` at its commit, with no file of it.
+    fn add_empty(plan: &CreatePlan, lock: &CreationLock) -> Result<(), Refusal> {
+        Self::require_free_path(plan)?;
+        let mut command = git();
+        lock.run(Self::add(
+            &mut command,
+            plan,
+            &["--no-checkout", "--detach"],
+        ))
     }
 
     /// Clear the directory of a tree Git had not begun to fill: it holds nothing, or only the
@@ -267,6 +268,16 @@ impl ProcessGit {
         std::fs::remove_dir(path).map_err(failed)
     }
 
+    /// Refuse a filter of the repository's settings that is not one of those allowed, one whose
+    /// command has a defect, and one that names a file of the tree at `tree`.
+    pub(crate) fn only_filters(
+        &self,
+        repository: &Path,
+        tree: Option<&Path>,
+    ) -> Result<(), Refusal> {
+        self.orders()?.only_filters(repository, tree)
+    }
+
     /// `git worktree <verb> <path>` for the tree of `plan`, never forced.
     fn worktree_command(plan: &CreatePlan, verb: &str) -> Result<(), Refusal> {
         Self::status(
@@ -277,43 +288,6 @@ impl ProcessGit {
                 plan.path.as_os_str(),
             ],
         )
-    }
-
-    /// Refuse a filter of the repository's settings that `allowed` does not name, one whose
-    /// command has a defect, and one that names a file of the tree at `tree`.
-    pub(crate) fn only_filters(
-        repository: &Path,
-        allowed: &BTreeSet<String>,
-        tree: Option<&Path>,
-    ) -> Result<(), Refusal> {
-        // A tree that stands can have settings of its own.
-        let standing = tree.and_then(|path| ManagedTree::prove(repository, path).ok());
-        let in_repository = || {
-            let mut command = git();
-            command.arg("-C").arg(repository);
-            command
-        };
-        let mut command = standing
-            .as_ref()
-            .map_or_else(in_repository, ManagedTree::git);
-        for Filter { name, key, program } in Self::filters(&mut command)? {
-            if !allowed.contains(&name) {
-                return Err(Refusal::new(
-                    FILTER_NOT_ALLOWED,
-                    format!("{key} is set, and `{name}` is not in the list of allowed filters"),
-                ));
-            }
-            if let Some(defect) = filter_command_defect(&program) {
-                return Err(Refusal::new(
-                    FILTER_NOT_ALLOWED,
-                    format!("{key} = {program}: {defect}"),
-                ));
-            }
-            if tree.is_some_and(|tree| filter_names_tree(&program, tree)) {
-                return Err(Refusal::new(FILTER_IN_TREE, format!("{key} = {program}")));
-            }
-        }
-        Ok(())
     }
 
     /// Every setting that names the program of a content filter, as `command` reads the settings.
@@ -358,6 +332,86 @@ impl ProcessGit {
             ["rev-list", "-n", "1", commit, format!("^{branch}").as_str()],
         )?;
         Ok(beyond.trim().is_empty())
+    }
+}
+
+impl Orders {
+    fn lock(&self, id: &WorktreeId) -> Result<CreationLock, Refusal> {
+        CreationLock::try_take(&self.locks, id)?.ok_or_else(|| {
+            Refusal::new(
+                CREATION_RUNNING,
+                format!("a Git process of an earlier call still creates {id}"),
+            )
+        })
+    }
+
+    /// Check out the commit of `plan` in its tree, as `git worktree add` does itself, once the
+    /// settings that apply in the tree name no other filter than those allowed.
+    fn fill(&self, plan: &CreatePlan, lock: &CreationLock) -> Result<(), Refusal> {
+        let tree = ManagedTree::prove(&plan.repository_root, &plan.path)?;
+        self.only_filters(&plan.repository_root, Some(&plan.path))?;
+        // Nobody was told of the tree, but a branch somebody put it on would move.
+        let head = tree.output(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
+        if head.lines().ne([plan.base.as_str(), "HEAD"]) {
+            return Err(Refusal::new(
+                "provisioning-head-changed",
+                "the tree being made no longer stands at the planned commit by itself",
+            ));
+        }
+        // The Git process that left one of these is gone: the lock is held here.
+        for left in ["index.lock", "HEAD.lock", "ORIG_HEAD.lock"] {
+            remove_if_present(&tree.git_dir().join(left))?;
+        }
+        let mut command = tree.git();
+        command.args([
+            "reset",
+            "--hard",
+            "--quiet",
+            "--no-recurse-submodules",
+            plan.base.as_str(),
+        ]);
+        may_fetch(&mut command);
+        lock.run(&mut command)?;
+        if ProcessGit::path_exists(&tree.git_dir().join("locked"))? {
+            ProcessGit::worktree_command(plan, "unlock")?;
+        }
+        Ok(())
+    }
+
+    fn only_filters(&self, repository: &Path, tree: Option<&Path>) -> Result<(), Refusal> {
+        // A tree that stands can have settings of its own.
+        let standing = match tree {
+            Some(path) if ProcessGit::path_exists(path)? => {
+                Some(ManagedTree::prove(repository, path)?)
+            }
+            _ => None,
+        };
+        let in_repository = || {
+            let mut command = git();
+            command.arg("-C").arg(repository);
+            command
+        };
+        let mut command = standing
+            .as_ref()
+            .map_or_else(in_repository, ManagedTree::git);
+        for Filter { name, key, program } in ProcessGit::filters(&mut command)? {
+            if !self.filters.contains(&name) {
+                return Err(Refusal::new(
+                    FILTER_NOT_ALLOWED,
+                    format!("{key} is set, and `{name}` is not in the list of allowed filters"),
+                ));
+            }
+            if let Some(defect) = filter_command_defect(&program) {
+                return Err(Refusal::new(
+                    FILTER_NOT_ALLOWED,
+                    format!("{key} = {program}: {defect}"),
+                ));
+            }
+            if tree.is_some_and(|tree| filter_names_tree(&program, tree)) {
+                return Err(Refusal::new(FILTER_IN_TREE, format!("{key} = {program}")));
+            }
+        }
+        Ok(())
     }
 }
 

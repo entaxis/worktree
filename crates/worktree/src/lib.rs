@@ -12,7 +12,6 @@ use b10x_worktree_domain::{
     WorktreeRecord, WorktreeSnapshot, contents_after_strip, decide_archive_prune,
     decide_archive_strip, require_child,
 };
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 mod inspection;
@@ -89,15 +88,10 @@ pub trait GitPort: Send + Sync {
         ))
     }
     /// Refuse as [`FILTER_NOT_ALLOWED`] when the settings of `repository` hold a content filter
-    /// whose name is not in `allowed` or whose command does not start with an absolute path or
-    /// names a relative one, and as [`FILTER_IN_TREE`] when one names a file of the tree that
-    /// stands at `tree` or will. The default refuses.
-    fn require_filters(
-        &self,
-        repository: &Path,
-        _allowed: &BTreeSet<String>,
-        _tree: Option<&Path>,
-    ) -> Result<(), Refusal> {
+    /// this adapter does not allow or whose command does not start with an absolute path or names
+    /// a relative one, and as [`FILTER_IN_TREE`] when one names a file of the tree that stands at
+    /// `tree` or will. The default refuses.
+    fn require_filters(&self, repository: &Path, _tree: Option<&Path>) -> Result<(), Refusal> {
         Err(Refusal::new(
             "filters-unsupported",
             format!(

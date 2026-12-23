@@ -1660,7 +1660,7 @@ pub(crate) fn write(
         created_at: request.created_at,
         nested_repositories,
         build_output,
-        remotes_asked: !adapter.asks_no_remote,
+        remotes_asked: adapter.orders.is_none(),
     };
     manifest.expected_format().clone_into(&mut manifest.format);
     write_manifest(&staging.path().join(ARCHIVE_MANIFEST_FILE), &manifest)?;

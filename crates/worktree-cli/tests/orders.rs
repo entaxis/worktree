@@ -96,7 +96,7 @@ fn stand_in(args: &[OsString]) -> ExitCode {
     let adds = args.iter().any(|arg| arg == "add");
     // The checkout alone may have to get content a partial clone left out.
     let transports = std::env::var_os("GIT_ALLOW_PROTOCOL");
-    if adds || args.iter().any(|arg| arg == "reset") {
+    if args.iter().any(|arg| arg == "reset") {
         assert_eq!(transports, None, "{args:?}");
     } else {
         assert_eq!(transports, Some(OsString::new()), "{args:?}");
@@ -168,31 +168,44 @@ fn kill_the_service() {
     assert!(killed.success());
 }
 
-/// What a killed `git <settings> -C <repository> worktree add --detach <path> <commit>` can leave.
+/// What a kill can leave of a tree that `git <settings> -C <repository> worktree add [options]
+/// <path> <commit>` began.
 fn leave_half_made(args: &[OsString], state: &str) {
     let verb = args.iter().position(|arg| arg == "add").unwrap();
-    let (repository, path) = (Path::new(&args[verb - 2]), Path::new(&args[verb + 2]));
+    let place = &args[args.len() - 2..];
+    let (repository, path) = (Path::new(&args[verb - 2]), Path::new(&place[0]));
     let admin = repository
         .join(".git/worktrees")
         .join(path.file_name().unwrap());
     let git = std::env::var_os(REAL_GIT).unwrap();
     let add = |content: bool| {
         let mut command = Command::new(&git);
-        command.args(&args[..=verb]);
+        command.args(&args[..=verb]).arg("--detach");
         if !content {
             command.arg("--no-checkout");
         }
-        let status = command.args(&args[verb + 1..]).status();
-        assert!(status.unwrap().success());
+        assert!(command.args(place).status().unwrap().success());
         std::fs::write(admin.join("locked"), "initializing").unwrap();
     };
     match state {
-        "content" => {
+        "content" | "no-mark" => {
             add(true);
             std::fs::remove_file(path.join("source")).unwrap();
             std::fs::write(path.join("second"), "sec").unwrap();
             std::fs::write(path.join("of-somebody"), "stays\n").unwrap();
             std::fs::write(admin.join("index.lock"), "").unwrap();
+            if state == "no-mark" {
+                std::fs::remove_file(admin.join("locked")).unwrap();
+                std::fs::remove_file(admin.join("index")).unwrap();
+            }
+        }
+        "on-a-branch" => {
+            add(true);
+            std::fs::remove_file(admin.join("locked")).unwrap();
+            let mut command = Command::new(&git);
+            command.arg("-C").arg(path).args(["switch", "-q", "-c"]);
+            assert!(command.arg("of-somebody").status().unwrap().success());
+            std::fs::write(path.join("source"), "of somebody\n").unwrap();
         }
         "no-content" => add(false),
         "no-head" => {
@@ -1010,6 +1023,7 @@ fn half_made() {
     let world = World::new();
     for state in [
         "content",
+        "no-mark",
         "no-content",
         "no-head",
         "no-commondir",
@@ -1028,8 +1042,23 @@ fn half_made() {
         world.assert_one_tree(state, &made);
         assert_eq!(caller.answer(&world.make(state)), made);
     }
-    let foreign = world.tree("content").join("of-somebody");
-    assert_eq!(std::fs::read_to_string(foreign).unwrap(), "stays\n");
+    for state in ["content", "no-mark"] {
+        let foreign = world.tree(state).join("of-somebody");
+        assert_eq!(std::fs::read_to_string(foreign).unwrap(), "stays\n");
+    }
+
+    // Somebody took the tree over before it was made.
+    let service = world.start("half:on-a-branch", None).unwrap();
+    assert_eq!(world.call(&service).ask(&world.make("taken")), None);
+    service.ended();
+    let service = world.serve();
+    let refused = refusal("make", "taken", "tree-not-made");
+    assert_eq!(world.call(&service).answer(&world.make("taken")), refused);
+    drop(service);
+    let source = world
+        .base()
+        .join("state/worktree/trees/test/demo/taken/source");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "of somebody\n");
 
     // An operator clears an interrupted creation; its order was never answered.
     let service = world.start("half:only-the-lock", None).unwrap();
@@ -1323,6 +1352,7 @@ fn time_limit() {
     world.change_setting("git_seconds = 1000", "git_seconds = 5");
     for (verb, order) in [
         ("add", "make"),
+        ("reset", "make"),
         ("status", "finish"),
         ("hash-object", "finish"),
     ] {
@@ -1339,7 +1369,7 @@ fn time_limit() {
             std::fs::write(world.tree("add").join("untracked"), verb).unwrap();
             finish("add")
         };
-        let id = "add";
+        let id = if order == "make" { verb } else { "add" };
         assert_eq!(caller.answer(&line), refusal(order, id, "time-limit"));
         let (mut held, _) = gate.accept().unwrap();
         held.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -1512,6 +1542,29 @@ fn filters() {
     assert_eq!(world.started().trim_end(), outside);
     world.assert_one_tree("a", &made);
     assert_eq!(world.tree("a").join("tools"), in_tree);
+
+    // A setting that applies in the new tree alone is known once the tree stands.
+    let included = world.base().join("included");
+    std::fs::write(&included, "[filter \"own\"]\nsmudge = tools/filter\n").unwrap();
+    let key = "includeIf.gitdir:**/worktrees/b.path";
+    world.set(key, included.to_str().unwrap());
+    let refused = refusal("make", "b", "filter-not-allowed");
+    assert_eq!(caller.answer(&world.make("b")), refused);
+    assert_eq!(caller.state(&look("b")), "interrupted");
+    let begun = in_tree.parent().unwrap().with_file_name("b");
+    let begun = std::fs::read_dir(begun)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name());
+    assert_eq!(
+        begun.collect::<Vec<_>>(),
+        [".git"],
+        "no file is checked out"
+    );
+    assert_eq!(world.started(), "");
+    git(&world.repository, &["config", "--unset", key]);
+    let made = caller.answer(&world.make("b"));
+    assert_eq!(world.started().trim_end(), outside);
+    world.assert_one_tree("b", &made);
 
     let filtered = world.tree("a").join("with.own");
     std::fs::write(filtered, "changed\n").unwrap();

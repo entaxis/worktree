@@ -97,8 +97,8 @@ impl Access<'_> {
 #[derive(Debug, Default, Clone)]
 pub struct ProcessGit {
     shared: Arc<SharedAdvertisements>,
-    creation_locks: Option<PathBuf>,
-    asks_no_remote: bool,
+    /// What only an adapter for the orders of a program has. It asks no remote.
+    orders: Option<Arc<creation::Orders>>,
 }
 
 impl ProcessGit {
@@ -694,7 +694,7 @@ impl ProcessGit {
         repository: &Path,
         head: &str,
     ) -> Result<(Vec<String>, AdvertisedTips), Refusal> {
-        if self.asks_no_remote {
+        if self.orders.is_some() {
             Self::observe_own_refs(repository, head)
         } else {
             Self::observe_recovery(Access::User, shared, repository, head)
@@ -1363,13 +1363,8 @@ impl GitPort for ProcessGit {
         Self::commit_is_on(repository, commit, branch)
     }
 
-    fn require_filters(
-        &self,
-        repository: &Path,
-        allowed: &BTreeSet<String>,
-        tree: Option<&Path>,
-    ) -> Result<(), Refusal> {
-        Self::only_filters(repository, allowed, tree)
+    fn require_filters(&self, repository: &Path, tree: Option<&Path>) -> Result<(), Refusal> {
+        self.only_filters(repository, tree)
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {
@@ -1443,7 +1438,7 @@ impl GitPort for ProcessGit {
         head: &str,
     ) -> Result<RecoveryEvidence, Refusal> {
         let (refs, tips) = self.holders(Some(&self.shared), repository, head)?;
-        if !refs.is_empty() || self.asks_no_remote {
+        if !refs.is_empty() || self.orders.is_some() {
             return Ok(RecoveryEvidence::ancestor(refs));
         }
         Self::patch_equivalence(repository, head, &tips)
