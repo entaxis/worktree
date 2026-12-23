@@ -369,6 +369,10 @@ is refused as `git-without-answer`, whatever its exit code; `without_answer` tel
 that Git gave, and code that reads a "no" out of a refusal or an exit code asks it first
 (`Ended::answered`).
 
+`process::Paths` is the room a process that serves orders has for the paths of one listing of Git or of one
+walk of a tree. A call whose output needs more is refused while Git still writes, and `without_answer` holds
+for that refusal too, so a part of a listing is never read as the whole.
+
 A file or directory an archive takes from a tree is opened below its root, directory by directory and
 without following a link (`beneath.rs`). Git gets the file that is held open, not the file's path, and
 `write_patch` copies the patch from Git into its file. [Typed orders](orders.md) holds the protocol and

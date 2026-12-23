@@ -428,7 +428,8 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         filters: settings.filters.clone(),
         merge_drivers: settings.merge_drivers.clone(),
     };
-    let git = ProcessGit::for_orders(state.join("orders"), programs, limit)
+    let locks = state.join("orders");
+    let git = ProcessGit::for_orders(locks, programs, limit, settings.tree_path_bytes)
         .map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);

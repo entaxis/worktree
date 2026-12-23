@@ -447,7 +447,7 @@ impl WorkPort for ProcessGit {
         let tree = ManagedTree::prove(commit.repository, request.tree)?;
         let copy = Copy::new(self.orders()?, request.id).map_err(|error| copy_failed(&error))?;
         Self::finished(copy.git(&tree).args(["read-tree", request.start.as_str()]))?;
-        let ignored = Self::finished(copy.git(&tree).args([
+        let ignored = process::listing(copy.git(&tree).args([
             "ls-files",
             "-z",
             "--others",

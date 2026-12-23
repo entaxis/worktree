@@ -17,7 +17,9 @@
 //! [`KeepSnapshot`]: a kept path is never build layout.
 
 use crate::beneath::open_file;
+use crate::process::Paths;
 use crate::tree::ManagedTree;
+use b10x_worktree::without_answer;
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CACHEDIR_TAG_SIGNATURE, CARGO_MANIFEST, CARGO_PROFILE_DEPS,
     CARGO_PROFILE_MARKER, CARGO_TARGET_METADATA, CARGO_TARGET_TMP, CARGO_UNIT_BUILD,
@@ -96,9 +98,11 @@ pub(crate) struct KeepSnapshot {
 }
 
 impl KeepSnapshot {
-    /// Read the keep files and what they keep. Only a failing Git refuses.
+    /// Read the keep files and what they keep. Only a failing Git refuses, and a tree with more
+    /// paths than this process has [room](Paths) for.
     pub(crate) fn read(tree: &ManagedTree) -> Result<Self, Refusal> {
         Ok(match keep_files(tree.path(), None) {
+            Err(refusal) if without_answer(&refusal) => return Err(refusal),
             Err(invalid) => Self {
                 contents: KeepFiles::new(),
                 invalid: Some(invalid),
@@ -360,51 +364,54 @@ impl Guard {
 
     /// Whether the directory `relative` holds, at any depth, a kept path, a repository, a mount
     /// point, an entry on another device or one that cannot be read. The walk follows no
-    /// symbolic link.
-    fn holds_protected(&self, worktree: &Path, relative: &Path) -> bool {
+    /// symbolic link, and is refused where this process has no [room](Paths) left for the paths.
+    fn holds_protected(&self, worktree: &Path, relative: &Path) -> Result<bool, Refusal> {
         if self.keep.holds_kept(relative) {
-            return true;
+            return Ok(true);
         }
         let directory = worktree.join(relative);
         if git_directory(&directory) || self.mounts.at_or_below(&directory) {
-            return true;
+            return Ok(true);
         }
+        let mut paths = Paths::of_this_process();
+        let above = worktree.as_os_str().len() + 1;
         let mut pending = vec![Place::at(directory)];
         while let Some(current) = pending.pop() {
             let current = current.anchored();
             let Ok(entries) = std::fs::read_dir(&current.address) else {
-                return true;
+                return Ok(true);
             };
             for entry in entries {
                 let Ok(entry) = entry else {
-                    return true;
+                    return Ok(true);
                 };
                 if entry.file_name() == GIT_ENTRY {
-                    return true;
+                    return Ok(true);
                 }
                 let child = current.child(&entry.file_name());
+                paths.take(child.length.saturating_sub(above))?;
                 // Past what Git can name, no keep pattern was asked about the entry: with any
                 // keep file in the tree it may be kept, and a keep file there keeps its directory.
                 if child.beyond_git()
                     && (self.keep.may_keep_beyond_git() || entry.file_name() == KEEP_FILE)
                 {
-                    return true;
+                    return Ok(true);
                 }
                 let Ok(metadata) = std::fs::symlink_metadata(&child.address) else {
-                    return true;
+                    return Ok(true);
                 };
                 if self.foreign_device(&metadata) || !readable(&child.address, &metadata) {
-                    return true;
+                    return Ok(true);
                 }
                 if metadata.is_dir() {
                     if git_directory(&child.address) {
-                        return true;
+                        return Ok(true);
                     }
                     pending.push(child);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// The re-observation immediately before deleting `relative`: whether it is now kept (the
@@ -432,7 +439,7 @@ impl Guard {
         Ok(match self.observe(&path) {
             Observed::Retained => true,
             Observed::Missing | Observed::Unlinkable => false,
-            Observed::Directory => self.holds_protected(worktree, relative),
+            Observed::Directory => self.holds_protected(worktree, relative)?,
         })
     }
 }
@@ -556,10 +563,12 @@ fn device(_metadata: &std::fs::Metadata) -> Option<u64> {
 /// own directory. With a `scope`, those of the directories above it and of every directory at or
 /// below it. The walk follows no symbolic link and enters neither a `.git` entry nor a
 /// repository, whose files are not this tree's. A symbolic link, directory or unreadable file in
-/// a keep file's place refuses as `keep-file-invalid` naming it.
+/// a keep file's place refuses as `keep-file-invalid` naming it. The walk is refused where this
+/// process has no [room](Paths) left for the paths.
 fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusal> {
     let start = scope.unwrap_or(Path::new(""));
     let mut files = keep_files_above(worktree, start)?;
+    let mut paths = Paths::of_this_process();
     let mut pending = vec![(start.to_path_buf(), Place::at(worktree.join(start)))];
     while let Some((directory, place)) = pending.pop() {
         match std::fs::symlink_metadata(&place.address) {
@@ -579,8 +588,10 @@ fn keep_files(worktree: &Path, scope: Option<&Path>) -> Result<KeepFiles, Refusa
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
+            let inner = directory.join(&name);
+            paths.take(inner.as_os_str().len())?;
             if name != GIT_ENTRY && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                pending.push((directory.join(&name), place.child(&name)));
+                pending.push((inner, place.child(&name)));
             }
         }
     }
@@ -671,7 +682,7 @@ fn kept_paths(
             literal.push(scope);
             args.push(literal);
         }
-        tree.output_bytes(args)?
+        tree.listing(args)?
             .split(|byte| *byte == 0)
             .filter(|field| !field.is_empty())
             .map(|field| crate::path_from_git_bytes(field.strip_suffix(b"/").unwrap_or(field)))
@@ -857,7 +868,7 @@ pub(crate) fn signed_tag(directory: &Path) -> bool {
 /// Classify every ignored entry of the tree.
 fn classify_tree(tree: &ManagedTree, guard: &Guard) -> Result<Plan, Refusal> {
     // Only ignored entries count here, and a submodule is none.
-    let status = tree.output_bytes([
+    let status = tree.listing([
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
@@ -872,6 +883,8 @@ fn classify_tree(tree: &ManagedTree, guard: &Guard) -> Result<Plan, Refusal> {
         guard,
         tracked: tracked_paths(tree)?,
         committed: None,
+        paths: Paths::of_this_process(),
+        counted: BTreeSet::new(),
     };
     let mut plan = Plan::default();
     for (relative, _directory) in ignored_entries(&status)? {
@@ -998,9 +1011,26 @@ struct Walk<'a> {
     tracked: BTreeSet<PathBuf>,
     /// HEAD's and the index's paths, read once a candidate needs them ([`head_or_index_paths`]).
     committed: Option<BTreeSet<Vec<u8>>>,
+    /// The room left for the paths of the entries read.
+    paths: Paths,
+    /// The directories whose entries took their room.
+    counted: BTreeSet<PathBuf>,
 }
 
 impl Walk<'_> {
+    /// The names in the directory `relative`. Their paths take their room once, however often the
+    /// directory is read.
+    fn names(&mut self, relative: &Path) -> Result<Vec<OsString>, Refusal> {
+        let names = read_names(&self.worktree.join(relative))?;
+        if self.counted.insert(relative.to_path_buf()) {
+            for name in &names {
+                let path = relative.as_os_str().len() + 1 + name.len();
+                self.paths.take(path)?;
+            }
+        }
+        Ok(names)
+    }
+
     /// Classify one ignored entry: kept, a repository, on another device or unreadable is
     /// retained; a file or symbolic link is `ignored-output`; a directory goes to [`Self::directory`].
     /// `top` marks an entry Git reported itself, the only place a Cargo target is recorded.
@@ -1112,7 +1142,7 @@ impl Walk<'_> {
         kind: CacheKind,
         plan: &mut Plan,
     ) -> Result<(), Refusal> {
-        if self.guard.holds_protected(self.worktree, &relative) {
+        if self.guard.holds_protected(self.worktree, &relative)? {
             self.parts(relative, plan)
         } else {
             plan.discarded.push((relative, kind));
@@ -1123,9 +1153,13 @@ impl Walk<'_> {
     /// Classify each direct entry of the directory `relative` by the general rule. One whose
     /// names cannot be read is retained whole.
     fn parts(&mut self, relative: PathBuf, plan: &mut Plan) -> Result<(), Refusal> {
-        let Ok(mut names) = read_names(&self.worktree.join(&relative)) else {
-            plan.retained.push(relative);
-            return Ok(());
+        let mut names = match self.names(&relative) {
+            Ok(names) => names,
+            Err(refusal) if without_answer(&refusal) => return Err(refusal),
+            Err(_) => {
+                plan.retained.push(relative);
+                return Ok(());
+            }
         };
         names.sort();
         for name in names {
@@ -1162,7 +1196,7 @@ impl Walk<'_> {
                 plan.discarded.push((relative, CacheKind::IgnoredOutput));
                 Ok(false)
             }
-            Observed::Directory if self.guard.holds_protected(self.worktree, &relative) => {
+            Observed::Directory if self.guard.holds_protected(self.worktree, &relative)? => {
                 self.parts(relative, plan)?;
                 Ok(false)
             }
@@ -1181,13 +1215,17 @@ impl Walk<'_> {
         if self.guard.kept(&scratch) || !matches!(self.guard.observe(&path), Observed::Directory) {
             return self.cargo_part(scratch, CacheKind::CargoTargetTmp, plan);
         }
-        if !self.guard.holds_protected(self.worktree, &scratch) {
+        if !self.guard.holds_protected(self.worktree, &scratch)? {
             plan.discarded.push((scratch, CacheKind::CargoTargetTmp));
             return Ok(true);
         }
-        let Ok(mut names) = read_names(&path) else {
-            plan.retained.push(scratch);
-            return Ok(false);
+        let mut names = match self.names(&scratch) {
+            Ok(names) => names,
+            Err(refusal) if without_answer(&refusal) => return Err(refusal),
+            Err(_) => {
+                plan.retained.push(scratch);
+                return Ok(false);
+            }
         };
         names.sort();
         for name in names {
@@ -1199,7 +1237,7 @@ impl Walk<'_> {
     /// Classify the children of a tagged target, or of a target-triple directory below one.
     fn cargo_target(&mut self, relative: &Path, tagged: bool) -> Result<TargetShape, Refusal> {
         let directory = self.worktree.join(relative);
-        let mut children = read_names(&directory)?;
+        let mut children = self.names(relative)?;
         children.sort();
         let mut inner = Plan::default();
         let mut found_profile = false;
@@ -1419,19 +1457,22 @@ fn cargo_metadata(directory: &Path, name: &std::ffi::OsStr) -> bool {
     })
 }
 
-fn read_names(directory: &Path) -> Result<Vec<std::ffi::OsString>, Refusal> {
-    std::fs::read_dir(directory)
-        .and_then(|entries| {
-            entries
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect()
-        })
-        .map_err(|error| {
-            Refusal::new(
-                "cache-classification-failed",
-                format!("{}: {error}", directory.display()),
-            )
-        })
+/// The names in `directory`, as long as this process has [room](Paths) for them.
+fn read_names(directory: &Path) -> Result<Vec<OsString>, Refusal> {
+    let failed = |error: std::io::Error| {
+        Refusal::new(
+            "cache-classification-failed",
+            format!("{}: {error}", directory.display()),
+        )
+    };
+    let mut paths = Paths::of_this_process();
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        paths.take(name.len())?;
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn real_directory(path: &Path) -> bool {
@@ -1846,9 +1887,10 @@ mod tests {
         // One at any depth below a directory counts, as a `.git` does.
         let scratch = root.path().join("scratch");
         std::fs::create_dir_all(scratch.join("deep")).unwrap();
-        assert!(!guard.holds_protected(root.path(), Path::new("scratch")));
+        let protected = || guard.holds_protected(root.path(), Path::new("scratch"));
+        assert!(!protected().unwrap());
         std::fs::rename(&bare, scratch.join("deep/remote.git")).unwrap();
-        assert!(guard.holds_protected(root.path(), Path::new("scratch")));
+        assert!(protected().unwrap());
     }
 
     /// A profile of unit directories, as Cargo 1.100 lays one out: `build/<package>/<unit>/`
@@ -2023,13 +2065,14 @@ mod tests {
             device: device(&std::fs::symlink_metadata(root.path()).unwrap()),
             ..Guard::structural()
         };
-        assert!(!root_device.holds_protected(root.path(), Path::new("mounted")));
+        let mounted = Path::new("mounted");
+        assert!(!root_device.holds_protected(root.path(), mounted).unwrap());
         let below = Guard {
             device: device(&std::fs::symlink_metadata(root.path()).unwrap())
                 .map(|device| device ^ 1),
             ..Guard::structural()
         };
-        assert!(below.holds_protected(root.path(), Path::new("mounted")));
+        assert!(below.holds_protected(root.path(), mounted).unwrap());
     }
 
     /// A mount point `mountinfo` lists at or below an entry keeps it, whatever its device: a
@@ -2054,8 +2097,9 @@ mod tests {
             guard.observe(&root.path().join("scratch/mnt")),
             Observed::Retained
         ));
-        assert!(guard.holds_protected(root.path(), Path::new("scratch")));
-        assert!(!guard.holds_protected(root.path(), Path::new("other")));
+        let protected = |path: &str| guard.holds_protected(root.path(), Path::new(path));
+        assert!(protected("scratch").unwrap());
+        assert!(!protected("other").unwrap());
         assert!(matches!(
             guard.observe(&root.path().join("other")),
             Observed::Directory

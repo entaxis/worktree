@@ -37,6 +37,8 @@ const COUNT: &str = "WORKTREE_TEST_GIT_COUNT";
 const GATE: &str = "WORKTREE_TEST_GATE";
 /// The directory of a tree that a link takes the place of while Git hashes files.
 const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
+/// The directory of a tree that is filled during an order.
+const FILLED: &str = "WORKTREE_TEST_FILLED";
 
 const RIGHT: &str = "checkouts.orders.test";
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -127,6 +129,7 @@ const CASES: &[(&str, fn())] = &[
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
+    ("paths_that_come_later_have_the_same_bound", later_paths),
     (
         "finish_leaves_three_archives_set_aside_to_an_operator",
         archives_aside,
@@ -246,6 +249,13 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             leave_half_made(args, when);
             kill_the_service();
         }
+        "fill" => {
+            let (word, kind) = when.split_once(':').unwrap();
+            if args.iter().any(|arg| arg == word) {
+                fill(kind);
+            }
+            return real(args);
+        }
         "stall" if args.iter().any(|arg| arg == when) => {
             let Ok(gate) = TcpStream::connect(std::env::var(GATE).unwrap()) else {
                 return real(args);
@@ -273,6 +283,23 @@ fn wait_for_the_test() {
     let mut gate = TcpStream::connect(std::env::var(GATE).unwrap()).unwrap();
     gate.write_all(b"here").unwrap();
     gate.read_to_end(&mut Vec::new()).unwrap();
+}
+
+/// Fill the directory of [`FILLED`], where it stands and is empty, with entries of one `kind`.
+/// Their paths have more than 40000 bytes together.
+fn fill(kind: &str) {
+    let place = PathBuf::from(std::env::var_os(FILLED).unwrap());
+    if !std::fs::read_dir(&place).is_ok_and(|mut entries| entries.next().is_none()) {
+        return;
+    }
+    for number in 0..200 {
+        let entry = place.join(format!("{number:0200}"));
+        if kind == "directories" {
+            std::fs::create_dir(entry).unwrap();
+        } else {
+            std::fs::write(entry, "").unwrap();
+        }
+    }
 }
 
 /// Whether the last name of the path `arg` starts with `start`.
@@ -2019,6 +2046,43 @@ fn tree_paths() {
     assert_eq!(caller.answer(&finish("a")), refused);
     std::fs::remove_file(tree.join(name(left + 1))).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+/// The tree is walked once before Git looks at it. What is added after that walk is counted by
+/// every listing and every walk that comes after it.
+fn later_paths() {
+    let world = World::new();
+    world.change_setting("tree_path_bytes = 3000000", "tree_path_bytes = 20000");
+    // Git lists files, and no empty directory.
+    for step in [
+        "fill:status:files",
+        "fill:--others:files",
+        "fill:--others:directories",
+    ] {
+        let id = step.replace(':', "-").replace("--", "");
+        let place = world.base().join(&id);
+        let mut command = world.service(step);
+        command.env(FILLED, &place);
+        let service = World::listening(command).unwrap();
+        let mut caller = world.call(&service);
+        assert_eq!(caller.state(&world.make(&id)), "made");
+        let tree = world.tree(&id);
+        std::fs::write(tree.join("note"), "kept\n").unwrap();
+        std::fs::create_dir(tree.join("filled")).unwrap();
+        std::os::unix::fs::symlink(tree.join("filled"), &place).unwrap();
+
+        let refused = refusal("finish", &id, "tree-paths-too-large");
+        assert_eq!(caller.answer(&finish(&id)), refused, "{step}");
+        let entries = std::fs::read_dir(tree.join("filled")).unwrap().count();
+        assert_eq!(entries, 200, "{step}");
+        assert_eq!(caller.state(&look(&id)), "made");
+        assert_eq!(world.archives(&id), [] as [String; 0]);
+
+        std::fs::remove_file(&place).unwrap();
+        std::fs::remove_dir_all(tree.join("filled")).unwrap();
+        assert_eq!(caller.state(&finish(&id)), "finished", "{step}");
+        assert!(world.patch(&id).contains("+kept\n"));
+    }
 }
 
 fn swapped() {

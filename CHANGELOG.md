@@ -20,6 +20,8 @@
   `b10x-worktree` has `without_answer` for such a refusal.
 - The setting `tree_path_bytes` bounds the paths of a tree's entries together, and `finish` and `keep` refuse
   a tree above it as `tree-paths-too-large`. `GitPort::require_finishable` takes both bounds as `TreeBounds`.
+  What the service takes from one listing of Git, and each later walk of the tree, has the same bound.
+  `ProcessGit::for_orders` takes it as its last argument, and `without_answer` is true for the refusal.
 - `worktree serve` has 16 places for callers and 16 for handshakes. The oldest handshake that is not done
   gives way to a new connection.
 - `finish` of `worktree serve` is refused as `archives-set-aside` while three archives of its tree are set

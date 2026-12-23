@@ -10,21 +10,36 @@
 //! gone. It says over a pipe of its own how Git ended, and its exit code is Git's only when it did;
 //! every other call is refused as [`GIT_WITHOUT_ANSWER`]. A guard needs Linux 5.3, so orders are
 //! served there alone.
+//!
+//! What such a process takes from one call has a bound as well: the paths in it have the same
+//! [room](Paths) as those one walk of a tree finds, and of the errors the beginning is kept.
 
-use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT};
+use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT, TREE_PATHS_TOO_LARGE};
 use b10x_worktree_domain::Refusal;
-use std::io::{Error, PipeReader, PipeWriter, Read as _, Result as IoResult, Write as _};
+use std::io::{Error, ErrorKind, PipeReader, PipeWriter, Read, Result as IoResult, Write as _};
+use std::num::NonZeroU64;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-/// The time limit of a Git call in a process that serves orders.
-static LIMIT: OnceLock<Duration> = OnceLock::new();
+/// What a process that serves orders is held to.
+struct Bounds {
+    /// The longest a Git call may take.
+    limit: Duration,
+    /// The most bytes the paths may have together that one listing or one walk finds.
+    paths: NonZeroU64,
+}
 
-/// From now on this process serves orders, and `limit` is the longest a Git call of it may take.
-pub(crate) fn serve_orders(limit: Duration) -> Result<(), Refusal> {
-    LIMIT.set(limit).map_err(|_| {
+static BOUNDS: OnceLock<Bounds> = OnceLock::new();
+
+/// The most bytes that are kept of what a call writes to its standard error.
+const ERRORS: u64 = 64 * 1024;
+
+/// From now on this process serves orders. `limit` is the longest a Git call of it may take, and
+/// `paths` the most bytes of paths it takes from one listing or finds in one walk.
+pub(crate) fn serve_orders(limit: Duration, paths: NonZeroU64) -> Result<(), Refusal> {
+    BOUNDS.set(Bounds { limit, paths }).map_err(|_| {
         Refusal::new(
             "orders-already-served",
             "this process already has an adapter for orders",
@@ -34,7 +49,38 @@ pub(crate) fn serve_orders(limit: Duration) -> Result<(), Refusal> {
 
 /// Whether this process serves orders.
 pub(crate) fn serves_orders() -> bool {
-    LIMIT.get().is_some()
+    BOUNDS.get().is_some()
+}
+
+/// The room for the paths that one listing or one walk finds.
+pub(crate) struct Paths {
+    most: u64,
+    left: u64,
+}
+
+impl Paths {
+    pub(crate) fn within(most: u64) -> Self {
+        Self { most, left: most }
+    }
+
+    /// The room in this process. Where it serves no orders, there is always some left.
+    pub(crate) fn of_this_process() -> Self {
+        Self::within(BOUNDS.get().map_or(u64::MAX, |bounds| bounds.paths.get()))
+    }
+
+    /// Take the room of a path of `bytes`, or of a part of one.
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<(), Refusal> {
+        self.left = self.left.checked_sub(bytes as u64).ok_or_else(|| {
+            Refusal::new(
+                TREE_PATHS_TOO_LARGE,
+                format!(
+                    "the paths are longer together than the {} bytes the settings allow",
+                    self.most
+                ),
+            )
+        })?;
+        Ok(())
+    }
 }
 
 /// The first argument this program is started with to be the [`guard`] of a Git call.
@@ -279,10 +325,66 @@ fn failed(message: &str) -> Refusal {
     Refusal::new("git-command-failed", message)
 }
 
-/// Everything a process writes to its standard output.
-pub(crate) fn everything(mut output: ChildStdout) -> IoResult<Vec<u8>> {
+/// The most bytes beside the path in a record of a listing: the ids of two objects, their modes
+/// and a state.
+const BESIDE_IN_A_RECORD: usize = 160;
+/// The same where a listing holds paths and at most their state: two letters and a space before the
+/// path, a slash and the end of the record after it.
+const BESIDE_A_PATH: usize = 5;
+
+/// Everything a process writes to its standard output, as long as there is [room](Paths) for the
+/// paths in it.
+pub(crate) fn everything(output: ChildStdout) -> IoResult<Vec<u8>> {
+    read(output, BESIDE_IN_A_RECORD)
+}
+
+/// The same for a command that lists paths and at most their state, once it succeeded.
+pub(crate) fn listing(command: &mut Command) -> Result<Vec<u8>, Refusal> {
+    run(command, Input::Nothing, |output| {
+        read(output, BESIDE_A_PATH)
+    })?
+    .success()
+}
+
+fn read(mut output: ChildStdout, beside: usize) -> IoResult<Vec<u8>> {
+    if serves_orders() {
+        return read_records(output, beside, Paths::of_this_process());
+    }
     let mut bytes = Vec::new();
     output.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read `output` to its end, or until its paths have no `room` left. A record ends with a NUL or a
+/// line feed. It takes the bytes it has beyond `beside`, and one at least.
+fn read_records(mut output: impl Read, beside: usize, mut room: Paths) -> IoResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut part = vec![0; 64 * 1024];
+    let mut record = 0;
+    loop {
+        let read = match output.read(&mut part) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => &part[..read],
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        for byte in read {
+            let ends = matches!(byte, 0 | b'\n');
+            if ends || record >= beside {
+                room.take(1).map_err(Error::other)?;
+            }
+            record = if ends { 0 } else { record + 1 };
+        }
+        bytes.extend_from_slice(read);
+    }
+}
+
+/// The beginning of what a process writes to its standard error. The rest is read for the process
+/// to go on, and dropped.
+fn beginning(mut errors: impl Read) -> IoResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    errors.by_ref().take(ERRORS).read_to_end(&mut bytes)?;
+    std::io::copy(&mut errors, &mut std::io::sink())?;
     Ok(bytes)
 }
 
@@ -295,13 +397,13 @@ enum Part<T> {
 }
 
 /// Run `command` to its end, or to its limit. `take` reads its standard output while `input` is
-/// written, so that neither pipe fills.
+/// written, so that neither pipe fills. A refusal in an error of `take` is the refusal of the call.
 pub(crate) fn run<T: Send + 'static>(
     command: &mut Command,
     input: Input,
     take: impl FnOnce(ChildStdout) -> IoResult<T> + Send + 'static,
 ) -> Result<Ended<T>, Refusal> {
-    let limit = LIMIT.get().copied();
+    let limit = BOUNDS.get().map(|bounds| bounds.limit);
     let writer = match input {
         Input::Nothing => {
             command.stdin(Stdio::null());
@@ -339,11 +441,8 @@ pub(crate) fn run<T: Send + 'static>(
     if let Some(stdout) = child.stdout.take() {
         part(Box::new(move || Part::Taken(take(stdout))));
     }
-    if let Some(mut stderr) = child.stderr.take() {
-        part(Box::new(move || {
-            let mut errors = Vec::new();
-            Part::Errors(stderr.read_to_end(&mut errors).map(|_| errors))
-        }));
+    if let Some(stderr) = child.stderr.take() {
+        part(Box::new(move || Part::Errors(beginning(stderr))));
     }
     #[cfg(unix)]
     if until.is_some() {
@@ -395,9 +494,13 @@ pub(crate) fn run<T: Send + 'static>(
             fed,
             killed,
         }),
-        Err(error) if killed => Err(without(&error.to_string())),
-        Err(_) if !status.success() => Err(failed(String::from_utf8_lossy(&errors).trim())),
-        Err(error) => Err(failed(&error.to_string())),
+        Err(error) => Err(match error.downcast::<Refusal>() {
+            // Git may have ended only because nobody read its output any more.
+            Ok(refusal) => refusal,
+            Err(error) if killed => without(&error.to_string()),
+            Err(_) if !status.success() => failed(String::from_utf8_lossy(&errors).trim()),
+            Err(error) => failed(&error.to_string()),
+        }),
     }
 }
 
@@ -438,5 +541,34 @@ mod tests {
         for release in ["5.2.21", "4.19.0-9", "2.6.66", "5", "5.", "", "rolling"] {
             assert!(!is_late_enough(release), "{release}");
         }
+    }
+
+    #[test]
+    fn a_listing_is_read_as_long_as_its_paths_have_room() {
+        let refused = |listing: &mut dyn Read, most| {
+            read_records(listing, BESIDE_A_PATH, Paths::within(most))
+                .err()
+                .map(|error| error.downcast::<Refusal>().unwrap().code)
+        };
+        // Three bytes for the directory, and one for the record that is no longer than what may
+        // stand beside a path.
+        let listing = b"?? abc/\0 M b\0";
+        assert_eq!(refused(&mut listing.as_slice(), 4), None);
+        let above = refused(&mut listing.as_slice(), 3);
+        assert_eq!(above.as_deref(), Some(TREE_PATHS_TOO_LARGE));
+        // A record without an end is counted too, and an output without one is not read on.
+        assert_eq!(refused(&mut [b'x'; 25].as_slice(), 20), None);
+        assert!(refused(&mut [b'x'; 25].as_slice(), 19).is_some());
+        assert!(refused(&mut std::io::repeat(0), 1000).is_some());
+        assert!(refused(&mut std::io::repeat(b'x'), 1000).is_some());
+    }
+
+    #[test]
+    fn the_beginning_of_the_errors_is_kept() {
+        let long = ERRORS + 1000;
+        let mut errors = std::io::repeat(b'x').take(long);
+        let kept = beginning(&mut errors).unwrap();
+        assert_eq!(kept.len() as u64, ERRORS);
+        assert_eq!(errors.limit(), 0, "the rest was read");
     }
 }

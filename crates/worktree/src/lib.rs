@@ -36,7 +36,7 @@ pub const GIT_UNAVAILABLE: &str = "git-unavailable";
 /// orders allow.
 pub const TREE_TOO_LARGE: &str = "tree-too-large";
 /// Refusal code of a tree whose entries have paths that are longer together than the settings of
-/// a service for orders allow.
+/// a service for orders allow, and of a Git call that lists as much for such a service.
 pub const TREE_PATHS_TOO_LARGE: &str = "tree-paths-too-large";
 /// Refusal code of a tree with submodules nested deeper than this tool looks.
 pub const SUBMODULES_TOO_DEEP: &str = "submodules-too-deep";
@@ -47,11 +47,17 @@ pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
 pub const FILE_NOT_REGULAR: &str = "file-not-regular";
 
-/// Whether `refusal` is that of a Git call which ended without an answer of Git. Such a refusal
-/// says nothing about what the call asked.
+/// Whether `refusal` is that of a Git call which ended without an answer of Git, or whose answer
+/// was not read to its end. Such a refusal says nothing about what the call asked.
 #[must_use]
 pub fn without_answer(refusal: &Refusal) -> bool {
-    [TIME_LIMIT, GIT_WITHOUT_ANSWER, GIT_UNAVAILABLE].contains(&refusal.code.as_str())
+    [
+        TIME_LIMIT,
+        GIT_WITHOUT_ANSWER,
+        GIT_UNAVAILABLE,
+        TREE_PATHS_TOO_LARGE,
+    ]
+    .contains(&refusal.code.as_str())
 }
 
 /// How large a tree may be that an order reads.

@@ -181,6 +181,15 @@ impl ManagedTree {
         ProcessGit::finished(self.git().args(args))
     }
 
+    /// What Git writes in the tree for a command that lists paths and at most their state.
+    pub(crate) fn listing<I, S>(&self, args: I) -> Result<Vec<u8>, Refusal>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        process::listing(self.git().args(args))
+    }
+
     pub(crate) fn output<I, S>(&self, args: I) -> Result<String, Refusal>
     where
         I: IntoIterator<Item = S>,
@@ -195,7 +204,7 @@ impl ManagedTree {
     /// Git answers for a submodule by running `git status` inside it, with the submodule's own
     /// settings. It is told not to, and [`submodule_changed`] answers instead.
     pub(crate) fn status(&self, options: &[&str]) -> Result<Vec<u8>, Refusal> {
-        let mut status = self.output_bytes(
+        let mut status = self.listing(
             [
                 "--no-optional-locks",
                 "status",
@@ -441,7 +450,7 @@ impl SubmoduleView {
     }
 
     fn changed(&self, checkout: &Checkout) -> Result<bool, Refusal> {
-        let status = ProcessGit::finished(self.git(&checkout.place).args([
+        let status = process::listing(self.git(&checkout.place).args([
             "--no-optional-locks",
             "status",
             "--porcelain=v1",

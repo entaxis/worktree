@@ -102,6 +102,7 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
         state.join("orders"),
         OrderPrograms::default(),
         Duration::from_secs(1000),
+        whole(1_000_000),
     )
     .unwrap();
     let manager =

@@ -17,6 +17,7 @@ use b10x_worktree_domain::{
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -90,8 +91,10 @@ impl ProcessGit {
     /// linked tree holds a lock file below `locks`, and what counts as held is what the refs
     /// of the repository hold, without asking a remote. No Git call of the process takes longer
     /// than `limit`, has a setting from the environment (`GIT_*`) or asks a remote, but for a
-    /// checkout in a partial clone. This holds for the whole process, so there is one such adapter
-    /// in it and no other.
+    /// checkout in a partial clone. A listing of Git or a walk of a tree with more than `path_bytes`
+    /// of paths is refused as [`TREE_PATHS_TOO_LARGE`](b10x_worktree::TREE_PATHS_TOO_LARGE); it is
+    /// the bound the desk has in its [`TreeBounds`](b10x_worktree::TreeBounds). This holds for the
+    /// whole process, so there is one such adapter in it and no other.
     ///
     /// Refuses on any system but Linux 5.3 or later, with Git 2.54, which takes hooks from the
     /// configuration and has no switch for all hooks of an event, and with an entry of `PATH` that is
@@ -101,6 +104,7 @@ impl ProcessGit {
         locks: PathBuf,
         programs: OrderPrograms,
         limit: Duration,
+        path_bytes: NonZeroU64,
     ) -> Result<Self, Refusal> {
         process::require_system()?;
         // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
@@ -111,7 +115,7 @@ impl ProcessGit {
                 format!("PATH has the entry `{}`", entry.display()),
             ));
         }
-        process::serve_orders(limit)?;
+        process::serve_orders(limit, path_bytes)?;
         let version = Self::finished(git().arg("version"))?;
         if version.starts_with(b"git version 2.54.") {
             return Err(Refusal::new(

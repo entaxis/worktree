@@ -6,9 +6,8 @@
 //! of the tree. Elsewhere each directory is looked at before the path is used.
 
 use crate::cache::GIT_PATH_LIMIT;
-use b10x_worktree::{
-    FILE_NOT_REGULAR, TREE_PATHS_TOO_LARGE, TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds,
-};
+use crate::process::Paths;
+use b10x_worktree::{FILE_NOT_REGULAR, TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds};
 use b10x_worktree_domain::{KEEP_FILE, Refusal};
 use std::ffi::OsStr;
 use std::fs::{DirEntry, File, OpenOptions};
@@ -221,13 +220,15 @@ fn most_descriptors() -> Option<u64> {
 /// Visit every entry below `start`, a directory below `root`; an empty path is `root` itself.
 ///
 /// `visit` gets the path of an entry relative to `root`, and says of a directory whether to go
-/// into it. However deep directories lie, one is open at a time, and none beyond `reach` is.
+/// into it. However deep directories lie, one is open at a time, and none beyond `reach` is. The
+/// walk ends where this process has no [room](Paths) left for the paths.
 pub(crate) fn walk(
     root: &Path,
     start: &Path,
     reach: Reach,
     mut visit: impl FnMut(&Path, &DirEntry) -> Result<bool, Refusal>,
 ) -> Result<(), Refusal> {
+    let mut paths = Paths::of_this_process();
     let mut pending = vec![(start.to_path_buf(), start.components().count() as u64)];
     while let Some((relative, level)) = pending.pop() {
         let path = root.join(&relative);
@@ -237,6 +238,7 @@ pub(crate) fn walk(
         for entry in std::fs::read_dir(directory.address()).map_err(failed)? {
             let entry = entry.map_err(failed)?;
             let inner = relative.join(entry.file_name());
+            paths.take(inner.as_os_str().len())?;
             if visit(&inner, &entry)? {
                 pending.push((inner, level + 1));
             }
@@ -250,7 +252,7 @@ pub(crate) struct Room<'a> {
     root: &'a Path,
     largest: &'a TreeBounds,
     files: u64,
-    paths: u64,
+    paths: Paths,
 }
 
 impl<'a> Room<'a> {
@@ -259,7 +261,7 @@ impl<'a> Room<'a> {
             root,
             largest,
             files: largest.bytes.get(),
-            paths: largest.path_bytes.get(),
+            paths: Paths::within(largest.path_bytes.get()),
         }
     }
 
@@ -270,19 +272,7 @@ impl<'a> Room<'a> {
 
     /// Take the room of an entry, whatever it is: that of its path from the root.
     pub(crate) fn entry(&mut self, path: &Path) -> Result<(), Refusal> {
-        let length = path.as_os_str().len() as u64;
-        self.paths = self.paths.checked_sub(length).ok_or_else(|| {
-            Refusal::new(
-                TREE_PATHS_TOO_LARGE,
-                format!(
-                    "{}: the paths of its entries are longer together than the {} bytes the \
-                     settings allow",
-                    self.root.display(),
-                    self.largest.path_bytes
-                ),
-            )
-        })?;
-        Ok(())
+        self.paths.take(path.as_os_str().len())
     }
 
     /// Take the room of a file or a link of `length` bytes.
@@ -332,6 +322,7 @@ pub(crate) fn require_finishable(root: &Path, largest: &TreeBounds) -> Result<()
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use b10x_worktree::TREE_PATHS_TOO_LARGE;
     use std::os::unix::fs::symlink;
 
     #[test]

@@ -876,11 +876,10 @@ fn list_files(
     // listing includes ignored files.
     let empty = scratch.path("empty-index");
     let index = index.unwrap_or(&empty);
-    let listing = run(
+    let listing = process::listing(
         scratch
             .git_in(tree, Some(index))
             .args(["ls-files", "-z", "--others"]),
-        None,
     )?;
     let mut paths = Vec::new();
     let mut roots = Vec::new();
@@ -899,7 +898,7 @@ fn list_files(
             None => paths.push(path.to_vec()),
         }
     }
-    let unlisted = unlisted_roots(tree.path(), &roots);
+    let unlisted = unlisted_roots(tree.path(), &roots)?;
     if unlisted.is_empty() {
         roots.sort();
         return Ok((paths, roots));
@@ -931,46 +930,46 @@ fn below_any(path: &[u8], roots: &PathSet) -> bool {
 /// `HEAD` is gone) reach neither the patch nor an image. Imaging the directory that holds it
 /// keeps them. The walk does not descend below such a directory or a listed root: its image holds
 /// everything below it. A `.git` that is a file or a symbolic link makes no root, and a directory
-/// the walk cannot read adds none; [`crate::hidden`] refuses removal for either.
-fn unlisted_roots(worktree: &Path, listed: &[Vec<u8>]) -> NestedRoots {
-    fn walk(worktree: &Path, relative: &[u8], listed: &PathSet, found: &mut NestedRoots) {
-        let directory = worktree.join(OsStr::from_bytes(relative));
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            return;
+/// the walk cannot read adds none; [`crate::hidden`] refuses removal for either. It is refused
+/// where this process has no [room](process::Paths) left for the paths of the entries.
+fn unlisted_roots(worktree: &Path, listed: &[Vec<u8>]) -> Result<NestedRoots, Refusal> {
+    let listed = listed.iter().cloned().collect::<PathSet>();
+    let mut paths = process::Paths::of_this_process();
+    let mut found = Vec::new();
+    let mut pending = vec![Vec::<u8>::new()];
+    while let Some(relative) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(worktree.join(OsStr::from_bytes(&relative))) else {
+            continue;
         };
         let mut children = Vec::new();
+        let mut is_root = false;
         for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
-                continue;
-            }
             let name = entry.file_name();
-            if name == ".git" {
-                if relative.is_empty() {
-                    continue;
-                }
-                found.push(relative.to_vec());
-                return;
-            }
-            let mut child = relative.to_vec();
+            let mut child = relative.clone();
             if !child.is_empty() {
                 child.push(b'/');
             }
             child.extend_from_slice(name.as_bytes());
-            if !listed.contains(&child) {
+            paths.take(child.len())?;
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if name == ".git" {
+                if !relative.is_empty() {
+                    is_root = true;
+                    break;
+                }
+            } else if !listed.contains(&child) {
                 children.push(child);
             }
         }
-        for child in children {
-            walk(worktree, &child, listed, found);
+        if is_root {
+            found.push(relative);
+        } else {
+            pending.append(&mut children);
         }
     }
-    let listed = listed.iter().cloned().collect::<PathSet>();
-    let mut found = Vec::new();
-    walk(worktree, b"", &listed, &mut found);
-    found
+    Ok(found)
 }
 
 /// The most files held open for Git that it has not hashed yet.

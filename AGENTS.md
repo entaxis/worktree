@@ -263,7 +263,9 @@ independent policy: every decision must come from the public façade.
   service comes from `tree::git` and runs through `process::run`: it has the time limit, no `GIT_*` of
   the environment, no transport, and a guard that ends it with the service and says that Git ended. Code
   that reads a "no" of Git out of an exit code or a refusal asks `Ended::answered` or `without_answer`
-  first. A file or directory
+  first. One listing of Git and one walk of a tree find no more paths than `tree_path_bytes` allows:
+  a command that lists paths alone runs through `process::listing`, and a walk takes the room of each
+  entry (`process::Paths`). A file or directory
   an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a
   walk holds one directory open.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
