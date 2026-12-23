@@ -780,6 +780,14 @@ fn no_orders() {
             r#"{"version":1,"service":"worktree","order":"look","id":"a"}"#,
             "order-not-readable",
         ),
+        (
+            r#"{"version":1,"order":"look","id":"a","purpose":null}"#,
+            "order-not-readable",
+        ),
+        (
+            r#"{"version":1,"order":"finish","id":"a","commit":null}"#,
+            "order-not-readable",
+        ),
         (r#"{"version":2,"do":"look"}"#, "version-not-supported"),
         (
             r#"{"version":1,"order":"remove","id":"a"}"#,

@@ -4,7 +4,7 @@
 //! [`CommitId`], so nothing a caller wrote reaches Git or a path outside their alphabets.
 
 use crate::WorktreeId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
@@ -114,8 +114,15 @@ pub struct OrderMessage {
     version: u64,
     order: String,
     id: String,
+    #[serde(default, deserialize_with = "written")]
     purpose: Option<String>,
+    #[serde(default, deserialize_with = "written")]
     commit: Option<String>,
+}
+
+/// A field that a line may leave out and that is a string where it stands, never `null`.
+fn written<'de, D: Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(field).map(Some)
 }
 
 /// The version alone, read from a line that is not of this version.
@@ -474,6 +481,9 @@ mod tests {
         for line in [
             r#"{"version":1,"order":"look","id":"a","force":true}"#,
             r#"{"version":1,"order":"look","id":"a","id":"b"}"#,
+            r#"{"version":1,"order":"look","id":"a","purpose":null}"#,
+            r#"{"version":1,"order":"finish","id":"a","commit":null}"#,
+            r#"{"version":1,"order":"make","id":"a","purpose":"b","commit":null}"#,
             r#"{"version":1,"order":"look"}"#,
             r#"{"version":"1","order":"look","id":"a"}"#,
             r#"{"version":1.0,"order":"look","id":"a"}"#,

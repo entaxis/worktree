@@ -84,7 +84,8 @@ unfinished last line is no order.
 | `purpose` | `make` | The same form as `id`. |
 | `commit` | `make` | The full commit id: 40 or 64 of `0`-`9` and `a`-`f`. |
 
-The fields may come in any order. A missing, unknown or repeated field is `order-not-readable`.
+The fields may come in any order. A missing, unknown or repeated field is `order-not-readable`, and so is
+one that another order has or that is `null`.
 
 ### Answers
 
