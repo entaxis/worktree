@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         ("one_service_serves_a_registry", one_service),
         ("a_service_that_cannot_accept_ends", no_descriptor),
         ("no_hook_starts", no_hooks),
-        ("a_filter_in_the_tree_is_refused", filters),
+        ("a_filter_is_named_by_an_absolute_path", filters),
         ("a_filter_nobody_listed_is_refused", other_filters),
         ("only_so_many_trees_stand_at_once", trees_at_once),
         ("the_settings_are_checked_at_the_start", settings),
@@ -1468,36 +1468,63 @@ fn filters() {
     assert_eq!(world.started(), "tools/filter\n", "Git itself starts it");
 
     world.allow_filter("own");
+    let outside = world.base().join("filter");
+    world.program(&outside);
+    let outside = outside.to_str().unwrap();
+    let refused_commands = [
+        "tools/filter".to_owned(),
+        "cat".to_owned(),
+        format!("sh {outside}"),
+        format!("{outside} ./tools/filter"),
+        format!("{outside} --settings=tools/filter"),
+    ];
+    for command in &refused_commands {
+        world.set("filter.own.smudge", command);
+        let (code, message) = world.not_started("");
+        assert_eq!(code, "filter-not-allowed", "{command}");
+        assert!(message.contains(command), "{message}");
+    }
+
+    world.set("filter.own.smudge", outside);
     let service = world.serve();
     let mut caller = world.call(&service);
-    for command in [
-        "tools/filter",
-        "sh ./tools/filter",
-        "sh -c 'cd tools; sh filter'",
-    ] {
+    for command in &refused_commands {
         world.set("filter.own.smudge", command);
-        let refused = refusal("make", "a", "filter-in-tree");
+        let refused = refusal("make", "a", "filter-not-allowed");
         assert_eq!(caller.answer(&world.make("a")), refused, "{command}");
         assert_eq!(caller.state(&look("a")), "interrupted");
         world.has_no_record("a");
     }
+    let in_tree = world.base().join("state/worktree/trees/test/demo/a/tools");
+    world.set(
+        "filter.own.smudge",
+        in_tree.join("filter").to_str().unwrap(),
+    );
+    let refused = refusal("make", "a", "filter-in-tree");
+    assert_eq!(caller.answer(&world.make("a")), refused);
+    world.has_no_record("a");
     assert_eq!(world.started(), "");
 
-    let outside = world.base().join("filter");
-    world.program(&outside);
-    world.set("filter.own.smudge", outside.to_str().unwrap());
+    // The operator chose these words. That the commit has files of the same names changes nothing.
+    let named = format!("{outside} tools source --settings=source -fsource");
+    world.set("filter.own.smudge", &named);
     let made = caller.answer(&world.make("a"));
-    assert_eq!(world.started().trim_end(), outside.to_str().unwrap());
+    assert_eq!(world.started().trim_end(), outside);
     world.assert_one_tree("a", &made);
+    assert_eq!(world.tree("a").join("tools"), in_tree);
 
-    world.set("filter.own.clean", "tools/filter");
     let filtered = world.tree("a").join("with.own");
     std::fs::write(filtered, "changed\n").unwrap();
-    let refused = refusal("finish", "a", "filter-in-tree");
-    assert_eq!(caller.answer(&finish("a")), refused);
-    assert_eq!(caller.state(&look("a")), "made");
+    for (command, name) in [
+        ("tools/filter", "filter-not-allowed"),
+        (in_tree.join("filter").to_str().unwrap(), "filter-in-tree"),
+    ] {
+        world.set("filter.own.clean", command);
+        assert_eq!(caller.answer(&finish("a")), refusal("finish", "a", name));
+        assert_eq!(caller.state(&look("a")), "made");
+    }
     assert_eq!(world.started(), "");
-    world.set("filter.own.clean", outside.to_str().unwrap());
+    world.set("filter.own.clean", &named);
     assert_eq!(caller.state(&finish("a")), "finished");
 }
 
@@ -1518,7 +1545,7 @@ fn other_filters() {
     let mut caller = world.call(&service);
     let made = caller.answer(&world.make("a"));
     world.assert_one_tree("a", &made);
-    world.set("filter.own.clean", "cat");
+    world.set("filter.own.clean", "/bin/cat");
     for part in ["clean", "smudge", "process"] {
         let key = format!("filter.own.er.{part}");
         world.set(&key, "cat");

@@ -8,7 +8,9 @@ use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git, may_fetch};
 use crate::{ProcessGit, gitfile_points_into};
 use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, FILTER_NOT_ALLOWED, GitPort as _};
-use b10x_worktree_domain::{CreatePlan, Refusal, WorktreeId, runs_file_of_tree};
+use b10x_worktree_domain::{
+    CreatePlan, Refusal, WorktreeId, filter_command_defect, filter_names_tree,
+};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -277,15 +279,15 @@ impl ProcessGit {
         )
     }
 
-    /// Refuse a filter of the repository's settings that `allowed` does not name, and one that
-    /// would run a file of `tree`: a path, and the commit the tree there stands at or will.
+    /// Refuse a filter of the repository's settings that `allowed` does not name, one whose
+    /// command has a defect, and one that names a file of the tree at `tree`.
     pub(crate) fn only_filters(
         repository: &Path,
         allowed: &BTreeSet<String>,
-        tree: Option<(&Path, &str)>,
+        tree: Option<&Path>,
     ) -> Result<(), Refusal> {
         // A tree that stands can have settings of its own.
-        let standing = tree.and_then(|(path, _)| ManagedTree::prove(repository, path).ok());
+        let standing = tree.and_then(|path| ManagedTree::prove(repository, path).ok());
         let in_repository = || {
             let mut command = git();
             command.arg("-C").arg(repository);
@@ -294,58 +296,24 @@ impl ProcessGit {
         let mut command = standing
             .as_ref()
             .map_or_else(in_repository, ManagedTree::git);
-        let filters = Self::filters(&mut command)?;
-        if let Some(Filter { name, key, .. }) = filters
-            .iter()
-            .find(|filter| !allowed.contains(&filter.name))
-        {
-            return Err(Refusal::new(
-                FILTER_NOT_ALLOWED,
-                format!("{key} is set, and `{name}` is not in the list of allowed filters"),
-            ));
-        }
-        let Some((path, commit)) = tree else {
-            return Ok(());
-        };
-        let names = Self::names_at_top(repository, path, commit, standing.is_some())?;
-        match filters
-            .iter()
-            .find(|filter| runs_file_of_tree(&filter.program, path, &names))
-        {
-            Some(Filter { key, program, .. }) => {
-                Err(Refusal::new(FILTER_IN_TREE, format!("{key} = {program}")))
+        for Filter { name, key, program } in Self::filters(&mut command)? {
+            if !allowed.contains(&name) {
+                return Err(Refusal::new(
+                    FILTER_NOT_ALLOWED,
+                    format!("{key} is set, and `{name}` is not in the list of allowed filters"),
+                ));
             }
-            None => Ok(()),
-        }
-    }
-
-    /// The names at the top of `commit`, and with `standing` of the directory at `path` too.
-    fn names_at_top(
-        repository: &Path,
-        path: &Path,
-        commit: &str,
-        standing: bool,
-    ) -> Result<BTreeSet<String>, Refusal> {
-        Self::validate_object_id(commit)?;
-        let listed = Self::output_bytes(repository, ["ls-tree", "-z", "--name-only", commit])?;
-        let mut names: BTreeSet<String> = listed
-            .split(|octet| *octet == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| String::from_utf8_lossy(name).into_owned())
-            .collect();
-        if standing {
-            let unread = |error: std::io::Error| {
-                Refusal::new(
-                    "worktree-path-inspection-failed",
-                    format!("{}: {error}", path.display()),
-                )
-            };
-            for entry in std::fs::read_dir(path).map_err(unread)? {
-                let name = entry.map_err(unread)?.file_name();
-                names.insert(name.to_string_lossy().into_owned());
+            if let Some(defect) = filter_command_defect(&program) {
+                return Err(Refusal::new(
+                    FILTER_NOT_ALLOWED,
+                    format!("{key} = {program}: {defect}"),
+                ));
+            }
+            if tree.is_some_and(|tree| filter_names_tree(&program, tree)) {
+                return Err(Refusal::new(FILTER_IN_TREE, format!("{key} = {program}")));
             }
         }
-        Ok(names)
+        Ok(())
     }
 
     /// Every setting that names the program of a content filter, as `command` reads the settings.

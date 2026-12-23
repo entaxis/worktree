@@ -1367,7 +1367,7 @@ impl GitPort for ProcessGit {
         &self,
         repository: &Path,
         allowed: &BTreeSet<String>,
-        tree: Option<(&Path, &str)>,
+        tree: Option<&Path>,
     ) -> Result<(), Refusal> {
         Self::only_filters(repository, allowed, tree)
     }

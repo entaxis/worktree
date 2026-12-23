@@ -311,7 +311,7 @@ where
                 record.lifecycle,
                 Lifecycle::Provisioning | Lifecycle::Failed
             ) {
-                self.require_filters(saved, &record.path)
+                self.require_filters(&record.path)
                     .and_then(|()| self.manager.resume_create(&self.policy, &record, commit))
                     .map_err(Stop::not_made)?;
             }
@@ -337,8 +337,7 @@ where
             .map_err(taken)?;
         // The record's creation time names the order it belongs to.
         plan.planned_at = saved.saved_at;
-        self.require_filters(saved, &plan.path)
-            .map_err(Stop::not_made)?;
+        self.require_filters(&plan.path).map_err(Stop::not_made)?;
         let _place = self.place(&saved.id)?;
         self.manager.create(&self.policy, &plan).map_err(taken)?;
         Ok(plan.path)
@@ -346,12 +345,10 @@ where
 
     /// A commit is somebody else's work: Git may hand it to a listed filter alone, and may not run
     /// a file of it as one.
-    fn require_filters(&self, saved: &OrderRecord, tree: &Path) -> Result<(), Refusal> {
-        self.manager.git.require_filters(
-            &self.repository,
-            &self.filters,
-            Some((tree, saved.commit.as_str())),
-        )
+    fn require_filters(&self, tree: &Path) -> Result<(), Refusal> {
+        self.manager
+            .git
+            .require_filters(&self.repository, &self.filters, Some(tree))
     }
 
     fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
@@ -479,7 +476,7 @@ where
             archive: true,
         };
         let finished = self
-            .require_filters(saved, path)
+            .require_filters(path)
             .and_then(|()| self.manager.finish_with(path, options));
         match finished {
             Ok(finished) => finished.evidence.head.ok_or_else(gone),

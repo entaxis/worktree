@@ -22,9 +22,9 @@ pub use orders::{OrderDesk, OrderPort};
 
 /// Refusal code of a creation a Git process of an earlier call still carries out.
 pub const CREATION_RUNNING: &str = "creation-running";
-/// Refusal code of a content filter whose command would run a file of the tree.
+/// Refusal code of a content filter whose command names a file of the tree by its absolute path.
 pub const FILTER_IN_TREE: &str = "filter-in-tree";
-/// Refusal code of a content filter that is set and that nobody allowed.
+/// Refusal code of a content filter that is set and that nobody allowed, or not with its command.
 pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
 /// Refusal code of a Git call that did not end within the time limit of a service for orders.
 pub const TIME_LIMIT: &str = "git-time-limit";
@@ -89,13 +89,14 @@ pub trait GitPort: Send + Sync {
         ))
     }
     /// Refuse as [`FILTER_NOT_ALLOWED`] when the settings of `repository` hold a content filter
-    /// whose name is not in `allowed`, and as [`FILTER_IN_TREE`] when one would run a file of
-    /// `tree`: a path, and the commit the tree there stands at or will. The default refuses.
+    /// whose name is not in `allowed` or whose command does not start with an absolute path or
+    /// names a relative one, and as [`FILTER_IN_TREE`] when one names a file of the tree that
+    /// stands at `tree` or will. The default refuses.
     fn require_filters(
         &self,
         repository: &Path,
         _allowed: &BTreeSet<String>,
-        _tree: Option<(&Path, &str)>,
+        _tree: Option<&Path>,
     ) -> Result<(), Refusal> {
         Err(Refusal::new(
             "filters-unsupported",
