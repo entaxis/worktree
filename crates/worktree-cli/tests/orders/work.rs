@@ -532,6 +532,9 @@ pub(crate) fn attributes() {
     advance(&world, "source", "of main\n");
     let service = world.serve();
     let mut caller = world.call(&service);
+    // Neither does what the primary checkout says of files and no commit holds.
+    let checkout = world.repository.join(".gitattributes");
+    write(&checkout, "source merge=mine\nadded -diff\n");
     let tricks = |caller: &mut Caller, id: &str, attributes: &str| {
         let files = [("source", "changed\n"), (".gitattributes", attributes)];
         let result = joined(&world, caller, id, &files);
@@ -549,8 +552,9 @@ pub(crate) fn attributes() {
     assert!(text.contains("text A 000000 100644 added\n"), "{text}");
     assert!(text.contains("\n+seen\n"), "{text}");
 
-    // What the base says counts from the next join on.
+    // What the base says counts from the next join on, also where the checkout says nothing.
     advance(&world, ".gitattributes", "added -diff\nsource merge=mine\n");
+    write(&checkout, "");
     let result = caller.answer(&join("by-driver", "driver"));
     assert_eq!(field(&result, "state"), "conflict", "of the attributes");
     let files = [("source", "changed\n"), ("added", "unseen\n")];
@@ -561,6 +565,32 @@ pub(crate) fn attributes() {
     let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains("not-shown A 000000 100644 added\n"), "{text}");
     assert!(!text.contains("unseen"), "{text}");
+}
+
+/// A filter nobody listed that is set while the service runs refuses each of the three orders.
+pub(crate) fn filters() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [
+        ("source", "changed\n"),
+        (".gitattributes", "* filter=own\n"),
+    ];
+    let first = joined(&world, &mut caller, "t", &files);
+    assert_eq!(field(&first, "state"), "joined", "{first}");
+    let orders = [keep("k", "t"), join("j", "t"), show("t-join")];
+    let filter = world.base().join("filter");
+    world.program(&filter);
+    for part in ["clean", "smudge", "process"] {
+        let key = format!("filter.own.{part}");
+        world.set(&key, filter.to_str().unwrap());
+        let states = orders.each_ref().map(|order| caller.state(order));
+        assert_eq!(states, ["filter-not-allowed"; 3], "{part}");
+        git(&world.repository, &["config", "--unset", &key]);
+    }
+    assert_eq!(world.started(), "");
+    let states = orders.each_ref().map(|order| caller.state(order));
+    assert_eq!(states, ["kept", "joined", "shown"]);
 }
 
 pub(crate) fn merge_settings() {

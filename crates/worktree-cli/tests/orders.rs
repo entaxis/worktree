@@ -130,6 +130,7 @@ const CASES: &[(&str, fn())] = &[
     ),
     ("a_tree_in_use_is_not_kept", work::lease),
     ("a_refused_keep_leaves_no_object", work::refused_objects),
+    ("keep_join_and_show_look_at_the_filters", work::filters),
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
@@ -190,11 +191,22 @@ fn main() -> ExitCode {
 
 // ---- the stand-in for git ----
 
+/// Every Git call of the service starts no hook.
+fn assert_no_hooks(args: &[OsString]) {
+    for setting in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "hook.post-checkout.enabled=false",
+        "hook.post-index-change.enabled=false",
+        "hook.pre-auto-gc.enabled=false",
+        "hook.reference-transaction.enabled=false",
+    ] {
+        assert!(args.iter().any(|arg| arg == setting), "{setting}: {args:?}");
+    }
+}
+
 fn stand_in(args: &[OsString]) -> ExitCode {
-    assert!(
-        args.iter().any(|arg| arg == "core.hooksPath=/dev/null"),
-        "every Git call of the service starts no hook: {args:?}"
-    );
+    assert_no_hooks(args);
     let adds = args.iter().any(|arg| arg == "add");
     // The checkout alone may have to get content a partial clone left out.
     let transports = std::env::var_os("GIT_ALLOW_PROTOCOL");
@@ -2263,13 +2275,25 @@ fn last_place() {
 /// A commit is somebody else's work: no file of it runs on the host.
 fn no_hooks() {
     let mut world = World::new();
-    for hook in ["post-checkout", "post-index-change", "monitor", "named"] {
+    for hook in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+        "monitor",
+        "named",
+    ] {
         world.commit_program(&format!(".husky/{hook}"));
     }
     world.set("core.hooksPath", ".husky");
     world.set("core.fsmonitor", ".husky/monitor");
     world.set("hook.own.command", ".husky/named");
     world.set("hook.own.event", "post-checkout");
+    for event in ["post-index-change", "reference-transaction"] {
+        git(
+            &world.repository,
+            &["config", "--add", "hook.own.event", event],
+        );
+    }
     let control = world.base().join("control");
     let control = ["worktree", "add", "--detach", control.to_str().unwrap()];
     git(
@@ -2277,8 +2301,17 @@ fn no_hooks() {
         &[&control[..], &[&world.commit]].concat(),
     );
     git(&world.base().join("control"), &["status"]);
+    git(
+        &world.repository,
+        &["update-ref", "refs/control/ref", &world.commit],
+    );
     let started = world.started();
-    let mut programs = vec!["post-checkout", "post-index-change", "monitor"];
+    let mut programs = vec![
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+        "monitor",
+    ];
     // Git takes hooks from its configuration since 2.54.
     let version = git(&world.repository, &["version"]);
     let minor = version.split([' ', '.']).nth(3).unwrap();
@@ -2293,6 +2326,15 @@ fn no_hooks() {
     let mut caller = world.call(&service);
     assert_eq!(caller.state(&world.make("whole")), "made");
     assert_eq!(world.started(), "");
+    std::fs::write(world.tree("whole").join("another"), "added\n").unwrap();
+    for (order, state) in [
+        (work::keep("k", "whole"), "kept"),
+        (work::join("j", "whole"), "joined"),
+        (work::show("j"), "shown"),
+    ] {
+        assert_eq!(caller.state(&order), state);
+        assert_eq!(world.started(), "", "{state}");
+    }
     drop(caller);
     drop(service);
     let service = world.start("half:no-content", None).unwrap();
