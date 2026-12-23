@@ -27,15 +27,15 @@ use rustls::{
     ServerConnection, SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use webpki::EndEntityCert;
 
@@ -46,8 +46,10 @@ const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a connection may bring no whole order while the service waits for one, or not take
 /// its answer. The time an order takes counts for neither.
 const SILENCE_LIMIT: Duration = Duration::from_secs(600);
-/// The most connections open at once, those without a certificate yet included.
-const CONNECTION_LIMIT: usize = 16;
+/// The most callers connected at once, which have shown their certificate.
+const CALLERS: usize = 16;
+/// The most handshakes at once.
+const HANDSHAKES: usize = 16;
 /// The errors of a system or a process that has no free descriptor, `ENFILE` and `EMFILE`.
 const NO_DESCRIPTOR: [i32; 2] = [23, 24];
 /// How long the service waits for a free descriptor before it accepts again.
@@ -348,7 +350,8 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
         ListeningPayload { listen },
         || format!("listening on {listen}"),
     )?;
-    let open = Arc::new(AtomicUsize::new(0));
+    let callers = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(Handshakes::default());
     let mut waiting = false;
     for socket in listener.incoming() {
         let socket = match socket {
@@ -378,13 +381,10 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         waiting = false;
-        let Some(place) = Place::take(&open) else {
-            continue;
-        };
-        let (tls, desk) = (Arc::clone(&tls), Arc::clone(&desk));
+        let handshake = Handshake::begin(&handshakes, socket);
+        let (tls, desk, callers) = (Arc::clone(&tls), Arc::clone(&desk), Arc::clone(&callers));
         let conversation = std::thread::Builder::new().spawn(move || {
-            let _place = place;
-            if let Err(error) = converse(socket, tls, &desk) {
+            if let Err(error) = converse(handshake, tls, &callers, &desk) {
                 note(format_args!("connection ended: {error}"));
             }
         });
@@ -455,13 +455,75 @@ fn report(id: &OrderName, refusal: OrderRefusal, reason: &Refusal) {
     ));
 }
 
-/// One of the places for an open connection.
+/// The sockets of the handshakes that are not done, oldest first.
+#[derive(Default)]
+struct Handshakes(Mutex<VecDeque<Arc<TcpStream>>>);
+
+impl Handshakes {
+    fn sockets(&self) -> MutexGuard<'_, VecDeque<Arc<TcpStream>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take `socket` out, and say whether it was still there.
+    fn remove(&self, socket: &Arc<TcpStream>) -> bool {
+        let mut sockets = self.sockets();
+        let place = sockets.iter().position(|other| Arc::ptr_eq(other, socket));
+        place.and_then(|place| sockets.remove(place)).is_some()
+    }
+}
+
+/// One of the places for a handshake, until it is dropped.
+struct Handshake {
+    among: Arc<Handshakes>,
+    socket: Arc<TcpStream>,
+}
+
+impl Handshake {
+    /// Give `socket` a place. When none is free, the oldest handshake that is not done gives way.
+    fn begin(among: &Arc<Handshakes>, socket: TcpStream) -> Self {
+        let socket = Arc::new(socket);
+        let mut sockets = among.sockets();
+        if sockets.len() >= HANDSHAKES
+            && let Some(oldest) = sockets.pop_front()
+        {
+            // It fails when the caller has left already.
+            let _ = oldest.shutdown(Shutdown::Both);
+        }
+        sockets.push_back(Arc::clone(&socket));
+        drop(sockets);
+        Self {
+            among: Arc::clone(among),
+            socket,
+        }
+    }
+
+    /// End a handshake that is done, unless it gave way before.
+    fn done(self) -> std::io::Result<()> {
+        if self.among.remove(&self.socket) {
+            Ok(())
+        } else {
+            Err(Error::other("the handshake gave way to a later one"))
+        }
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.among.remove(&self.socket);
+    }
+}
+
+/// One of the places for a caller.
 struct Place(Arc<AtomicUsize>);
 
 impl Place {
-    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        let place = Self(Arc::clone(open));
-        (open.fetch_add(1, Ordering::SeqCst) < CONNECTION_LIMIT).then_some(place)
+    fn take(callers: &Arc<AtomicUsize>) -> std::io::Result<Self> {
+        let place = Self(Arc::clone(callers));
+        if callers.fetch_add(1, Ordering::SeqCst) < CALLERS {
+            Ok(place)
+        } else {
+            Err(Error::other("as many callers are connected as may be"))
+        }
     }
 }
 
@@ -473,7 +535,7 @@ impl Drop for Place {
 
 /// A socket whose reads and writes end at a moment, however slowly octets come.
 struct Timed {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     until: Instant,
 }
 
@@ -489,32 +551,39 @@ impl Timed {
 impl Read for Timed {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         self.socket.set_read_timeout(self.left()?)?;
-        self.socket.read(buffer)
+        (&*self.socket).read(buffer)
     }
 }
 
 impl Write for Timed {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         self.socket.set_write_timeout(self.left()?)?;
-        self.socket.write(buffer)
+        (&*self.socket).write(buffer)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.socket.flush()
+        (&*self.socket).flush()
     }
 }
 
 /// Answer the orders of one connection. Nothing is read as an order before the caller's
 /// certificate was accepted.
-fn converse(socket: TcpStream, tls: Arc<ServerConfig>, desk: &Desk) -> std::io::Result<()> {
+fn converse(
+    handshake: Handshake,
+    tls: Arc<ServerConfig>,
+    callers: &Arc<AtomicUsize>,
+    desk: &Desk,
+) -> std::io::Result<()> {
     let mut timed = Timed {
-        socket,
+        socket: Arc::clone(&handshake.socket),
         until: Instant::now() + HANDSHAKE_LIMIT,
     };
     let mut session = ServerConnection::new(tls).map_err(Error::other)?;
     while session.is_handshaking() {
         session.complete_io(&mut timed)?;
     }
+    handshake.done()?;
+    let _place = Place::take(callers)?;
     let mut stream = StreamOwned::new(session, timed);
     let mut received = Vec::new();
     loop {

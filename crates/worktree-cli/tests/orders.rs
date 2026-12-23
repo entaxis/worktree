@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         ("one_service_serves_a_registry", one_service),
         ("a_service_without_descriptors_goes_on", no_descriptor),
         ("a_handshake_has_ten_seconds", slow_handshake),
+        ("handshakes_and_callers_have_their_own_places", places),
         ("a_file_git_would_wait_at_is_refused", no_regular_files),
         ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
         ("a_tree_has_a_largest_size", tree_size),
@@ -1647,6 +1648,45 @@ fn slow_handshake() {
     }
     assert!(begun.elapsed() > Duration::from_secs(8), "it ended early");
     assert_eq!(world.call(&service).state(&look("a")), "id-unknown");
+}
+
+/// Whoever shows no certificate takes no place of a caller, and the latest handshake always runs.
+fn places() {
+    let world = World::new();
+    let service = world.serve();
+    let begun = Instant::now();
+    let mut first = TcpStream::connect(service.address).unwrap();
+    let mut silent = Vec::new();
+    let mut open_silent = || {
+        silent.extend((0..20).map(|_| TcpStream::connect(service.address).unwrap()));
+    };
+    for _ in 0..5 {
+        open_silent();
+        assert_eq!(world.call(&service).state(&look("a")), "id-unknown");
+    }
+
+    // The first connection gave way, before the time of its handshake was over.
+    assert_eq!(first.read(&mut [0; 1]).unwrap_or(0), 0);
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "it was not closed"
+    );
+
+    // The place of a caller that left is free a moment later.
+    let patience = Instant::now() + PATIENCE;
+    let mut callers = Vec::new();
+    while callers.len() < 16 {
+        let mut caller = world.call(&service);
+        if caller.ask(&look("a")).is_some() {
+            callers.push(caller);
+        }
+        assert!(Instant::now() < patience, "{} callers", callers.len());
+    }
+    assert_eq!(world.call(&service).ask(&look("a")), None);
+    open_silent();
+    for caller in &mut callers {
+        assert_eq!(caller.state(&look("a")), "id-unknown");
+    }
 }
 
 fn pipe(path: &Path) {

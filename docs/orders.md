@@ -83,8 +83,10 @@ authority signs stay apart.
 - A handshake has 10 seconds for all of it, however often the caller sends something.
 - A caller has 10 minutes to send a whole order, counted only while the service waits for one, and 10
   minutes to take an answer. The time the service works on an order counts for neither.
-- 16 connections are open at once; the next one is closed. A connection counts from its opening, so a
-  process of the machine without a certificate can hold a place for the 10 seconds of a handshake.
+- 16 callers are connected at once. The next one is closed when its handshake is done.
+- 16 handshakes run at once, in places of their own. When one more connection is opened, the oldest
+  handshake that is not done gives way: its connection is closed. A caller gets in when fewer than 16
+  connections are opened while its handshake runs, and one that was closed connects again.
 - When the process or the system has no free file descriptor, the service notes that on its standard error
   and accepts again a second later. The callers wait meanwhile. After any other lasting error of its
   listener it ends with the error, and an order it was working on goes on when it is sent again after the
