@@ -635,10 +635,11 @@ impl WorkPort for ProcessGit {
             &name,
         ]))?;
         if holds.is_empty() {
-            // Only where no ref of the name stands.
+            // Only where no ref of the name stands, not even one that leads to another name.
             let nothing = "0".repeat(commit.as_str().len());
             Self::finished(git_in(repository).args([
                 "update-ref",
+                "--no-deref",
                 &name,
                 commit.as_str(),
                 &nothing,

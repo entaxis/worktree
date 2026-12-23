@@ -614,6 +614,28 @@ pub(crate) fn signatures() {
     assert_eq!(world.started(), "");
 }
 
+/// A ref of the service's name that leads to another name is neither followed nor replaced.
+pub(crate) fn other_refs() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [("source", "changed\n")];
+    changed_tree(&world, &mut caller, "t", &world.commit, &files);
+    let ours = "refs/worktree-orders/k";
+    let refs = |options: &[&str]| git(&world.repository, options);
+    refs(&["symbolic-ref", ours, "refs/heads/other"]);
+    for _ in 0..2 {
+        let refused = refusal("keep", "k", "commit-not-made");
+        assert_eq!(caller.answer(&keep("k", "t")), refused);
+        assert_eq!(refs(&["branch", "--list", "other"]), "");
+        assert_eq!(refs(&["symbolic-ref", ours]), "refs/heads/other");
+    }
+    refs(&["symbolic-ref", "--delete", ours]);
+    let kept = caller.answer(&keep("k", "t"));
+    assert_eq!(field(&kept, "state"), "kept", "{kept}");
+    assert_eq!(refs(&["rev-parse", ours]), field(&kept, "commit"));
+}
+
 pub(crate) fn merge_settings() {
     let world = World::new();
     let merges = |key: &str, value: &str| world.set(key, value);

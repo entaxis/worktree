@@ -132,6 +132,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_refused_keep_leaves_no_object", work::refused_objects),
     ("keep_join_and_show_look_at_the_filters", work::filters),
     ("no_commit_is_signed", work::signatures),
+    ("a_held_commit_has_a_ref_of_its_own", work::other_refs),
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
