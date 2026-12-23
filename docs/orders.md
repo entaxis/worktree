@@ -4,9 +4,10 @@
 became of it, and finish it. The program can also have what changed in a tree kept as a commit, have that
 commit joined with the base branch, and have the join shown as a file. The service is off by default:
 nothing starts it but the command itself, and it needs a settings file. It runs on Linux from version 5.3
-and refuses to start anywhere else, as `system-not-supported`. This page is the whole protocol,
-`orders/1`, as this service speaks it: another service can have other orders in the same frame, and an
-answer names its service.
+and refuses to start anywhere else, as `system-not-supported`. It looks at the version the system names and
+at nothing else: a late one that lacks what the service needs ends the start as `git-without-answer`. This
+page is the whole protocol, `orders/1`, as this service speaks it: another service can have other orders in
+the same frame, and an answer names its service.
 
 ## Settings
 
@@ -59,8 +60,8 @@ client_name = "checkouts.example.internal"
 
 Every setting is required and an unknown one is refused. Once it listens, the service prints the
 address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
-the reason behind each refusal. One service runs for a registry; a second one is refused as
-`orders-already-served`.
+the reason behind each refusal, with the names of files as they are, line feeds and control octets
+included. One service runs for a registry; a second one is refused as `orders-already-served`.
 
 The key has to be a regular file that others may neither read nor write (`mode & 0o006` is 0). Any other
 is refused at the start without being read, with its path: as `key-exposed` with its mode, or as
@@ -90,6 +91,11 @@ authority signs stay apart.
   connections are opened while its handshake runs, and one that was closed connects again.
 - 64 connections are open at once: those of callers, those with a handshake, and those the service is about
   to close. One more is closed as soon as it is accepted, and no handshake gives way to it.
+- The port is open to every process of the same network namespace, whatever its account. One that opens
+  connections without a pause keeps new callers out for as long as it goes on, also without a certificate, and
+  their connections end without an answer. No order it sends is read. A caller that is connected stays so, and
+  its orders go on. When the process stops the next caller gets in, and what it left open ends after 10
+  seconds.
 - When the process or the system has no free file descriptor, the service notes that on its standard error
   and accepts again a second later. The callers wait meanwhile. After any other lasting error of its
   listener it ends with the error, and an order it was working on goes on when it is sent again after the
@@ -207,7 +213,7 @@ only what JSON demands.
 | `nothing-kept` | `join` | No `keep` of the tree has ended. |
 | `merge-driver-not-allowed` | `join` | A merge driver is set that `merge_drivers` does not list, or not with a command of the form below. |
 | `too-many-commits` | `keep`, `join` | The service holds as many commits as `commits` allows. The same order tries again. |
-| `commit-not-made` | `keep`, `join` | Git did not make the commit. The same order tries again. |
+| `commit-not-made` | `keep`, `join` | Git did not make the commit, or did not hold it. The same order tries again; [Kept commits](#kept-commits) says what no further try changes. |
 | `ref-locked` | `keep`, `join` | The commit is made, and the file `refs/worktree-orders/<id>.lock` in the Git directory of the repository keeps its ref from being written. The same order tries again. See [Kept commits](#kept-commits). |
 | `join-not-ready` | `show` | The `join` of this id has not ended. |
 | `join-in-conflict` | `show` | The `join` of this id ended in a conflict, which is no candidate. |
@@ -259,8 +265,9 @@ It is `worktree finish --archive` with two differences:
     and build output count, although an archive leaves build output out.
   - `tree-paths-too-large`: the paths of all entries, directories and empty files included and each from the
     root of the tree, have more bytes together than `tree_path_bytes`. The service holds the paths of a tree
-    in memory. It looks into no further directory after that. Every later look of the same order at the tree,
-    by Git or by the service, has the same bound, so entries that are added meanwhile are counted too.
+    in memory, which takes a multiple of these bytes, the more so the shorter they are. It looks into no
+    further directory after that. Every later look of the same order at the tree, by Git or by the service, has
+    the same bound, so entries that are added meanwhile are counted too.
   - `tree-too-deep`: Git holds one file descriptor for each level of directories. The levels and 64 more
     have to fit into the limit of the process (`ulimit -n`), and the path of each directory into 4095
     octets. A directory beyond that is not opened.
@@ -275,6 +282,10 @@ prune-archives` deletes no archive of a tree that still stands, so it takes movi
 
 None of these refusals is saved. The same `finish` tries again.
 
+Each submodule with files costs two Git calls, and `git_seconds` is for one call: a `finish` as a whole has no
+limit. The service opens the directory of a submodule without following a link and gives Git the open
+descriptor by its name below `/proc`. Git reads the path of the directory from it and goes on with that path.
+
 Whoever writes in a tree can make its `finish` refuse for good, for example with a named pipe or with
 more than `tree_bytes`. Such a tree keeps its place among the `trees` until a person clears it.
 
@@ -288,10 +299,14 @@ stay as they are, also after a refusal.
   the tree started at. In a tree that started from a conflict it is the base of that `join`, so no commit
   with marks is in the history of a kept one.
 - Author and committer come from the settings, the time is the one the order was saved at, and the message
-  holds the purpose of the tree, the id of the order and the id of the tree. A commit is not signed. The
-  same files therefore get the same commit id after a kill.
+  holds the purpose of the tree, the id of the order and the id of the tree. A commit is not signed, whatever
+  the settings of Git ask for. The same files therefore get the same commit id after a kill.
 - The files are copied into a directory of the service first, each opened below the root of the tree without
-  following a link. A listed content filter gets the copy.
+  following a link. A listed content filter gets the copy. A hard link is a regular file, and its content is
+  kept. The copying has no time limit: a file system that does not answer holds the order, its connection and
+  the tree until it does.
+- The `.gitattributes` and `.gitignore` in the tree itself decide how Git stores line ends and encodings, and
+  what a `keep` holds.
 - A file is ignored when Git ignores it there and the commit the tree started at does not hold it. `ignored`
   counts those files one by one, also in a directory that is ignored as a whole; an ignored link counts, and
   what it leads to does not.
@@ -310,9 +325,13 @@ lease from writing meanwhile. A lock of Git in the tree does not refuse: `keep` 
 
 `join` takes the last kept commit of a tree and the commit the base branch is at, and makes one commit of
 both whose only parent is that commit of the base. It writes no file of a tree and no branch. The last kept
-commit is the one whose `keep` ended last. When the base branch moves, `look` shows another `tip`, and a
-`join` with a new id is built on it.
+commit is the one whose `keep` ended last: an interrupted `keep` that is sent again and ends after a later one
+is the last, also with the commit it had saved before. When the base branch moves, `look` shows another `tip`,
+and a `join` with a new id is built on it.
 
+- Author and committer come from the settings, the time is the one the `join` was saved at, and the message
+  holds the purpose of the tree, the id of the order and the id of the kept commit.
+- `join` looks at no tree. It works as well when the tree is finished or gone.
 - With `conflict` the service keeps the files with the marks. A `make` with the id of that `join` in `from`
   gets a tree with them, a `keep` in that tree has the base as its parent, and the next `join` goes on from
   there. A conflict without marks, for example a file that one side deleted, has no trace in the files.
@@ -324,7 +343,13 @@ commit is the one whose `keep` ended last. When the base branch moves, `look` sh
   `merge.<name>.driver`, whether or not a file uses it, and the value of `merge.default`, also when it names a
   driver of Git's own. The command of a listed one has the form of a filter's command. The service looks at
   its start and at each `join`.
-- `join` and `show` need Git 2.41 or later.
+- A listed merge driver runs in the primary checkout, where Git puts its temporary files. Its command is not
+  held against the paths of a tree. One that fails makes a `conflict`, which is the first answer of the `join`
+  like any other.
+- `join` and `show` need Git 2.41 or later, and the service does not look at that: with an older one every try
+  of a `join` is `commit-not-made`, and of a `show` `join-not-shown`.
+- In a partial clone a `join` that needs content which was left out is `commit-not-made` on every try, until
+  somebody gets that content.
 
 ## Show
 
@@ -348,13 +373,15 @@ diff --git a/src/main.rs b/src/main.rs
 
 - The head, up to `files` with their number.
 - One line for each changed file: `text` or `not-shown`, Git's letter for the change (`A`, `D`, `M`, `T`),
-  the mode before, the mode after, and the path as Git quotes it. The change of a `not-shown` file is not in
-  the patch: Git takes its content for binary, or the attributes of the base say so.
+  the mode before, the mode after, and the path as Git quotes it. Of a `not-shown` file the patch has the
+  header and Git's line `Binary files … differ`, and not the change: Git takes its content for binary, or the
+  attributes of the base say so.
 - An empty line and Git's patch, without renames, with whole object ids and three lines of context.
   Neither a program for differences nor one that turns a file into text runs.
 
-`show_file_bytes` counts one file's part of the patch, `show_bytes` the whole file. Above one of them nothing
-is written. The service deletes no such file.
+`show_file_bytes` counts one file's part of the patch, `show_bytes` the whole file. Above one of them there is
+no file. The service writes a temporary one beside it first, which goes with the order; one that a kill leaves
+stays in `shown`. The service deletes no shown file either.
 
 ## Kept commits
 
@@ -371,8 +398,11 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
   process that is killed meanwhile leaves it, and the order is `ref-locked` as long as it stands. It does not
   say whose it is, so the service deletes none. Its standard error names the path. A person makes sure that no
   Git process works in the repository and deletes the file; the same order then ends with the commit it made.
-- `commits` counts these refs, conflicts included, and the `keep` and `join` being carried out. The service
-  deletes none. An operator makes a place with `git update-ref -d refs/worktree-orders/<id>`.
+- No further try changes a ref of the id that holds another commit or leads to another ref, or a file in the
+  tree whose name Git does not take, such as `.GIT`. A person deletes such a ref, or renames the file.
+- `commits` counts every ref below `refs/worktree-orders/`, conflicts included and whoever made it, and the
+  `keep` and `join` being carried out. The service deletes none. An operator makes a place with
+  `git update-ref -d refs/worktree-orders/<id>`.
 
 ## What runs on the machine
 
