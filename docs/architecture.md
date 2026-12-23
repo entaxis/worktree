@@ -356,10 +356,11 @@ order, and never one that a path leads to.
 A `keep` and a `join` are steps with a row of their own (`orders/work.rs`). The desk saves what the commit is
 made from, lets `WorkPort` make the commit, saves its id, has a ref hold it, and marks the step as ended;
 each of these can be done again and gives the same commit. `ProcessGit` copies the files of a tree below its
-own directory, past no link (`beneath.rs`), and makes the commit from the copy with an index of its own, so it
-writes nothing in the tree. `join` and `show` run in the primary checkout with the attributes of the base's
-commit and touch no file there. The row of a `make` holds the parent of everything kept from its tree, which
-for a tree that takes a conflict is the base of that join.
+own directory, past no link (`beneath.rs`), and makes the commit from the copy with an index and a directory of
+objects of its own, so it writes nothing in the tree. The objects go into the repository as one pack that Git
+unpacks there, after the bounds and the leases were looked at. `join` and `show` run in the primary checkout
+with the attributes of the base's commit and touch no file there. The row of a `make` holds the parent of
+everything kept from its tree, which for a tree that takes a conflict is the base of that join.
 
 `process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
 process group. The group's leader is a guard, this program started once more (`order-git`): it

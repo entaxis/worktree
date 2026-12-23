@@ -4,6 +4,8 @@ use super::{
     Caller, World, finish, git, kill_at_every_call, look, make, refusal, refused_start, set_mode,
 };
 use serde_json::Value;
+use std::io::Read as _;
+use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -710,6 +712,77 @@ pub(crate) fn lease() {
     assert_eq!(commits_of(&world, "k"), 0);
     world.ok(&[&["hook", "session-end"], &session[..]].concat());
     assert_eq!(caller.state(&keep("k", "t")), "kept");
+}
+
+/// The number of files at any depth below `directory`.
+fn files_below(directory: &Path) -> usize {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                files_below(&entry.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// The repository holds nothing of a refused `keep`, and all that an ended one is made of.
+pub(crate) fn refused_objects() {
+    let world = World::new();
+    world.change_setting("keep_files = 1000", "keep_files = 2");
+    world.change_setting("keep_bytes = 100000", "keep_bytes = 10");
+    // Git writes each of these contents into a pack, not into a file of its own.
+    world.set("core.bigFileThreshold", "1");
+    let objects = || files_below(&world.repository.join(".git/objects"));
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [("source", "12345"), ("deep/added", "123456")];
+    let tree = changed_tree(&world, &mut caller, "t", &world.commit, &files);
+    let before = objects();
+    let refused = refusal("keep", "k", "keep-too-large");
+    assert_eq!(caller.answer(&keep("k", "t")), refused);
+    assert_eq!(objects(), before);
+    write(&tree.join("deep/added"), "12345");
+    std::fs::remove_file(tree.join("second")).unwrap();
+    let refused = refusal("keep", "k", "keep-too-many-files");
+    assert_eq!(caller.answer(&keep("k", "t")), refused);
+    assert_eq!(objects(), before);
+    write(&tree.join("second"), "second\n");
+    drop(caller);
+    drop(service);
+
+    // A lease that comes while the files are read refuses as well.
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = world
+        .start("wait:write-tree", Some(gate.local_addr().unwrap()))
+        .unwrap();
+    let mut caller = world.call(&service);
+    let hook = |hook: &str| {
+        let session = ["--path", tree.to_str().unwrap(), "--session", "somebody"];
+        world.ok(&[&["hook", hook], &session[..]].concat());
+    };
+    let mut keep_while = |meanwhile: &dyn Fn()| {
+        caller.send(&keep("k", "t")).unwrap();
+        let (mut git, _) = gate.accept().unwrap();
+        git.read_exact(&mut [0; 4]).unwrap();
+        meanwhile();
+        drop(git);
+        caller.read().unwrap()
+    };
+    let refused = refusal("keep", "k", "tree-in-use");
+    assert_eq!(keep_while(&|| hook("session-start")), refused);
+    assert_eq!(objects(), before);
+    hook("session-end");
+    let kept = keep_while(&|| ());
+    assert_eq!(field(&kept, "state"), "kept", "{kept}");
+    assert!(objects() > before);
+    let commit = field(&kept, "commit");
+    assert_eq!(content(&world, &commit, "source"), "12345");
+    assert_eq!(content(&world, &commit, "deep/added"), "12345");
+    git(&world.repository, &["fsck", "--strict"]);
 }
 
 pub(crate) fn bounds() {

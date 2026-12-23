@@ -129,6 +129,7 @@ const CASES: &[(&str, fn())] = &[
         work::links_and_repositories,
     ),
     ("a_tree_in_use_is_not_kept", work::lease),
+    ("a_refused_keep_leaves_no_object", work::refused_objects),
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
@@ -266,6 +267,10 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             // A process Git started holds its output, and both hold the gate.
             let held = OwnedFd::from(gate.try_clone().unwrap());
             Command::new("cat").stdin(held).status().unwrap();
+        }
+        "wait" if args.iter().any(|arg| arg == when) => {
+            wait_for_the_test();
+            return real(args);
         }
         "hold" | "orphan" if adds => {
             if what == "orphan" {

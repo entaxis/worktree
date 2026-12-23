@@ -2,7 +2,8 @@
 //! join, for the orders of a program.
 //!
 //! A tree is only read. What it holds is copied into a directory of the service first, entry by
-//! entry and past no link, and Git makes the commit from that copy with an index of its own. The
+//! entry and past no link, and Git makes the commit from that copy with an index of its own. What
+//! Git stores of it goes into the repository once nothing refuses it any more. The
 //! attributes that decide how a join is made and shown are those of the base's commit.
 
 use crate::beneath::{Beneath, Reach, Room, open_file, unreadable, walk};
@@ -22,11 +23,11 @@ use b10x_worktree_domain::{
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, BufWriter, Error, ErrorKind, Read, Result as IoResult};
 use std::io::{Write as _, copy};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{ChildStdout, Command, Stdio};
 use tempfile::NamedTempFile;
 
 /// The refs that hold the commits of the service, each by the id of its order.
@@ -117,17 +118,41 @@ fn commit_tree(commit: &NewCommit<'_>, tree: &CommitId) -> Result<CommitId, Refu
     object_id(&process::run(&mut command, message, process::everything)?.success()?)
 }
 
+/// `objects`, a directory of objects, as an entry of a list in which a colon ends an entry that is
+/// not in quotes.
+fn alternate(objects: &Path) -> Result<PathBuf, Refusal> {
+    let path = objects.as_os_str().as_encoded_bytes();
+    if !path.contains(&b':') {
+        return Ok(objects.to_path_buf());
+    }
+    let mut quoted = vec![b'"'];
+    for octet in path {
+        if matches!(octet, b'"' | b'\\') {
+            quoted.push(b'\\');
+        }
+        quoted.push(*octet);
+    }
+    quoted.push(b'"');
+    path_from_git_bytes(&quoted)
+}
+
 /// The directory of one `keep`, gone when the value is.
 struct Copy {
     root: PathBuf,
+    /// The objects of the repository, as [`alternate`] names them.
+    held: PathBuf,
 }
 
 impl Copy {
-    fn new(orders: &Orders, id: &OrderName) -> IoResult<Self> {
-        let root = orders.locks.join(COPIES).join(id.as_str());
-        remove_directory(&root)?;
-        let copy = Self { root };
-        private_directory(&copy.files())?;
+    fn new(orders: &Orders, id: &OrderName, tree: &ManagedTree) -> Result<Self, Refusal> {
+        let copy = Self {
+            root: orders.locks.join(COPIES).join(id.as_str()),
+            held: alternate(&tree.common_dir().join("objects"))?,
+        };
+        remove_directory(&copy.root)
+            .and_then(|()| private_directory(&copy.files()))
+            .and_then(|()| private_directory(&copy.objects()))
+            .map_err(|error| copy_failed(&error))?;
         Ok(copy)
     }
 
@@ -135,12 +160,23 @@ impl Copy {
         self.root.join("files")
     }
 
-    /// `git` in `tree` with the index of this copy.
+    fn objects(&self) -> PathBuf {
+        self.root.join("objects")
+    }
+
+    /// `command` writing its objects into this copy, and reading those of the repository too.
+    fn apart(&self, mut command: Command) -> Command {
+        command
+            .env("GIT_OBJECT_DIRECTORY", self.objects())
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.held);
+        command
+    }
+
+    /// `git` in `tree` with the index and the objects of this copy.
     fn git(&self, tree: &ManagedTree) -> Command {
-        let mut command = tree.git();
+        let mut command = self.apart(tree.git());
         command
             .env("GIT_INDEX_FILE", self.root.join("index"))
-            .args(DURABLE)
             .args(WHOLE_INDEX);
         command
     }
@@ -153,6 +189,38 @@ impl Copy {
             .arg(self.files())
             .env("GIT_WORK_TREE", self.files());
         command
+    }
+
+    /// Put the objects of this copy into `repository`. Git packs them and unpacks the pack there,
+    /// so it decides how they stand in either place.
+    fn hand_over(&self, repository: &Path) -> Result<(), Refusal> {
+        let own = || {
+            let mut command = git_in(repository);
+            command.env("GIT_OBJECT_DIRECTORY", self.objects());
+            command
+        };
+        let names = ProcessGit::finished(own().args([
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ]))?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let path = self.root.join("pack");
+        let mut pack = File::create_new(&path).map_err(|error| copy_failed(&error))?;
+        let write = move |mut packed: ChildStdout| copy(&mut packed, &mut pack).map(drop);
+        let mut command = own();
+        command.args(["pack-objects", "-q", "--stdout", "--window=0"]);
+        process::run(&mut command, fed(names), write)?.success()?;
+        let pack = File::open(&path).map_err(|error| copy_failed(&error))?;
+        let mut command = git_in(repository);
+        command
+            .args(["unpack-objects", "-q"])
+            .stdin(Stdio::from(pack));
+        process::run(&mut command, Input::Named, process::everything)?
+            .success()
+            .map(drop)
     }
 }
 
@@ -264,15 +332,15 @@ fn require_copied(listing: &[u8], copied: &BTreeSet<PathBuf>) -> Result<(), Refu
     }
 }
 
-/// How many files differ between `from` and `to`, and the ids of the new contents.
+/// How many files differ between `from` and `to`, and the ids of the new contents, with `git` as
+/// the start of the command.
 fn changed(
-    repository: &Path,
+    mut git: Command,
     from: &CommitId,
     to: &CommitId,
 ) -> Result<(u64, Vec<String>), Refusal> {
     let listing = ProcessGit::finished(
-        git_in(repository)
-            .args(["diff-tree", "-r", "-z", "--raw", "--no-renames"])
+        git.args(["diff-tree", "-r", "-z", "--raw", "--no-renames"])
             .args([from.as_str(), to.as_str()]),
     )?;
     let mut files = 0;
@@ -294,15 +362,14 @@ fn changed(
     Ok((files, contents))
 }
 
-/// The lengths of `contents` together.
-fn length_of(repository: &Path, contents: &[String]) -> Result<u64, Refusal> {
+/// The lengths of `contents` together, with `git` as the start of the command.
+fn length_of(mut git: Command, contents: &[String]) -> Result<u64, Refusal> {
     if contents.is_empty() {
         return Ok(0);
     }
-    let mut command = git_in(repository);
-    command.args(["cat-file", "--batch-check=%(objectsize)"]);
+    git.args(["cat-file", "--batch-check=%(objectsize)"]);
     let asked = fed((contents.join("\n") + "\n").into_bytes());
-    let answered = process::run(&mut command, asked, process::everything)?.success()?;
+    let answered = process::run(&mut git, asked, process::everything)?.success()?;
     let lengths = String::from_utf8_lossy(&answered);
     let mut sum = 0u64;
     let mut count = 0;
@@ -442,10 +509,14 @@ impl WorkPort for ProcessGit {
         self.orders()?.only_merge_drivers(repository)
     }
 
-    fn keep_commit(&self, request: &KeepRequest<'_>) -> Result<StepResult, Refusal> {
+    fn keep_commit(
+        &self,
+        request: &KeepRequest<'_>,
+        goes_on: &dyn Fn() -> bool,
+    ) -> Result<StepResult, Refusal> {
         let commit = &request.commit;
         let tree = ManagedTree::prove(commit.repository, request.tree)?;
-        let copy = Copy::new(self.orders()?, request.id).map_err(|error| copy_failed(&error))?;
+        let copy = Copy::new(self.orders()?, request.id, &tree)?;
         Self::finished(copy.git(&tree).args(["read-tree", request.start.as_str()]))?;
         let ignored = process::listing(copy.git(&tree).args([
             "ls-files",
@@ -473,7 +544,8 @@ impl WorkPort for ProcessGit {
         require_copied(&held, &copied)?;
         let files = object_id(&Self::finished(copy.git(&tree).arg("write-tree"))?)?;
 
-        let (count, contents) = changed(commit.repository, commit.parent, &files)?;
+        let look = || copy.apart(git_in(commit.repository));
+        let (count, contents) = changed(look(), commit.parent, &files)?;
         if count == 0 {
             return Err(Refusal::new(
                 NOTHING_TO_KEEP,
@@ -489,7 +561,7 @@ impl WorkPort for ProcessGit {
                 ),
             ));
         }
-        let length = length_of(commit.repository, &contents)?;
+        let length = length_of(look(), &contents)?;
         if length > request.bytes {
             return Err(Refusal::new(
                 KEEP_TOO_LARGE,
@@ -499,6 +571,13 @@ impl WorkPort for ProcessGit {
                 ),
             ));
         }
+        if !goes_on() {
+            return Err(Refusal::new(
+                "keep-given-up",
+                "the caller gave the commit up before it was made",
+            ));
+        }
+        copy.hand_over(commit.repository)?;
         Ok(StepResult {
             commit: commit_tree(commit, &files)?,
             conflict: false,
@@ -654,6 +733,13 @@ mod tests {
             }
             Err(refusal) => Err(refusal.code),
         }
+    }
+
+    #[test]
+    fn a_colon_does_not_end_the_name_of_a_directory() {
+        let named = |path: &str| alternate(Path::new(path)).unwrap();
+        assert_eq!(named(r#"/a"\b"#), Path::new(r#"/a"\b"#));
+        assert_eq!(named(r#"/a:"\b"#), Path::new(r#""/a:\"\\b""#));
     }
 
     #[test]

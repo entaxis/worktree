@@ -11,6 +11,7 @@ use b10x_worktree_domain::{
     CommitId, Lifecycle, OrderAnswer, OrderKind, OrderName, OrderRecord, OrderRefusal, OrderStart,
     OrderState, Refusal, ShownFile, StepKind, StepOrder, StepRecord, StepResult, WorktreeRecord,
 };
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
@@ -151,7 +152,14 @@ pub trait WorkPort: Send + Sync {
     fn require_merge_drivers(&self, repository: &Path) -> Result<(), Refusal>;
     /// Make the commit of what is in a tree and not ignored, and count the ignored files. The
     /// commit is held by nothing yet.
-    fn keep_commit(&self, request: &KeepRequest<'_>) -> Result<StepResult, Refusal>;
+    ///
+    /// `goes_on` is asked when the files are read and within their bounds. Until it says `true`
+    /// nothing of them stands in the repository, and with `false` the call is refused.
+    fn keep_commit(
+        &self,
+        request: &KeepRequest<'_>,
+        goes_on: &dyn Fn() -> bool,
+    ) -> Result<StepResult, Refusal>;
     /// Make the commit that joins `taken` with the parent of `commit`, or one that holds the
     /// marks of their conflict. The commit is held by nothing yet.
     fn join_commits(&self, commit: &NewCommit<'_>, taken: &CommitId)
@@ -423,20 +431,25 @@ where
             .and_then(|()| self.require_filters(&record.path))
             .map_err(Stop::not_committed)?;
         let message = message(step, "Tree", step.tree.as_str());
-        let result = git
-            .keep_commit(&KeepRequest {
-                commit: self.new_commit(step, &message),
-                id: &step.id,
-                tree: &record.path,
-                start: &made.commit,
-                largest: &self.largest,
-                files: self.work.keep_files.get(),
-                bytes: self.work.keep_bytes.get(),
-            })
-            .map_err(Stop::not_committed)?;
+        let request = KeepRequest {
+            commit: self.new_commit(step, &message),
+            id: &step.id,
+            tree: &record.path,
+            start: &made.commit,
+            largest: &self.largest,
+            files: self.work.keep_files.get(),
+            bytes: self.work.keep_bytes.get(),
+        };
         // Somebody who came meanwhile may have written while the files were read.
-        self.require_no_lease(&record)?;
-        Ok(result)
+        let lease = Cell::new(Ok(()));
+        let result = git.keep_commit(&request, &|| {
+            let looked = self.require_no_lease(&record);
+            let goes_on = looked.is_ok();
+            lease.set(looked);
+            goes_on
+        });
+        lease.into_inner()?;
+        result.map_err(Stop::not_committed)
     }
 
     /// The registry's record of the tree `made` made, while the tree can be worked in.

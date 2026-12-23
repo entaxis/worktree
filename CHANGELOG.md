@@ -31,7 +31,8 @@
   join changes into one file (`show`). A `make` starts a tree from a kept commit or from a conflict by the id
   of that order (`from`). The commits are held below `refs/worktree-orders/`, and an order that goes on after
   a kill ends with the same commit. The attributes of files are those of the base's commit. The settings name
-  the author, the merge drivers that may be set, and a bound for each of the three orders.
+  the author, the merge drivers that may be set, and a bound for each of the three orders. What Git stores for
+  a `keep` goes into the repository once the bounds hold.
 - An archive that was written on an order has the format `worktree.archive/4`, with `remotes_asked`
   false. The formats 1 to 3 are written as before.
 - `GitPort` has `resume_detached`, `creation_running`, `is_on`, `require_filters` and

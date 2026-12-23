@@ -296,7 +296,10 @@ stay as they are, also after a refusal.
   what it leads to does not.
 - `link-in-tree` and `repository-in-tree` also stand for a link or a submodule that the base already holds:
   such a repository keeps no change through this service.
-- `keep_files` and `keep_bytes` count what differs from the parent of the commit.
+- `keep_files` and `keep_bytes` count what differs from the parent of the commit. Git stores the files in the
+  directory of the service first, and they go into the repository when both hold and no lease came meanwhile.
+  A `keep` that is refused before that leaves nothing there. An end of the service or of Git between that and
+  the ref leaves objects no ref holds, which `git gc` clears as it does any others.
 - Marks of a conflict that are left in a file are kept as any other line.
 
 A live lease refuses, before the files are read and once more after that. Nothing stops a process without a
@@ -437,7 +440,7 @@ order's time as its creation time; only a record with both is the order's own.
 | the record became active | a tree without a saved answer | saves the answer |
 | `finish` was saved | an active tree, perhaps with an archive | finishes; an archive that holds the tree's state is used again |
 | the tree became finished | a finished record without a saved answer | saves the answer |
-| `keep` or `join` was saved | perhaps a copy of the files, and objects no ref holds | makes the commit; of the same files it is the same one |
+| `keep` or `join` was saved | perhaps a copy of the files, and objects in the repository that no ref holds | makes the commit; of the same files it is the same one |
 | the commit was saved | a commit no ref holds | holds it, or makes it again when it is gone |
 | a ref holds the commit | a commit without a saved answer | saves the answer |
 | `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
