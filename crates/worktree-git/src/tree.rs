@@ -102,10 +102,13 @@ impl ManagedTree {
     }
 
     /// A `git` command in the tree that is told its repository and does not look for one.
+    ///
+    /// It starts no hook: no command of this tool in an existing tree needs one, and a repository
+    /// can keep its hooks in the files of a tree.
     pub(crate) fn git(&self) -> Command {
         let mut command = Command::new("git");
         command
-            .arg("-C")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
             .arg(&self.path)
             .env("GIT_DIR", &self.git_dir)
             .env("GIT_WORK_TREE", &self.path);

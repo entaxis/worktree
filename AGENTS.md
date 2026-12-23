@@ -37,7 +37,8 @@ independent policy: every decision must come from the public façade.
   proven directory as `GIT_DIR`. No Git call of the tool looks for its repository in a tree.
   A `status` or `diff-files` there passes `--ignore-submodules=dirty`, since Git otherwise runs
   inside each populated submodule; the tool answers for a submodule itself, with settings of its
-  own. `git worktree remove` runs a `status` of its own in the tree, so it gets no hook and no
+  own. No command there starts a hook: none needs one, and `core.hooksPath` can name files of the tree.
+  `git worktree remove` runs a `status` of its own in the tree, so it gets no hook and no
   file system monitor; filters stay, since they decide which files count as changed.
 - Never remove a worktree with `--force`.
 - Every removal requires an exact linked-worktree member whose HEAD remains stable across the final
