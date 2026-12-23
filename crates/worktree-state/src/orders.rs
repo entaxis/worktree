@@ -2,15 +2,20 @@
 
 use crate::{SqliteRegistry, changed, database_error, path_text};
 use b10x_worktree::OrderPort;
-use b10x_worktree_domain::{CommitId, OrderName, OrderRecord, OrderRefusal, Refusal};
+use b10x_worktree_domain::{
+    CommitId, OrderName, OrderRecord, OrderRefusal, Refusal, ShownFile, StepKind, StepRecord,
+    StepResult,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const COLUMNS: &str =
-    "id,repository_root,purpose,commit_id,saved_at,path,refusal,finish_saved_at,head";
+const COLUMNS: &str = "id,repository_root,purpose,commit_id,saved_at,path,refusal,finish_saved_at,\
+                       head,from_id,parent_id";
+const STEP_COLUMNS: &str = "id,repository_root,kind,tree,purpose,saved_at,base_id,taken_id,\
+                            commit_id,conflict,ignored,ended,shown_path,shown_length,shown_sha256";
 
 impl SqliteRegistry {
-    /// Make the table of the orders where it is missing. Only the service calls this, so a
+    /// Make the tables of the orders where they are missing. Only the service calls this, so a
     /// registry no service used stays as it is.
     pub fn prepare_orders(&self) -> Result<(), Refusal> {
         self.connection()?
@@ -25,7 +30,26 @@ impl SqliteRegistry {
                    path TEXT,
                    refusal TEXT,
                    finish_saved_at INTEGER,
-                   head TEXT
+                   head TEXT,
+                   from_id TEXT,
+                   parent_id TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS typed_steps_1 (
+                   id TEXT PRIMARY KEY,
+                   repository_root TEXT NOT NULL,
+                   kind TEXT NOT NULL,
+                   tree TEXT NOT NULL,
+                   purpose TEXT NOT NULL,
+                   saved_at INTEGER NOT NULL,
+                   base_id TEXT NOT NULL,
+                   taken_id TEXT,
+                   commit_id TEXT,
+                   conflict INTEGER,
+                   ignored INTEGER,
+                   ended INTEGER,
+                   shown_path TEXT,
+                   shown_length INTEGER,
+                   shown_sha256 TEXT
                  );",
             )
             .map_err(database_error)
@@ -33,23 +57,27 @@ impl SqliteRegistry {
 }
 
 impl OrderPort for SqliteRegistry {
-    fn save_order(&self, order: &OrderRecord) -> Result<OrderRecord, Refusal> {
+    fn save_order(&self, order: &OrderRecord) -> Result<Option<OrderRecord>, Refusal> {
         let connection = self.connection()?;
         connection
             .execute(
-                "INSERT INTO typed_orders_1(id,repository_root,purpose,commit_id,saved_at)
-                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO typed_orders_1
+                   (id,repository_root,purpose,commit_id,saved_at,from_id,parent_id)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7
+                 WHERE NOT EXISTS (SELECT 1 FROM typed_steps_1 WHERE id=?1)
+                 ON CONFLICT(id) DO NOTHING",
                 params![
                     order.id.as_str(),
                     path_text(&order.repository_root)?,
                     order.purpose.as_str(),
                     order.commit.as_str(),
                     order.saved_at,
+                    order.from.as_ref().map(OrderName::as_str),
+                    order.parent.as_str(),
                 ],
             )
             .map_err(database_error)?;
-        find(&connection, &order.id)?
-            .ok_or_else(|| Refusal::new("order-not-saved", "the saved order cannot be read back"))
+        find(&connection, &order.id)
     }
 
     fn find_order(&self, id: &OrderName) -> Result<Option<OrderRecord>, Refusal> {
@@ -102,6 +130,145 @@ impl OrderPort for SqliteRegistry {
             "record-finished",
         )
     }
+
+    fn save_step(&self, step: &StepRecord) -> Result<Option<StepRecord>, Refusal> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "INSERT INTO typed_steps_1
+                   (id,repository_root,kind,tree,purpose,saved_at,base_id,taken_id)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8
+                 WHERE NOT EXISTS (SELECT 1 FROM typed_orders_1 WHERE id=?1)
+                 ON CONFLICT(id) DO NOTHING",
+                params![
+                    step.id.as_str(),
+                    path_text(&step.repository_root)?,
+                    step.kind.stored(),
+                    step.tree.as_str(),
+                    step.purpose.as_str(),
+                    step.saved_at,
+                    step.base.as_str(),
+                    step.taken.as_ref().map(CommitId::as_str),
+                ],
+            )
+            .map_err(database_error)?;
+        find_step(&connection, "id=?1", &step.id)
+    }
+
+    fn find_step(&self, id: &OrderName) -> Result<Option<StepRecord>, Refusal> {
+        find_step(&*self.connection()?, "id=?1", id)
+    }
+
+    fn last_kept(&self, tree: &OrderName) -> Result<Option<StepRecord>, Refusal> {
+        find_step(
+            &*self.connection()?,
+            "tree=?1 AND kind='keep' AND ended IS NOT NULL ORDER BY ended DESC LIMIT 1",
+            tree,
+        )
+    }
+
+    fn record_result(&self, id: &OrderName, result: &StepResult) -> Result<(), Refusal> {
+        changed(
+            self.connection()?.execute(
+                "UPDATE typed_steps_1 SET commit_id=?2,conflict=?3,ignored=?4
+                 WHERE id=?1 AND ended IS NULL",
+                params![
+                    id.as_str(),
+                    result.commit.as_str(),
+                    result.conflict,
+                    result.ignored.map(u64::cast_signed),
+                ],
+            ),
+            "record-result",
+        )
+    }
+
+    fn record_ended(&self, id: &OrderName) -> Result<(), Refusal> {
+        changed(
+            self.connection()?.execute(
+                "UPDATE typed_steps_1
+                 SET ended=(SELECT COALESCE(MAX(ended),0)+1 FROM typed_steps_1)
+                 WHERE id=?1 AND ended IS NULL AND commit_id IS NOT NULL",
+                [id.as_str()],
+            ),
+            "record-ended",
+        )
+    }
+
+    fn record_shown(&self, id: &OrderName, shown: &ShownFile) -> Result<(), Refusal> {
+        changed(
+            self.connection()?.execute(
+                "UPDATE typed_steps_1 SET shown_path=?2,shown_length=?3,shown_sha256=?4
+                 WHERE id=?1 AND ended IS NOT NULL AND shown_path IS NULL",
+                params![
+                    id.as_str(),
+                    path_text(&shown.path)?,
+                    shown.length.cast_signed(),
+                    shown.sha256,
+                ],
+            ),
+            "record-shown",
+        )
+    }
+}
+
+/// The first `keep` or `join` that `condition` holds for, with `name` as its `?1`.
+fn find_step(
+    connection: &Connection,
+    condition: &str,
+    name: &OrderName,
+) -> Result<Option<StepRecord>, Refusal> {
+    let unreadable = |column: &'static str| {
+        Refusal::new(
+            "registry-order-invalid",
+            format!("the {column} of a step of {name} is not of its form"),
+        )
+    };
+    let commit = |column, value: String| CommitId::new(value).ok_or_else(|| unreadable(column));
+    let order = |column, value: String| OrderName::new(value).ok_or_else(|| unreadable(column));
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {STEP_COLUMNS} FROM typed_steps_1 WHERE {condition}"
+        ))
+        .map_err(database_error)?;
+    let mut rows = statement.query([name.as_str()]).map_err(database_error)?;
+    let Some(row) = rows.next().map_err(database_error)? else {
+        return Ok(None);
+    };
+    let text = |at: usize| row.get::<_, String>(at).map_err(database_error);
+    let text_or_none = |at: usize| row.get::<_, Option<String>>(at).map_err(database_error);
+    let number = |at: usize| row.get::<_, Option<i64>>(at).map_err(database_error);
+    let result = match text_or_none(8)? {
+        Some(value) => Some(StepResult {
+            commit: commit("commit", value)?,
+            conflict: number(9)? == Some(1),
+            ignored: number(10)?.map(i64::cast_unsigned),
+        }),
+        None => None,
+    };
+    let shown = match (text_or_none(12)?, number(13)?, text_or_none(14)?) {
+        (Some(path), Some(length), Some(sha256)) => Some(ShownFile {
+            path: PathBuf::from(path),
+            length: length.cast_unsigned(),
+            sha256,
+        }),
+        _ => None,
+    };
+    Ok(Some(StepRecord {
+        id: order("id", text(0)?)?,
+        repository_root: PathBuf::from(text(1)?),
+        kind: StepKind::from_stored(&text(2)?).ok_or_else(|| unreadable("kind"))?,
+        tree: order("tree", text(3)?)?,
+        purpose: order("purpose", text(4)?)?,
+        saved_at: row.get(5).map_err(database_error)?,
+        base: commit("base", text(6)?)?,
+        taken: text_or_none(7)?
+            .map(|value| commit("kept commit", value))
+            .transpose()?,
+        result,
+        ended: number(11)?.is_some(),
+        shown,
+    }))
 }
 
 fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, Refusal> {
@@ -119,13 +286,24 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    (row.get::<_, Option<String>>(9)?, row.get::<_, String>(10)?),
                 ))
             },
         )
         .optional()
         .map_err(database_error)?
         .map(
-            |(repository, purpose, commit, saved_at, path, refusal, finish_saved_at, head)| {
+            |(
+                repository,
+                purpose,
+                commit,
+                saved_at,
+                path,
+                refusal,
+                finish_saved_at,
+                head,
+                (from, parent),
+            )| {
                 let unreadable = |column: &str| {
                     Refusal::new(
                         "registry-order-invalid",
@@ -136,7 +314,11 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
                     id: id.clone(),
                     repository_root: PathBuf::from(repository),
                     purpose: OrderName::new(purpose).ok_or_else(|| unreadable("purpose"))?,
+                    from: from
+                        .map(|from| OrderName::new(from).ok_or_else(|| unreadable("start")))
+                        .transpose()?,
                     commit: CommitId::new(commit).ok_or_else(|| unreadable("commit"))?,
+                    parent: CommitId::new(parent).ok_or_else(|| unreadable("parent"))?,
                     saved_at,
                     path: path.map(PathBuf::from),
                     refusal: refusal
@@ -155,18 +337,100 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use b10x_worktree_domain::MakeOrder;
+    use b10x_worktree_domain::{MakeOrder, OrderStart};
+
+    fn commit(digit: &str) -> CommitId {
+        CommitId::new(digit.repeat(40)).unwrap()
+    }
+
+    fn name(value: &str) -> OrderName {
+        OrderName::new(value).unwrap()
+    }
 
     fn order(purpose: &str) -> OrderRecord {
         OrderRecord::new(
             MakeOrder {
-                id: OrderName::new("change-17").unwrap(),
-                purpose: OrderName::new(purpose).unwrap(),
-                commit: CommitId::new("a".repeat(40)).unwrap(),
+                id: name("change-17"),
+                purpose: name(purpose),
+                start: OrderStart::From(name("earlier")),
             },
+            commit("a"),
+            commit("d"),
             PathBuf::from("/repository"),
             7,
         )
+    }
+
+    fn step(id: &str, kind: StepKind) -> StepRecord {
+        StepRecord {
+            id: name(id),
+            repository_root: PathBuf::from("/repository"),
+            kind,
+            tree: name("change-17"),
+            purpose: name("first"),
+            saved_at: 9,
+            base: commit("a"),
+            taken: (kind == StepKind::Join).then(|| commit("b")),
+            result: None,
+            ended: false,
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn a_step_keeps_its_result_and_an_id_is_of_one_order() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = SqliteRegistry::open(&root.path().join("registry.sqlite3")).unwrap();
+        registry.prepare_orders().unwrap();
+        registry.save_order(&order("first")).unwrap().unwrap();
+        let taken = step("change-17", StepKind::Keep);
+        assert_eq!(registry.save_step(&taken).unwrap(), None, "a `make` has it");
+
+        let first = step("keep-1", StepKind::Keep);
+        assert_eq!(registry.save_step(&first).unwrap(), Some(first.clone()));
+        let mut again = step("keep-1", StepKind::Join);
+        again.saved_at = 10;
+        assert_eq!(registry.save_step(&again).unwrap(), Some(first.clone()));
+        let mut make = order("first");
+        make.id = name("keep-1");
+        assert_eq!(registry.save_order(&make).unwrap(), None, "a `keep` has it");
+
+        assert_eq!(registry.last_kept(&name("change-17")).unwrap(), None);
+        assert!(registry.record_ended(&first.id).is_err(), "no commit yet");
+        let result = StepResult {
+            commit: commit("c"),
+            conflict: false,
+            ignored: Some(3),
+        };
+        registry.save_step(&step("keep-2", StepKind::Keep)).unwrap();
+        for id in ["keep-2", "keep-1"] {
+            registry.record_result(&name(id), &result).unwrap();
+            registry.record_ended(&name(id)).unwrap();
+            assert!(registry.record_result(&name(id), &result).is_err());
+        }
+        let last = registry.last_kept(&name("change-17")).unwrap().unwrap();
+        assert_eq!(last.id, first.id, "the one that ended last");
+        assert_eq!(last.result, Some(result));
+
+        let join = step("join-1", StepKind::Join);
+        registry.save_step(&join).unwrap();
+        let shown = ShownFile {
+            path: PathBuf::from("/shown"),
+            length: 12,
+            sha256: "f".repeat(64),
+        };
+        assert!(registry.record_shown(&join.id, &shown).is_err());
+        let conflict = StepResult {
+            commit: commit("c"),
+            conflict: true,
+            ignored: None,
+        };
+        registry.record_result(&join.id, &conflict).unwrap();
+        registry.record_ended(&join.id).unwrap();
+        registry.record_shown(&join.id, &shown).unwrap();
+        let read = registry.find_step(&join.id).unwrap().unwrap();
+        assert_eq!((read.result, read.shown), (Some(conflict), Some(shown)));
+        assert_eq!((read.taken, read.ended), (Some(commit("b")), true));
     }
 
     #[test]
@@ -180,11 +444,11 @@ mod tests {
             assert_eq!(registry.find_order(&id).unwrap(), None);
             assert_eq!(
                 registry.save_order(&order("first")).unwrap(),
-                order("first")
+                Some(order("first"))
             );
             assert_eq!(
                 registry.save_order(&order("second")).unwrap(),
-                order("first")
+                Some(order("first"))
             );
             assert!(registry.save_finish(&id, Some(8)).is_err(), "no tree yet");
             registry.record_made(&id, Path::new("/tree")).unwrap();

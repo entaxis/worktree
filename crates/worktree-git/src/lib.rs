@@ -23,13 +23,16 @@ mod archive;
 mod beneath;
 mod cache;
 mod creation;
+mod digest;
 mod hidden;
 mod inspection;
 mod process;
 #[cfg(unix)]
 mod seed;
 mod tree;
+mod work;
 
+pub use creation::OrderPrograms;
 pub use process::{GUARD, guard};
 
 use process::Input;

@@ -4,12 +4,13 @@
 
 use crate::{archive_root, emit_success};
 use anyhow::Result;
-use b10x_worktree::{OrderDesk, SystemClock, WorktreeManager};
+use b10x_worktree::work::{Author, WorkSettings};
+use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, WorktreeManager};
 use b10x_worktree_domain::{
     CLI_PROTOCOL_VERSION, GitRevision, ORDER_LINE_LIMIT, ORDER_PROTOCOL_VERSION, OrderAnswer,
     OrderMessage, OrderMessageVersion, OrderName, OrderRefusal, Refusal,
 };
-use b10x_worktree_git::{ProcessGit, guard};
+use b10x_worktree_git::{OrderPrograms, ProcessGit, guard};
 use b10x_worktree_state::{
     SqliteRegistry, config_path, load_config, registry_path, resolve_policy, state_home,
 };
@@ -85,8 +86,16 @@ struct Settings {
     base: String,
     trees: NonZeroUsize,
     filters: BTreeSet<String>,
+    merge_drivers: BTreeSet<String>,
     git_seconds: NonZeroU64,
     tree_bytes: NonZeroU64,
+    author_name: String,
+    author_email: String,
+    keep_files: NonZeroU64,
+    keep_bytes: NonZeroU64,
+    commits: NonZeroUsize,
+    show_file_bytes: NonZeroU64,
+    show_bytes: NonZeroU64,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -134,6 +143,22 @@ impl Settings {
             }
         }
         Ok(settings)
+    }
+
+    fn of_the_desk(&self) -> Result<DeskSettings, Refusal> {
+        Ok(DeskSettings {
+            base: GitRevision::new(self.base.clone())?,
+            trees: self.trees,
+            tree_bytes: self.tree_bytes,
+            work: WorkSettings {
+                author: Author::new(self.author_name.clone(), self.author_email.clone())?,
+                keep_files: self.keep_files,
+                keep_bytes: self.keep_bytes,
+                commits: self.commits,
+                show_file_bytes: self.show_file_bytes,
+                show_bytes: self.show_bytes,
+            },
+        })
     }
 
     /// TLS 1.3 with the service's certificate, for callers with the certificate of this right.
@@ -394,17 +419,20 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
     let policy = resolve_policy(&config, &settings.repository).map_err(anyhow::Error::new)?;
     let limit = Duration::from_secs(settings.git_seconds.get());
-    let git = ProcessGit::for_orders(state.join("orders"), settings.filters.clone(), limit)
+    let programs = OrderPrograms {
+        filters: settings.filters.clone(),
+        merge_drivers: settings.merge_drivers.clone(),
+    };
+    let git = ProcessGit::for_orders(state.join("orders"), programs, limit)
         .map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
+    let allowed = settings.of_the_desk().map_err(anyhow::Error::new)?;
     OrderDesk::new(
         manager,
         policy.clone(),
         &settings.repository,
-        GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
-        settings.trees,
-        settings.tree_bytes,
+        allowed,
         report,
     )
     .map_err(anyhow::Error::new)
@@ -546,7 +574,7 @@ fn answer(line: &[u8], desk: &Desk) -> OrderAnswer {
     match serde_json::from_slice::<OrderMessage>(line) {
         Ok(message) => message
             .check()
-            .map_or_else(|refused| refused, |order| desk.answer(order)),
+            .map_or_else(|refused| *refused, |order| desk.answer(order)),
         // A line of another version may hold fields this one does not know.
         Err(_) => match serde_json::from_slice::<OrderMessageVersion>(line) {
             Ok(other) if other.version != ORDER_PROTOCOL_VERSION => {

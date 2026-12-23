@@ -6,6 +6,9 @@
 //! a test names, kills the service that called it.
 #![cfg(unix)]
 
+#[path = "orders/work.rs"]
+mod work;
+
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
@@ -42,7 +45,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 32] = [
+    let tests: [(&str, fn()); 45] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -87,19 +90,57 @@ fn main() -> ExitCode {
         ("a_filter_nobody_listed_is_refused", other_filters),
         ("only_so_many_trees_stand_at_once", trees_at_once),
         ("the_settings_are_checked_at_the_start", settings),
+        ("a_program_keeps_and_joins_a_change", work::whole_way),
+        (
+            "a_tree_goes_on_from_a_kept_commit",
+            work::from_a_kept_commit,
+        ),
+        ("a_join_is_shown_as_one_file", work::shown),
+        (
+            "keep_goes_on_after_a_kill_at_every_git_call",
+            work::keep_kills,
+        ),
+        (
+            "join_goes_on_after_a_kill_at_every_git_call",
+            work::join_kills,
+        ),
+        ("a_join_names_the_base_it_was_built_on", work::moved_base),
+        ("a_conflict_is_taken_by_a_new_tree", work::conflict),
+        ("an_id_is_of_one_order_and_one_tree", work::ids_and_trees),
+        ("the_attributes_are_those_of_the_base", work::attributes),
+        (
+            "a_merge_driver_nobody_listed_is_refused",
+            work::merge_settings,
+        ),
+        (
+            "a_link_or_a_repository_is_not_kept",
+            work::links_and_repositories,
+        ),
+        ("a_tree_in_use_is_not_kept", work::lease),
+        ("each_bound_holds_at_its_limit", work::bounds),
     ];
-    let only = args.next();
-    let mut ran = 0;
+    // The names of the cases to run; without one every case runs.
+    let only: Vec<OsString> = args.collect();
+    let (mut passed, mut failed) = (0, Vec::new());
     for (name, test) in tests {
-        if only.as_ref().is_some_and(|only| only != name) {
+        if !only.is_empty() && !only.iter().any(|only| only == name) {
             continue;
         }
         println!("orders: {name}");
-        test();
-        ran += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => passed += 1,
+            Err(_) => failed.push(name),
+        }
     }
-    println!("orders: {ran} passed");
-    ExitCode::SUCCESS
+    println!(
+        "orders: {passed} passed, {} failed {failed:?}",
+        failed.len()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 // ---- the stand-in for git ----
@@ -458,7 +499,10 @@ impl World {
             format!(
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
                  base = 'refs/remotes/origin/main'\ntrees = {trees}\nfilters = []\n\
-                 git_seconds = 1000\ntree_bytes = 1000000\n\
+                 merge_drivers = []\ngit_seconds = 1000\ntree_bytes = 1000000\n\
+                 author_name = 'Order Service'\nauthor_email = 'orders@example.invalid'\n\
+                 keep_files = 1000\nkeep_bytes = 100000\ncommits = 1000\n\
+                 show_file_bytes = 10000\nshow_bytes = 100000\n\
                  certificate = '{}'\nkey = '{}'\n\
                  client_ca = '{}'\nclient_name = '{RIGHT}'\n",
                 self.repository.display(),
@@ -2020,6 +2064,7 @@ fn settings() {
 
     world.write_settings("127.0.0.1:0", 0);
     assert_eq!(world.not_started("").0, "settings-invalid");
+    work::settings();
 
     let world = World::new();
     let (code, _) = world.not_started("git-2.54");

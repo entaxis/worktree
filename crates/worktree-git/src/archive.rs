@@ -10,6 +10,7 @@
 //! listing whose SHA-256 is the image's fingerprint.
 
 use crate::beneath::{self, Beneath, open_file};
+use crate::digest::{hash_reader, hex};
 use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git};
 use crate::{AdvertisedTips, ProcessGit, cache};
@@ -162,36 +163,8 @@ fn unsupported(path: &[u8], reason: &str) -> Refusal {
     )
 }
 
-fn hex(digest: &[u8]) -> String {
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
-}
-
-/// SHA-256 and length of everything `reader` yields.
-fn hash_reader(mut reader: impl Read) -> std::io::Result<(String, u64)> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        hasher.update(&buffer[..read]);
-        total += read as u64;
-    }
-    Ok((hex(&hasher.finalize()), total))
 }
 
 /// What one entry of a nested repository image is.

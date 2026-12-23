@@ -22,13 +22,22 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The programs Git may start for the orders of a program, by the names its settings give them.
+#[derive(Debug, Clone, Default)]
+pub struct OrderPrograms {
+    /// The content filters that may be set.
+    pub filters: BTreeSet<String>,
+    /// The merge drivers that may be set, and the values `merge.default` may have.
+    pub merge_drivers: BTreeSet<String>,
+}
+
 /// What the adapter for the orders of a program works with.
 #[derive(Debug)]
 pub(crate) struct Orders {
-    /// The directory of the creation locks.
-    locks: PathBuf,
-    /// The names of the content filters that may be set.
-    filters: BTreeSet<String>,
+    /// The directory of the creation locks, of the copies a `keep` makes and of the shown files.
+    pub(crate) locks: PathBuf,
+    /// What Git may start.
+    pub(crate) programs: OrderPrograms,
 }
 
 /// The lock of one tree's creation, held while the value or a Git process that got it lives.
@@ -76,8 +85,8 @@ impl CreationLock {
 }
 
 impl ProcessGit {
-    /// The adapter for orders of a program: no command starts a hook, no content filter may be set
-    /// but those `filters` names, every creation of a
+    /// The adapter for orders of a program: no command starts a hook, no content filter and no
+    /// merge driver may be set but those `programs` names, every creation of a
     /// linked tree holds a lock file below `locks`, and what counts as held is what the refs
     /// of the repository hold, without asking a remote. No Git call of the process takes longer
     /// than `limit`, has a setting from the environment (`GIT_*`) or asks a remote, but for a
@@ -89,7 +98,7 @@ impl ProcessGit {
     /// run in the root of a tree, where such an entry leads into the tree.
     pub fn for_orders(
         locks: PathBuf,
-        filters: BTreeSet<String>,
+        programs: OrderPrograms,
         limit: Duration,
     ) -> Result<Self, Refusal> {
         // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
@@ -108,8 +117,9 @@ impl ProcessGit {
                 "Git 2.54 cannot be told to start no hook its configuration names",
             ));
         }
+        crate::work::clear_copies(&locks)?;
         Ok(Self {
-            orders: Some(Arc::new(Orders { locks, filters })),
+            orders: Some(Arc::new(Orders { locks, programs })),
             ..Self::default()
         })
     }
@@ -168,7 +178,7 @@ impl ProcessGit {
         Ok(())
     }
 
-    fn orders(&self) -> Result<&Orders, Refusal> {
+    pub(crate) fn orders(&self) -> Result<&Orders, Refusal> {
         self.orders.as_deref().ok_or_else(|| {
             Refusal::new(
                 "orders-unsupported",
@@ -292,29 +302,14 @@ impl ProcessGit {
 
     /// Every setting that names the program of a content filter, as `command` reads the settings.
     fn filters(command: &mut Command) -> Result<Vec<Filter>, Refusal> {
-        command.args(["config", "-z", "--get-regexp", r"^filter\."]);
-        let settings = process::run(command, Input::Nothing, process::everything)?;
-        // One is the status for no setting of the names.
-        if !matches!(settings.status.code(), Some(0 | 1)) {
-            return Err(Refusal::new(
-                "git-command-failed",
-                String::from_utf8_lossy(&settings.errors).trim().to_owned(),
-            ));
-        }
-        Ok(settings
-            .taken
-            .split(|octet| *octet == 0)
-            .filter_map(|setting| {
-                let setting = String::from_utf8_lossy(setting);
-                let (key, program) = setting.split_once('\n').unwrap_or((&setting, ""));
+        Ok(settings(command, r"^filter\.")?
+            .into_iter()
+            .filter_map(|(key, program)| {
                 let (name, part) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+                let name = name.to_owned();
                 ["clean", "smudge", "process"]
                     .contains(&part)
-                    .then(|| Filter {
-                        name: name.to_owned(),
-                        key: key.to_owned(),
-                        program: program.to_owned(),
-                    })
+                    .then_some(Filter { name, key, program })
             })
             .collect())
     }
@@ -395,7 +390,7 @@ impl Orders {
             .as_ref()
             .map_or_else(in_repository, ManagedTree::git);
         for Filter { name, key, program } in ProcessGit::filters(&mut command)? {
-            if !self.filters.contains(&name) {
+            if !self.programs.filters.contains(&name) {
                 return Err(Refusal::new(
                     FILTER_NOT_ALLOWED,
                     format!("{key} is set, and `{name}` is not in the list of allowed filters"),
@@ -421,6 +416,33 @@ struct Filter {
     key: String,
     /// Empty where the key has no value.
     program: String,
+}
+
+/// The settings whose names match `pattern`, each with its value, as `command` reads them. A
+/// value is empty where the setting has none.
+pub(crate) fn settings(
+    command: &mut Command,
+    pattern: &str,
+) -> Result<Vec<(String, String)>, Refusal> {
+    command.args(["config", "-z", "--get-regexp", pattern]);
+    let settings = process::run(command, Input::Nothing, process::everything)?;
+    // One is the status for no setting of the names.
+    if !matches!(settings.status.code(), Some(0 | 1)) {
+        return Err(Refusal::new(
+            "git-command-failed",
+            String::from_utf8_lossy(&settings.errors).trim().to_owned(),
+        ));
+    }
+    Ok(settings
+        .taken
+        .split(|octet| *octet == 0)
+        .filter(|setting| !setting.is_empty())
+        .map(|setting| {
+            let setting = String::from_utf8_lossy(setting);
+            let (key, value) = setting.split_once('\n').unwrap_or((&setting, ""));
+            (key.to_owned(), value.to_owned())
+        })
+        .collect())
 }
 
 fn remove_if_present(path: &Path) -> Result<(), Refusal> {

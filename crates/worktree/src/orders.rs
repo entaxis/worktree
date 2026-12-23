@@ -1,4 +1,5 @@
-//! The orders of a program: make a tree, look what became of it, finish it.
+//! The orders of a program: make a tree, look what became of it, finish it, and in [`work`] keep,
+//! join and show what changed in it.
 //!
 //! The id of an order is its key. [`OrderDesk`] saves an order before it acts, answers a known one
 //! with its first answer, and takes up one that a kill interrupted. `docs/orders.md` lists every
@@ -11,17 +12,26 @@ use crate::{
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
-    OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, WorkspacePolicy, WorktreeRecord,
+    OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, ShownFile, StepRecord, StepResult,
+    WorkspacePolicy, WorktreeRecord,
 };
 use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub mod work;
+
+use work::{
+    KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED, NOTHING_TO_KEEP,
+    REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE, WorkPort, WorkSettings,
+};
+
 /// Durable orders. Every method that returns has written what it says.
 pub trait OrderPort: Send + Sync {
-    /// Save `order` unless its id is known, and return what is saved under the id.
-    fn save_order(&self, order: &OrderRecord) -> Result<OrderRecord, Refusal>;
+    /// Save `order` unless its id is known, and return what is saved under the id: nothing when
+    /// that is a `keep` or a `join`.
+    fn save_order(&self, order: &OrderRecord) -> Result<Option<OrderRecord>, Refusal>;
     /// The order saved under `id`.
     fn find_order(&self, id: &OrderName) -> Result<Option<OrderRecord>, Refusal>;
     /// Record where the tree of an unanswered `make` stands.
@@ -32,6 +42,32 @@ pub trait OrderPort: Send + Sync {
     fn save_finish(&self, id: &OrderName, now: Option<i64>) -> Result<(), Refusal>;
     /// Record the commit the tree was finished at.
     fn record_finished(&self, id: &OrderName, head: &str) -> Result<(), Refusal>;
+    /// Save `step` unless its id is known, and return what is saved under the id: nothing when
+    /// that is a `make`.
+    fn save_step(&self, step: &StepRecord) -> Result<Option<StepRecord>, Refusal>;
+    /// The `keep` or the `join` saved under `id`.
+    fn find_step(&self, id: &OrderName) -> Result<Option<StepRecord>, Refusal>;
+    /// The `keep` of the tree `tree` that ended last.
+    fn last_kept(&self, tree: &OrderName) -> Result<Option<StepRecord>, Refusal>;
+    /// Record the commit of a step that has not ended.
+    fn record_result(&self, id: &OrderName, result: &StepResult) -> Result<(), Refusal>;
+    /// Record that the commit of a step is held, which ends the step.
+    fn record_ended(&self, id: &OrderName) -> Result<(), Refusal>;
+    /// Record the first file that shows a join.
+    fn record_shown(&self, id: &OrderName, shown: &ShownFile) -> Result<(), Refusal>;
+}
+
+/// What the settings of the service say of its orders.
+#[derive(Debug, Clone)]
+pub struct DeskSettings {
+    /// The branch the trees start from and a `join` is built on.
+    pub base: GitRevision,
+    /// The most trees that stand at once.
+    pub trees: NonZeroUsize,
+    /// The most bytes of a tree that is finished or kept.
+    pub tree_bytes: NonZeroU64,
+    /// The commits and the shown files.
+    pub work: WorkSettings,
 }
 
 /// Carries out orders for the trees of one repository.
@@ -42,13 +78,15 @@ pub struct OrderDesk<G, R, C> {
     base: GitRevision,
     trees: NonZeroUsize,
     largest: NonZeroU64,
+    work: WorkSettings,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
+    holding: Mutex<BTreeSet<OrderName>>,
     report: fn(&OrderName, OrderRefusal, &Refusal),
 }
 
 /// An id in a set of ids, until it is dropped: the one turn at an id, or the place of a tree no
-/// record holds yet.
+/// record holds yet or of a commit no ref holds yet.
 struct Held<'a> {
     ids: &'a Mutex<BTreeSet<OrderName>>,
     id: OrderName,
@@ -88,6 +126,10 @@ impl Stop {
         Self::named(refusal, OrderRefusal::TreeNotFinished)
     }
 
+    fn not_committed(refusal: Refusal) -> Self {
+        Self::named(refusal, OrderRefusal::CommitNotMade)
+    }
+
     /// The name of `refusal` in the protocol, `otherwise` where it has none of its own.
     fn named(refusal: Refusal, otherwise: OrderRefusal) -> Self {
         let name = match refusal.code.as_str() {
@@ -99,6 +141,14 @@ impl Stop {
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
             FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,
+            LINK_IN_TREE => OrderRefusal::LinkInTree,
+            REPOSITORY_IN_TREE => OrderRefusal::RepositoryInTree,
+            NOTHING_TO_KEEP => OrderRefusal::NothingToKeep,
+            KEEP_TOO_MANY_FILES => OrderRefusal::KeepTooManyFiles,
+            KEEP_TOO_LARGE => OrderRefusal::KeepTooLarge,
+            MERGE_DRIVER_NOT_ALLOWED => OrderRefusal::MergeDriverNotAllowed,
+            SHOW_FILE_TOO_LARGE => OrderRefusal::ShowFileTooLarge,
+            SHOW_TOO_LARGE => OrderRefusal::ShowTooLarge,
             _ => otherwise,
         };
         Self::Refused(name, refusal)
@@ -111,37 +161,38 @@ impl Stop {
 
 impl<G, R, C> OrderDesk<G, R, C>
 where
-    G: GitPort,
+    G: GitPort + WorkPort,
     R: RegistryPort + OrderPort,
     C: Clock,
 {
-    /// A desk for the repository at `repository`, whose trees start from commits on `base` and of
-    /// which at most `trees` stand at once. A tree is finished up to a size of `largest` bytes.
-    /// There is no desk while a content filter is set there that the Git adapter does not allow.
+    /// A desk for the repository at `repository`. There is no desk while a content filter or a
+    /// merge driver is set there that the Git adapter does not allow.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
         manager: WorktreeManager<G, R, C>,
         policy: WorkspacePolicy,
         repository: &Path,
-        base: GitRevision,
-        trees: NonZeroUsize,
-        largest: NonZeroU64,
+        settings: DeskSettings,
         report: fn(&OrderName, OrderRefusal, &Refusal),
     ) -> Result<Self, Refusal> {
         require_canonical_policy(&policy)?;
-        let repository = manager.git.repository_snapshot(repository)?.root;
-        manager.git.resolve_revision(&repository, base.as_str())?;
-        manager.git.require_filters(&repository, None)?;
+        let git = &manager.git;
+        let repository = git.repository_snapshot(repository)?.root;
+        git.resolve_revision(&repository, settings.base.as_str())?;
+        git.require_filters(&repository, None)?;
+        git.require_merge_drivers(&repository)?;
         Ok(Self {
             manager,
             policy,
             repository,
-            base,
-            trees,
-            largest,
+            base: settings.base,
+            trees: settings.trees,
+            largest: settings.tree_bytes,
+            work: settings.work,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
+            holding: Mutex::new(BTreeSet::new()),
             report,
         })
     }
@@ -152,11 +203,17 @@ where
             Order::Make(make) => (OrderKind::Make, make.id.clone()),
             Order::Look(id) => (OrderKind::Look, id.clone()),
             Order::Finish(id) => (OrderKind::Finish, id.clone()),
+            Order::Keep(step) => (OrderKind::Keep, step.id.clone()),
+            Order::Join(step) => (OrderKind::Join, step.id.clone()),
+            Order::Show(id) => (OrderKind::Show, id.clone()),
         };
         let answered = match order {
-            Order::Make(make) => self.make(make),
+            Order::Make(make) => self.make(&make),
             Order::Look(id) => self.look(&id),
             Order::Finish(id) => self.finish(&id),
+            Order::Keep(step) => self.keep(&step),
+            Order::Join(step) => self.join(&step),
+            Order::Show(id) => self.show(&id),
         };
         answered.unwrap_or_else(|stop| match stop {
             Stop::Running => self.running_answer(kind, &id),
@@ -168,8 +225,10 @@ where
     }
 
     fn running_answer(&self, kind: OrderKind, id: &OrderName) -> OrderAnswer {
-        match self.manager.registry.find_order(id) {
-            Ok(Some(saved)) => OrderAnswer::of(kind, &saved, OrderState::Running),
+        let registry = &self.manager.registry;
+        match (registry.find_order(id), registry.find_step(id)) {
+            (Ok(Some(saved)), _) => OrderAnswer::of(kind, &saved, OrderState::Running),
+            (_, Ok(Some(step))) => OrderAnswer::of_step(kind, &step, OrderState::Running),
             _ => OrderAnswer::refused(Some(kind), Some(id), OrderRefusal::ServiceFailed),
         }
     }
@@ -259,24 +318,41 @@ where
             }))
     }
 
-    fn make(&self, order: MakeOrder) -> Result<OrderAnswer, Stop> {
-        let wanted = OrderRecord::new(order, self.repository.clone(), self.manager.clock.now());
-        let id = &wanted.id;
+    fn make(&self, order: &MakeOrder) -> Result<OrderAnswer, Stop> {
+        let id = &order.id;
         let registry = &self.manager.registry;
-        let saved = registry.save_order(&wanted).map_err(Stop::failed)?;
-        if saved.repository_root != wanted.repository_root {
+        let other = || {
+            Stop::because(
+                OrderRefusal::IdHasOtherContent,
+                "order-content-differs",
+                "the id was saved for another order or with other content",
+            )
+        };
+        let saved = if let Some(saved) = registry.find_order(id).map_err(Stop::failed)? {
+            saved
+        } else {
+            if registry.find_step(id).map_err(Stop::failed)?.is_some() {
+                return Err(other());
+            }
+            // What the tree starts from is saved with the order, so it stays what it is.
+            let (commit, parent) = self.start(&order.start)?;
+            let now = self.manager.clock.now();
+            let wanted =
+                OrderRecord::new(order.clone(), commit, parent, self.repository.clone(), now);
+            registry
+                .save_order(&wanted)
+                .map_err(Stop::failed)?
+                .ok_or_else(other)?
+        };
+        if saved.repository_root != self.repository {
             return Err(Stop::because(
                 OrderRefusal::IdTaken,
                 "order-of-another-repository",
                 "the id was saved for another repository",
             ));
         }
-        if saved.purpose != wanted.purpose || saved.commit != wanted.commit {
-            return Err(Stop::because(
-                OrderRefusal::IdHasOtherContent,
-                "order-content-differs",
-                "the id was saved with another purpose or commit",
-            ));
+        if !saved.is_of(order) {
+            return Err(other());
         }
         if let Some(answer) = saved.make_answer() {
             return Ok(answer);
@@ -321,7 +397,10 @@ where
             }
             return Ok(record.path);
         }
-        self.require_on_base(saved.commit.as_str())?;
+        // What an earlier order left is on no branch, and only the service made it.
+        if saved.from.is_none() {
+            self.require_on_base(saved.commit.as_str())?;
+        }
         let request = CreateRequest {
             id: saved.id.tree_id(),
             repository: self.repository.clone(),
@@ -390,6 +469,9 @@ where
     }
 
     fn look(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+        if let Some(step) = self.saved_step(id)? {
+            return self.look_at_step(&step);
+        }
         let saved = self.saved(id)?;
         let state = self.state(&saved)?;
         let mut shown = saved;

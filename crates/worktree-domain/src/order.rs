@@ -84,7 +84,7 @@ impl CommitId {
     }
 }
 
-/// The three orders of the protocol.
+/// The orders of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OrderKind {
@@ -94,6 +94,12 @@ pub enum OrderKind {
     Look,
     /// Finish the tree of an id.
     Finish,
+    /// Make a commit of what changed in a tree.
+    Keep,
+    /// Join the last kept commit of a tree with the base branch.
+    Join,
+    /// Write what a join changes into a file.
+    Show,
 }
 
 impl OrderKind {
@@ -102,6 +108,9 @@ impl OrderKind {
             "make" => Some(Self::Make),
             "look" => Some(Self::Look),
             "finish" => Some(Self::Finish),
+            "keep" => Some(Self::Keep),
+            "join" => Some(Self::Join),
+            "show" => Some(Self::Show),
             _ => None,
         }
     }
@@ -118,6 +127,10 @@ pub struct OrderMessage {
     purpose: Option<String>,
     #[serde(default, deserialize_with = "written")]
     commit: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    from: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    tree: Option<String>,
 }
 
 /// A field that a line may leave out and that is a string where it stands, never `null`.
@@ -141,6 +154,21 @@ pub enum Order {
     Look(OrderName),
     /// Finish the tree of the id.
     Finish(OrderName),
+    /// Make a commit of what changed in a tree.
+    Keep(StepOrder),
+    /// Join the last kept commit of a tree with the base branch.
+    Join(StepOrder),
+    /// Write what the join of the id changes into a file.
+    Show(OrderName),
+}
+
+/// Where a tree is to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderStart {
+    /// At a commit of the base branch.
+    Commit(CommitId),
+    /// At what the `keep` or the `join` of this id left.
+    From(OrderName),
 }
 
 /// What a tree is to be made from.
@@ -150,16 +178,25 @@ pub struct MakeOrder {
     pub id: OrderName,
     /// What the tree is for.
     pub purpose: OrderName,
-    /// The commit the tree starts at.
-    pub commit: CommitId,
+    /// Where the tree starts.
+    pub start: OrderStart,
+}
+
+/// A `keep` or a `join`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepOrder {
+    /// The caller's id, which is the key of the order.
+    pub id: OrderName,
+    /// The id of the tree.
+    pub tree: OrderName,
 }
 
 impl OrderMessage {
     /// Check every value, or give the refusal's answer.
-    pub fn check(self) -> Result<Order, OrderAnswer> {
+    pub fn check(self) -> Result<Order, Box<OrderAnswer>> {
         let kind = OrderKind::parse(&self.order);
         let id = OrderName::new(self.id);
-        let refuse = |refusal| Err(OrderAnswer::refused(kind, id.as_ref(), refusal));
+        let refuse = |refusal| Err(Box::new(OrderAnswer::refused(kind, id.as_ref(), refusal)));
         if self.version != ORDER_PROTOCOL_VERSION {
             return refuse(OrderRefusal::VersionNotSupported);
         }
@@ -169,22 +206,40 @@ impl OrderMessage {
         let Some(id) = id.clone() else {
             return refuse(OrderRefusal::IdNotAllowed);
         };
-        match (kind, self.purpose, self.commit) {
-            (OrderKind::Make, Some(purpose), Some(commit)) => {
+        match (kind, self.purpose, self.commit, self.from, self.tree) {
+            (OrderKind::Make, Some(purpose), commit, from, None)
+                if commit.is_some() != from.is_some() =>
+            {
                 let Some(purpose) = OrderName::new(purpose) else {
                     return refuse(OrderRefusal::PurposeNotAllowed);
                 };
-                let Some(commit) = CommitId::new(commit) else {
-                    return refuse(OrderRefusal::CommitNotAllowed);
+                let start = match (commit, from) {
+                    (Some(commit), _) => CommitId::new(commit)
+                        .map(OrderStart::Commit)
+                        .ok_or(OrderRefusal::CommitNotAllowed),
+                    (None, from) => from
+                        .and_then(OrderName::new)
+                        .map(OrderStart::From)
+                        .ok_or(OrderRefusal::IdNotAllowed),
                 };
-                Ok(Order::Make(MakeOrder {
-                    id,
-                    purpose,
-                    commit,
-                }))
+                start.map_or_else(refuse, |start| {
+                    Ok(Order::Make(MakeOrder { id, purpose, start }))
+                })
             }
-            (OrderKind::Look, None, None) => Ok(Order::Look(id)),
-            (OrderKind::Finish, None, None) => Ok(Order::Finish(id)),
+            (OrderKind::Keep | OrderKind::Join, None, None, None, Some(tree)) => {
+                let Some(tree) = OrderName::new(tree) else {
+                    return refuse(OrderRefusal::IdNotAllowed);
+                };
+                let order = StepOrder { id, tree };
+                Ok(if kind == OrderKind::Keep {
+                    Order::Keep(order)
+                } else {
+                    Order::Join(order)
+                })
+            }
+            (OrderKind::Look, None, None, None, None) => Ok(Order::Look(id)),
+            (OrderKind::Finish, None, None, None, None) => Ok(Order::Finish(id)),
+            (OrderKind::Show, None, None, None, None) => Ok(Order::Show(id)),
             _ => refuse(OrderRefusal::OrderNotReadable),
         }
     }
@@ -206,6 +261,14 @@ pub enum OrderState {
     Removed,
     /// The `make` was refused for good.
     Refused,
+    /// The change of the tree is a commit.
+    Kept,
+    /// The kept commit and the base are one commit.
+    Joined,
+    /// The kept commit and the base change the same place.
+    Conflict,
+    /// The file stands.
+    Shown,
 }
 
 /// Every refusal of the protocol.
@@ -216,15 +279,15 @@ pub enum OrderRefusal {
     OrderNotReadable,
     /// The version is another one.
     VersionNotSupported,
-    /// The order is none of the three.
+    /// The order is none of the protocol.
     OrderUnknown,
-    /// The id is not of its form.
+    /// An id is not of its form.
     IdNotAllowed,
     /// The purpose is not of its form.
     PurposeNotAllowed,
     /// The commit is not a full commit id.
     CommitNotAllowed,
-    /// The id was used for another purpose or commit.
+    /// The id was used for another order, or for the same one with other content.
     IdHasOtherContent,
     /// The id belongs to a tree or an order of somebody else.
     IdTaken,
@@ -258,6 +321,40 @@ pub enum OrderRefusal {
     FileNotRegular,
     /// The tree was retired without an order.
     TreeGone,
+    /// Nothing a tree can start from was left by an order of the id in `from`.
+    StartUnknown,
+    /// No `make` of the id in `tree` was saved.
+    TreeUnknown,
+    /// The tree is finished.
+    TreeFinished,
+    /// The tree holds a symbolic link that Git does not ignore.
+    LinkInTree,
+    /// The tree holds a repository that Git does not ignore.
+    RepositoryInTree,
+    /// Nothing changed in the tree.
+    NothingToKeep,
+    /// More files changed than one `keep` takes.
+    KeepTooManyFiles,
+    /// The changed files are larger together than one `keep` takes.
+    KeepTooLarge,
+    /// The service holds as many commits as the settings allow.
+    TooManyCommits,
+    /// No `keep` of the tree has ended.
+    NothingKept,
+    /// A merge driver is set that the service's settings do not list.
+    MergeDriverNotAllowed,
+    /// Git did not make the commit.
+    CommitNotMade,
+    /// The `join` ended in a conflict, which is no candidate.
+    JoinInConflict,
+    /// The `join` of this id has not ended.
+    JoinNotReady,
+    /// What changed in one file is longer than the settings allow.
+    ShowFileTooLarge,
+    /// The whole file is longer than the settings allow.
+    ShowTooLarge,
+    /// The file could not be written.
+    JoinNotShown,
     /// A Git call took longer than the settings allow.
     TimeLimit,
     /// The service could not read or write its state.
@@ -304,16 +401,53 @@ pub struct OrderAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<OrderState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tree: Option<OrderName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tip: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignored: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     refusal: Option<OrderRefusal>,
 }
 
 impl OrderAnswer {
+    /// An answer with no field that hangs on what it answers.
+    fn plain(ok: bool, order: Option<OrderKind>, id: Option<&OrderName>) -> Self {
+        Self {
+            version: ORDER_PROTOCOL_VERSION,
+            service: OrderService::Worktree,
+            ok,
+            order,
+            id: id.cloned(),
+            state: None,
+            tree: None,
+            kept: None,
+            base: None,
+            commit: None,
+            tip: None,
+            ignored: None,
+            head: None,
+            path: None,
+            length: None,
+            sha256: None,
+            refusal: None,
+        }
+    }
+
     /// The answer that refuses.
     pub fn refused(
         order: Option<OrderKind>,
@@ -321,16 +455,8 @@ impl OrderAnswer {
         refusal: OrderRefusal,
     ) -> Self {
         Self {
-            version: ORDER_PROTOCOL_VERSION,
-            service: OrderService::Worktree,
-            ok: false,
-            order,
-            id: id.cloned(),
-            state: None,
-            commit: None,
-            head: None,
-            path: None,
             refusal: Some(refusal),
+            ..Self::plain(false, order, id)
         }
     }
 
@@ -338,11 +464,6 @@ impl OrderAnswer {
     pub fn of(order: OrderKind, record: &OrderRecord, state: OrderState) -> Self {
         let stands = matches!(state, OrderState::Made | OrderState::Finished);
         Self {
-            version: ORDER_PROTOCOL_VERSION,
-            service: OrderService::Worktree,
-            ok: true,
-            order: Some(order),
-            id: Some(record.id.clone()),
             state: Some(state),
             commit: Some(record.commit.clone()),
             head: record
@@ -353,7 +474,47 @@ impl OrderAnswer {
             refusal: record
                 .refusal
                 .filter(|_| matches!(state, OrderState::Refused)),
+            ..Self::plain(true, Some(order), Some(&record.id))
         }
+    }
+
+    /// The answer that the `keep` or the `join` of `record` is in `state`. A conflict names no
+    /// commit: what holds its marks is no candidate.
+    pub fn of_step(order: OrderKind, record: &StepRecord, state: OrderState) -> Self {
+        let ended = matches!(
+            state,
+            OrderState::Kept | OrderState::Joined | OrderState::Conflict
+        );
+        let result = record.result.as_ref().filter(|_| ended);
+        Self {
+            state: Some(state),
+            tree: Some(record.tree.clone()),
+            kept: record.taken.clone(),
+            base: Some(record.base.clone()),
+            commit: result
+                .filter(|result| !result.conflict)
+                .map(|result| result.commit.clone()),
+            ignored: result.and_then(|result| result.ignored),
+            ..Self::plain(true, Some(order), Some(&record.id))
+        }
+    }
+
+    /// The answer that `shown` holds what the join of `record` changes.
+    pub fn of_shown(record: &StepRecord, shown: &ShownFile) -> Self {
+        Self {
+            state: Some(OrderState::Shown),
+            path: Some(shown.path.clone()),
+            length: Some(shown.length),
+            sha256: Some(shown.sha256.clone()),
+            ..Self::of_step(OrderKind::Show, record, OrderState::Joined)
+        }
+    }
+
+    /// The same with the commit the base branch is at now.
+    #[must_use]
+    pub fn with_tip(mut self, tip: CommitId) -> Self {
+        self.tip = Some(tip);
+        self
     }
 
     /// The state the answer names.
@@ -376,8 +537,12 @@ pub struct OrderRecord {
     pub repository_root: PathBuf,
     /// What the tree is for.
     pub purpose: OrderName,
+    /// The order the tree starts from, when it names one and no commit.
+    pub from: Option<OrderName>,
     /// The commit the tree starts at.
     pub commit: CommitId,
+    /// The parent of every commit kept from the tree.
+    pub parent: CommitId,
     /// When the order was saved; the creation time of its tree's record.
     pub saved_at: i64,
     /// Where the tree stands, once it is made.
@@ -391,19 +556,40 @@ pub struct OrderRecord {
 }
 
 impl OrderRecord {
-    /// The record of `order` before anything was done for it.
-    pub fn new(order: MakeOrder, repository_root: PathBuf, saved_at: i64) -> Self {
+    /// The record of `order` before anything was done for it. The tree starts at `commit`, and
+    /// what is kept from it gets the parent `parent`.
+    pub fn new(
+        order: MakeOrder,
+        commit: CommitId,
+        parent: CommitId,
+        repository_root: PathBuf,
+        saved_at: i64,
+    ) -> Self {
         Self {
             id: order.id,
             repository_root,
             purpose: order.purpose,
-            commit: order.commit,
+            from: match order.start {
+                OrderStart::Commit(_) => None,
+                OrderStart::From(from) => Some(from),
+            },
+            commit,
+            parent,
             saved_at,
             path: None,
             refusal: None,
             finish_saved_at: None,
             head: None,
         }
+    }
+
+    /// Whether the record is of an order with the content of `order`.
+    pub fn is_of(&self, order: &MakeOrder) -> bool {
+        self.purpose == order.purpose
+            && match &order.start {
+                OrderStart::Commit(commit) => self.from.is_none() && self.commit == *commit,
+                OrderStart::From(from) => self.from.as_ref() == Some(from),
+            }
     }
 
     /// The first answer to the `make`, once it was given.
@@ -428,9 +614,179 @@ impl OrderRecord {
     }
 }
 
+/// Which order a [`StepRecord`] is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    /// A `keep`.
+    Keep,
+    /// A `join`.
+    Join,
+}
+
+impl StepKind {
+    /// The spelling in the durable state.
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Join => "join",
+        }
+    }
+
+    /// Read [`Self::stored`] back.
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [Self::Keep, Self::Join]
+            .into_iter()
+            .find(|kind| kind.stored() == value)
+    }
+}
+
+/// The commit a `keep` or a `join` made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepResult {
+    /// The commit.
+    pub commit: CommitId,
+    /// Whether it holds the marks of a conflict.
+    pub conflict: bool,
+    /// The ignored files a `keep` left out.
+    pub ignored: Option<u64>,
+}
+
+/// A file that holds what a join changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownFile {
+    /// Where it stands.
+    pub path: PathBuf,
+    /// Its length in octets.
+    pub length: u64,
+    /// Its SHA-256 in lowercase hexadecimal digits.
+    pub sha256: String,
+}
+
+/// One saved `keep` or `join`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRecord {
+    /// The caller's id.
+    pub id: OrderName,
+    /// The primary checkout the tree belongs to.
+    pub repository_root: PathBuf,
+    /// Which order it is.
+    pub kind: StepKind,
+    /// The id of the tree.
+    pub tree: OrderName,
+    /// What the tree is for.
+    pub purpose: OrderName,
+    /// When the order was saved; the time of its commit.
+    pub saved_at: i64,
+    /// The parent of the commit; for a `join` the commit of the base branch it was saved with.
+    pub base: CommitId,
+    /// The kept commit a `join` takes.
+    pub taken: Option<CommitId>,
+    /// The commit, once it is made.
+    pub result: Option<StepResult>,
+    /// Whether the commit is held, and so the order has its answer.
+    pub ended: bool,
+    /// The file of the first `show` of a `join`.
+    pub shown: Option<ShownFile>,
+}
+
+impl StepRecord {
+    /// The state and the first answer, once the order has ended.
+    pub fn answer(&self, order: OrderKind) -> Option<OrderAnswer> {
+        let result = self.result.as_ref().filter(|_| self.ended)?;
+        let state = match self.kind {
+            StepKind::Keep => OrderState::Kept,
+            StepKind::Join if result.conflict => OrderState::Conflict,
+            StepKind::Join => OrderState::Joined,
+        };
+        Some(OrderAnswer::of_step(order, self, state))
+    }
+
+    /// The order the record is of.
+    pub fn order(&self) -> OrderKind {
+        match self.kind {
+            StepKind::Keep => OrderKind::Keep,
+            StepKind::Join => OrderKind::Join,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_is_answered_as_documented() {
+        let commit = |digit: &str| CommitId::new(digit.repeat(40)).unwrap();
+        let name = |value: &str| OrderName::new(value).unwrap();
+        let mut step = StepRecord {
+            id: name("change-17-joined"),
+            repository_root: PathBuf::from("/r"),
+            kind: StepKind::Join,
+            tree: name("change-17"),
+            purpose: name("refresh"),
+            saved_at: 7,
+            base: commit("a"),
+            taken: Some(commit("b")),
+            result: Some(StepResult {
+                commit: commit("c"),
+                conflict: false,
+                ignored: None,
+            }),
+            ended: false,
+            shown: None,
+        };
+        assert_eq!(step.answer(OrderKind::Join), None, "no ref holds it yet");
+        let text = |answer: &OrderAnswer| serde_json::to_string(answer).unwrap();
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let start = r#"{"version":1,"service":"worktree","ok":true"#;
+        let of = r#""id":"change-17-joined""#;
+        let from = format!(r#""tree":"change-17","kept":"{b}","base":"{a}""#);
+        let open = OrderAnswer::of_step(OrderKind::Look, &step, OrderState::Interrupted);
+        assert_eq!(
+            text(&open),
+            format!(r#"{start},"order":"look",{of},"state":"interrupted",{from}}}"#)
+        );
+
+        step.ended = true;
+        let joined = step.answer(OrderKind::Look).unwrap().with_tip(commit("a"));
+        assert_eq!(
+            text(&joined),
+            format!(
+                r#"{start},"order":"look",{of},"state":"joined",{from},"commit":"{c}","tip":"{a}"}}"#
+            )
+        );
+        let shown = ShownFile {
+            path: PathBuf::from("/shown"),
+            length: 12,
+            sha256: "f".into(),
+        };
+        assert_eq!(
+            text(&OrderAnswer::of_shown(&step, &shown)),
+            format!(
+                r#"{start},"order":"show",{of},"state":"shown",{from},"commit":"{c}","path":"/shown","length":12,"sha256":"f"}}"#
+            )
+        );
+
+        // A commit with marks is named to nobody.
+        step.result.as_mut().unwrap().conflict = true;
+        assert_eq!(
+            text(&step.answer(OrderKind::Join).unwrap()),
+            format!(r#"{start},"order":"join",{of},"state":"conflict",{from}}}"#)
+        );
+        step.kind = StepKind::Keep;
+        step.taken = None;
+        step.result = Some(StepResult {
+            commit: commit("c"),
+            conflict: false,
+            ignored: Some(2),
+        });
+        assert_eq!(
+            text(&step.answer(OrderKind::Keep).unwrap()),
+            format!(
+                r#"{start},"order":"keep",{of},"state":"kept","tree":"change-17","base":"{a}","commit":"{c}","ignored":2}}"#
+            )
+        );
+    }
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -509,6 +865,30 @@ mod tests {
                 "order-not-readable",
             ),
             (
+                r#"{"version":1,"order":"make","id":"a","purpose":"b","from":"c","commit":"0123456789abcdef0123456789abcdef01234567"}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":1,"order":"make","id":"a","purpose":"b","from":"refs/heads/main"}"#,
+                "id-not-allowed",
+            ),
+            (
+                r#"{"version":1,"order":"keep","id":"a"}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":1,"order":"keep","id":"a","tree":"b","purpose":"c"}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":1,"order":"join","id":"a","tree":"../b"}"#,
+                "id-not-allowed",
+            ),
+            (
+                r#"{"version":1,"order":"show","id":"a","tree":"b"}"#,
+                "order-not-readable",
+            ),
+            (
                 r#"{"version":1,"order":"remove","id":"a"}"#,
                 "order-unknown",
             ),
@@ -554,7 +934,8 @@ mod tests {
         let Ok(Order::Make(order)) = make("change-17", "refresh", COMMIT) else {
             panic!("the order is of its form");
         };
-        let mut record = OrderRecord::new(order, PathBuf::from("/r"), 7);
+        let commit = CommitId::new(COMMIT).unwrap();
+        let mut record = OrderRecord::new(order, commit.clone(), commit, PathBuf::from("/r"), 7);
         assert_eq!(record.make_answer(), None);
         record.path = Some(PathBuf::from("/t/change-17"));
         assert_eq!(
