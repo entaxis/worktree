@@ -20,6 +20,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod notes;
 mod serve;
 
 #[derive(Debug, Parser)]

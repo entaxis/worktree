@@ -2,6 +2,7 @@
 //!
 //! This is transport alone. What an order may do is decided in [`OrderDesk`].
 
+use crate::notes::{self, note};
 use crate::{archive_root, emit_success};
 use anyhow::Result;
 use b10x_worktree::work::{Author, WorkSettings};
@@ -51,7 +52,7 @@ const CALLERS: usize = 16;
 /// The most handshakes at once.
 const HANDSHAKES: usize = 16;
 /// The most connections at once, each with a thread: those of callers, those with a handshake, and
-/// those whose thread has not ended yet.
+/// those that are about to end.
 const CONNECTIONS: usize = 64;
 /// The errors of a system or a process that has no free descriptor, `ENFILE` and `EMFILE`.
 const NO_DESCRIPTOR: [i32; 2] = [23, 24];
@@ -345,9 +346,10 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);
     let state = state_home().map_err(anyhow::Error::new)?.join("worktree");
     let _only = only_service(&state).map_err(anyhow::Error::new)?;
-    let desk = Arc::new(desk(&settings, &state)?);
+    let desk = desk(&settings, &state)?;
     let listener = TcpListener::bind(settings.listen)?;
     let listen = listener.local_addr()?;
+    notes::begin()?;
     emit_success(
         json,
         CLI_PROTOCOL_VERSION,
@@ -355,6 +357,18 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
         || format!("listening on {listen}"),
     )?;
     let callers = Arc::new(AtomicUsize::new(0));
+    accept(&listener, move |handshake| {
+        converse(handshake, Arc::clone(&tls), &callers, &desk)
+    })
+}
+
+/// Give each connection of `listener` a thread that does `conversation`, until the listener fails for
+/// good.
+fn accept<C>(listener: &TcpListener, conversation: C) -> Result<()>
+where
+    C: Fn(Handshake) -> std::io::Result<()> + Send + Sync + 'static,
+{
+    let conversation = Arc::new(conversation);
     let connections = Arc::new(AtomicUsize::new(0));
     let handshakes = Arc::new(Handshakes::default());
     let mut waiting = false;
@@ -386,20 +400,19 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         waiting = false;
-        // One connection more is closed here, and no line is written that this loop would wait for.
+        // One connection more is closed here.
         let Some(connection) = Place::take(&connections, CONNECTIONS) else {
             continue;
         };
         let handshake = Handshake::begin(&handshakes, socket);
-        let (tls, desk, callers) = (Arc::clone(&tls), Arc::clone(&desk), Arc::clone(&callers));
-        let conversation = std::thread::Builder::new().spawn(move || {
-            // Until the last line of this thread is written.
+        let conversation = Arc::clone(&conversation);
+        let thread = std::thread::Builder::new().spawn(move || {
             let _connection = connection;
-            if let Err(error) = converse(handshake, tls, &callers, &desk) {
+            if let Err(error) = conversation(handshake) {
                 note(format_args!("connection ended: {error}"));
             }
         });
-        if let Err(error) = conversation {
+        if let Err(error) = thread {
             note(format_args!("connection ended: no thread for it: {error}"));
         }
     }
@@ -452,11 +465,6 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         report,
     )
     .map_err(anyhow::Error::new)
-}
-
-/// Write a line for the operator. Nobody reading it stops no order.
-fn note(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "worktree serve: {line}");
 }
 
 /// Name the reason of a refusal to the operator; the caller gets the refusal's name alone.
@@ -671,6 +679,7 @@ fn answer(line: &[u8], desk: &Desk) -> OrderAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     fn lines(input: &[u8]) -> Vec<String> {
         let mut input = input;
@@ -695,5 +704,49 @@ mod tests {
         assert_eq!(lines(format!("{longest}\n").as_bytes()), [longest.as_str()]);
         assert_eq!(lines(format!("{longest}x\n").as_bytes()), ["too long"]);
         assert_eq!(lines("y".repeat(9000).as_bytes()), ["too long"]);
+    }
+
+    /// Each conversation here holds its place until the test lets it end.
+    #[test]
+    fn sixty_four_connections_are_open_at_once() {
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (begun, conversations) = channel();
+        std::thread::spawn(move || {
+            accept(&listener, move |_handshake| {
+                let (end, ended) = channel::<()>();
+                begun.send(end).map_err(Error::other)?;
+                ended.recv().map_err(Error::other)
+            })
+        });
+        let connect = || {
+            let socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(PATIENCE)).unwrap();
+            socket
+        };
+        let (mut open, mut ends) = (Vec::new(), Vec::new());
+        for _ in 0..CONNECTIONS {
+            open.push(connect());
+            ends.push(conversations.recv_timeout(PATIENCE).unwrap());
+        }
+        for _ in 0..3 {
+            assert_eq!(connect().read(&mut [0; 1]).unwrap(), 0, "one more");
+        }
+        assert!(conversations.try_recv().is_err());
+
+        // The last one was not displaced: its end is seen when its conversation has ended.
+        ends.pop().unwrap().send(()).unwrap();
+        let mut last = open.pop().unwrap();
+        assert_eq!(last.read(&mut [0; 1]).unwrap(), 0);
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let next = connect();
+            if let Ok(end) = conversations.recv_timeout(Duration::from_millis(100)) {
+                drop((next, end));
+                return;
+            }
+            assert!(Instant::now() < until, "its place is not free");
+        }
     }
 }

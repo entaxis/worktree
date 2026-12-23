@@ -61,7 +61,9 @@ client_name = "checkouts.example.internal"
 Every setting is required and an unknown one is refused. Once it listens, the service prints the
 address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
 the reason behind each refusal, with the names of files as they are, line feeds and control octets
-included. One service runs for a registry; a second one is refused as `orders-already-served`.
+included. No order and no connection waits until somebody reads that: 256 lines wait to be written, one more
+is dropped, and the next line that is written comes after `worktree serve: lines dropped: <number>`. One
+service runs for a registry; a second one is refused as `orders-already-served`.
 
 The key has to be a regular file that others may neither read nor write (`mode & 0o006` is 0). Any other
 is refused at the start without being read, with its path: as `key-exposed` with its mode, or as

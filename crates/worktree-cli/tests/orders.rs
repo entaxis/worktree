@@ -76,6 +76,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_handshake_has_ten_seconds", slow_handshake),
     ("handshakes_and_callers_have_their_own_places", places),
     ("connections_have_a_bound_together", connections),
+    ("no_caller_waits_until_the_lines_are_read", unread_lines),
     ("a_git_call_without_a_thread_is_refused", no_thread),
     ("a_file_git_would_wait_at_is_refused", no_regular_files),
     ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
@@ -1884,12 +1885,38 @@ fn places() {
     }
 }
 
-/// A connection counts until its thread has ended, and none ends while its last line for the
-/// operator finds no room.
+/// Connections without a word come and go beside a caller. That 64 are the most at once is a test of
+/// the loop that accepts them: here only 32 last.
 fn connections() {
     const MOST: usize = 64;
     let world = World::new();
-    let (mut errors, mut operator) = UnixStream::pair().unwrap();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+
+    let silent: Vec<TcpStream> = (0..2 * MOST)
+        .map(|_| TcpStream::connect(service.address).unwrap())
+        .collect();
+    if let Ok(threads) = std::fs::read_dir(format!("/proc/{}/task", service.child.id())) {
+        // One more accepts, and one writes the lines for the operator.
+        let threads = threads.count();
+        assert!(threads <= MOST + 2, "{threads} threads");
+    }
+    assert_eq!(caller.state(&look("a")), "made", "who is in goes on");
+
+    drop(silent);
+    let patience = Instant::now() + PATIENCE;
+    while world.call(&service).ask(&look("a")).is_none() {
+        assert!(Instant::now() < patience, "no caller gets in");
+    }
+}
+
+/// Nobody reads what the service writes for its operator, and that holds up nobody. Whoever reads
+/// later finds each line, or the number of those that were dropped.
+fn unread_lines() {
+    const EACH: usize = 200;
+    let world = World::new();
+    let (mut errors, operator) = UnixStream::pair().unwrap();
     errors.set_nonblocking(true).unwrap();
     for size in [4096, 1] {
         while let Ok(written) = errors.write(&vec![b'.'; size]) {
@@ -1900,31 +1927,33 @@ fn connections() {
     let mut command = world.service("");
     command.stderr(OwnedFd::from(errors));
     let service = World::listening(command).unwrap();
+    for _ in 0..EACH {
+        let mut socket = TcpStream::connect(service.address).unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    }
     let mut caller = world.call(&service);
-    assert_eq!(caller.state(&world.make("a")), "made");
-
-    let silent: Vec<TcpStream> = (0..2 * MOST)
-        .map(|_| TcpStream::connect(service.address).unwrap())
-        .collect();
-    // A handshake would keep it open for ten seconds.
-    let mut last = silent.last().unwrap();
-    last.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let left_open = last
-        .read(&mut [0; 1])
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
-    assert!(!left_open, "it was given a place");
-    if let Ok(threads) = std::fs::read_dir(format!("/proc/{}/task", service.child.id())) {
-        let threads = threads.count();
-        assert!(threads <= MOST + 1, "{threads} threads");
+    let refused = refusal("finish", "nobody", "id-unknown");
+    for _ in 0..EACH {
+        assert_eq!(caller.answer(&finish("nobody")), refused);
     }
-    assert_eq!(caller.state(&look("a")), "made", "who is in goes on");
 
-    std::thread::spawn(move || std::io::copy(&mut operator, &mut std::io::sink()));
-    drop(silent);
-    let patience = Instant::now() + PATIENCE;
-    while world.call(&service).ask(&look("a")).is_none() {
-        assert!(Instant::now() < patience, "no caller gets in");
+    operator.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut lines = BufReader::new(operator).lines();
+    let (mut found, mut dropped) = (0, 0);
+    while found + dropped < 2 * EACH {
+        let line = lines.next().unwrap().unwrap();
+        // What filled the socket stands before the first.
+        let line = line.trim_start_matches('.');
+        let line = line.strip_prefix("worktree serve: ").expect(line);
+        match line.strip_prefix("lines dropped: ") {
+            Some(number) => dropped += number.parse::<usize>().unwrap(),
+            None => found += 1,
+        }
     }
+    assert_eq!(found + dropped, 2 * EACH);
+    assert!(dropped > 0, "{found} lines");
 }
 
 /// The first Git call of the service is that of its start.

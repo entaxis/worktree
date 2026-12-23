@@ -27,6 +27,8 @@
   refusal.
 - `worktree serve` has 16 places for callers and 16 for handshakes. The oldest handshake that is not done
   gives way to a new connection. 64 connections are open at once, those that are being closed included.
+- Nothing in `worktree serve` waits until its standard error is read. 256 lines wait to be written, one more
+  is dropped, and the number of those that were stands before the next line.
 - `finish` of `worktree serve` is refused as `archives-set-aside` while three archives of its tree are set
   aside, and as `worktreekeep-too-large` when the `.worktreekeep` files of the tree hold more than 65536 bytes
   together, or the patterns of the nested ones, each with the path of its directory, have more. Git gets the
