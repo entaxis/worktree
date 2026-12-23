@@ -131,6 +131,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_tree_in_use_is_not_kept", work::lease),
     ("a_refused_keep_leaves_no_object", work::refused_objects),
     ("keep_join_and_show_look_at_the_filters", work::filters),
+    ("no_commit_is_signed", work::signatures),
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
@@ -207,6 +208,11 @@ fn assert_no_hooks(args: &[OsString]) {
 
 fn stand_in(args: &[OsString]) -> ExitCode {
     assert_no_hooks(args);
+    assert!(
+        ["commit-tree", "--no-gpg-sign"].map(|word| args.iter().any(|arg| arg == word))
+            != [true, false],
+        "no commit of the service is signed: {args:?}"
+    );
     let adds = args.iter().any(|arg| arg == "add");
     // The checkout alone may have to get content a partial clone left out.
     let transports = std::env::var_os("GIT_ALLOW_PROTOCOL");

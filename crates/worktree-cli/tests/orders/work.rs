@@ -593,6 +593,27 @@ pub(crate) fn filters() {
     assert_eq!(states, ["kept", "joined", "shown"]);
 }
 
+/// The repository asks for a signature on every commit.
+pub(crate) fn signatures() {
+    let world = World::new();
+    let signer = world.base().join("signer");
+    world.program(&signer);
+    world.set("commit.gpgsign", "true");
+    world.set("gpg.program", signer.to_str().unwrap());
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [("source", "changed\n")];
+    changed_tree(&world, &mut caller, "t", &world.commit, &files);
+    for (order, state) in [(keep("k", "t"), "kept"), (join("j", "t"), "joined")] {
+        let answer = caller.answer(&order);
+        assert_eq!(field(&answer, "state"), state, "{answer}");
+        let commit = field(&answer, "commit");
+        let commit = git(&world.repository, &["cat-file", "commit", &commit]);
+        assert!(!commit.contains("gpgsig"), "{commit}");
+    }
+    assert_eq!(world.started(), "");
+}
+
 pub(crate) fn merge_settings() {
     let world = World::new();
     let merges = |key: &str, value: &str| world.set(key, value);

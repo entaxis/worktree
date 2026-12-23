@@ -103,7 +103,8 @@ fn commit_tree(commit: &NewCommit<'_>, tree: &CommitId) -> Result<CommitId, Refu
     let mut command = git_in(commit.repository);
     command
         .args(["-c", "i18n.commitEncoding=UTF-8", "commit-tree"])
-        .args([tree.as_str(), "-p", commit.parent.as_str()]);
+        .args(["--no-gpg-sign", tree.as_str()])
+        .args(["-p", commit.parent.as_str()]);
     for (name, value) in [
         ("GIT_AUTHOR_NAME", commit.author.name()),
         ("GIT_AUTHOR_EMAIL", commit.author.email()),
