@@ -1699,10 +1699,13 @@ fn deep_tree() {
     let bottom = top.join(vec!["d"; 999].join("/"));
     std::fs::create_dir_all(&bottom).unwrap();
     std::fs::write(bottom.join("deep"), "at the bottom\n").unwrap();
+    // Whoever looks into the last directory refuses the tree for this one.
+    std::fs::create_dir(bottom.join(".gitignore")).unwrap();
 
     service.limit_descriptors(512);
     let refused = refusal("finish", "a", "tree-too-deep");
     assert_eq!(caller.answer(&finish("a")), refused);
+    std::fs::remove_dir(bottom.join(".gitignore")).unwrap();
     assert_eq!(caller.state(&look("a")), "made");
     service.limit_descriptors(2048);
     assert_eq!(caller.state(&finish("a")), "finished");

@@ -282,7 +282,8 @@ fn observe(worktree: &Path, relative: &[u8]) -> Result<Record, Refusal> {
 fn list_root(worktree: &Path, root: &[u8]) -> Result<Vec<Record>, Refusal> {
     let mut listing = vec![observe(worktree, root)?];
     if listing[0].kind == Kind::Directory {
-        beneath::walk(worktree, Path::new(OsStr::from_bytes(root)), |path, _| {
+        let start = Path::new(OsStr::from_bytes(root));
+        beneath::walk(worktree, start, beneath::Reach::ANYWHERE, |path, _| {
             let record = observe(worktree, path.as_os_str().as_bytes())?;
             let directory = record.kind == Kind::Directory;
             listing.push(record);

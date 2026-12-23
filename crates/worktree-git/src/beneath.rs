@@ -122,32 +122,46 @@ pub(crate) fn unreadable(path: &Path, error: &Error) -> Refusal {
     )
 }
 
-/// How far the directories of a tree reach.
-#[derive(Default)]
-pub(crate) struct Extent {
-    /// The levels of directories below the root.
-    levels: u64,
-    /// The length of the longest path of a directory.
-    longest: usize,
+/// How far a walk may go.
+#[derive(Clone, Copy)]
+pub(crate) struct Reach {
+    /// The levels of directories below the root, and the descriptors a Git command needs beside.
+    descriptors: u64,
+    /// The length the path of a directory stays below.
+    path: usize,
 }
 
-impl Extent {
-    /// Refuse directories deeper than Git looks: it holds one descriptor per level and gives each
-    /// directory by its path, and it leaves out one it cannot open and still succeeds.
-    pub(crate) fn require_within_git(&self, root: &Path) -> Result<(), Refusal> {
-        let open = self.levels.saturating_add(GIT_DESCRIPTORS);
-        if most_descriptors().is_some_and(|most| open > most) || self.longest >= GIT_PATH_LIMIT {
-            return Err(Refusal::new(
-                TREE_TOO_DEEP,
-                format!(
-                    "{}: its directories go {} levels deep, and Git cannot look into the last of \
-                     them with the descriptors and the length of a path it has here",
-                    root.display(),
-                    self.levels
-                ),
-            ));
+impl Reach {
+    /// Wherever directories lead.
+    pub(crate) const ANYWHERE: Self = Self {
+        descriptors: u64::MAX,
+        path: usize::MAX,
+    };
+
+    /// As far as Git looks, which holds one descriptor for each level of directories and gives
+    /// each directory by its path.
+    pub(crate) fn of_git() -> Self {
+        Self {
+            descriptors: most_descriptors().unwrap_or(u64::MAX),
+            path: GIT_PATH_LIMIT,
         }
-        Ok(())
+    }
+
+    /// Refuse the directory at `path`, which lies `level` levels below the root.
+    fn require(self, path: &Path, level: u64) -> Result<(), Refusal> {
+        if level.saturating_add(GIT_DESCRIPTORS) <= self.descriptors
+            && path.as_os_str().len() < self.path
+        {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            TREE_TOO_DEEP,
+            format!(
+                "{} lies {level} levels deep, and Git cannot look into it with the descriptors and \
+                 the length of a path it has here",
+                path.display()
+            ),
+        ))
     }
 }
 
@@ -165,18 +179,17 @@ fn most_descriptors() -> Option<u64> {
 /// Visit every entry below `start`, a directory below `root`; an empty path is `root` itself.
 ///
 /// `visit` gets the path of an entry relative to `root`, and says of a directory whether to go
-/// into it. However deep directories lie, one is open at a time.
+/// into it. However deep directories lie, one is open at a time, and none beyond `reach` is.
 pub(crate) fn walk(
     root: &Path,
     start: &Path,
+    reach: Reach,
     mut visit: impl FnMut(&Path, &DirEntry) -> Result<bool, Refusal>,
-) -> Result<Extent, Refusal> {
-    let mut extent = Extent::default();
+) -> Result<(), Refusal> {
     let mut pending = vec![(start.to_path_buf(), start.components().count() as u64)];
     while let Some((relative, level)) = pending.pop() {
         let path = root.join(&relative);
-        extent.levels = extent.levels.max(level);
-        extent.longest = extent.longest.max(path.as_os_str().len());
+        reach.require(&path, level)?;
         let failed = |error: Error| unreadable(&path, &error);
         let directory = Beneath::directory(root, &relative).map_err(failed)?;
         for entry in std::fs::read_dir(directory.address()).map_err(failed)? {
@@ -187,7 +200,7 @@ pub(crate) fn walk(
             }
         }
     }
-    Ok(extent)
+    Ok(())
 }
 
 /// What a tree may still hold while it is walked.
@@ -251,7 +264,7 @@ impl<'a> Room<'a> {
 /// opened, and no directory once the entries before it have taken the room.
 pub(crate) fn require_finishable(root: &Path, largest: &TreeBounds) -> Result<(), Refusal> {
     let mut left = Room::new(root, largest);
-    let extent = walk(root, Path::new(""), |path, entry| {
+    walk(root, Path::new(""), Reach::of_git(), |path, entry| {
         left.entry(path)?;
         let failed = |error: Error| unreadable(&root.join(path), &error);
         let kind = entry.file_type().map_err(failed)?;
@@ -271,8 +284,7 @@ pub(crate) fn require_finishable(root: &Path, largest: &TreeBounds) -> Result<()
         }
         left.file(entry.metadata().map_err(failed)?.len())?;
         Ok(false)
-    })?;
-    extent.require_within_git(root)
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -326,20 +338,40 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_follows_no_link_and_counts_the_levels() {
+    fn a_walk_follows_no_link_and_stays_within_its_reach() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("a/b/c")).unwrap();
         std::fs::write(root.path().join("a/file"), "12345").unwrap();
         symlink("..", root.path().join("a/b/up")).unwrap();
-        let mut seen = Vec::new();
-        let extent = walk(root.path(), Path::new(""), |path, entry| {
-            seen.push(path.to_str().unwrap().to_owned());
-            Ok(entry.file_type().unwrap().is_dir())
-        })
-        .unwrap();
-        seen.sort();
-        assert_eq!(seen, ["a", "a/b", "a/b/c", "a/b/up", "a/file"]);
-        assert_eq!(extent.levels, 3);
+        let walked = |reach| {
+            let mut seen = Vec::new();
+            let walked = walk(root.path(), Path::new(""), reach, |path, entry| {
+                seen.push(path.to_str().unwrap().to_owned());
+                Ok(entry.file_type().unwrap().is_dir())
+            });
+            seen.sort();
+            (seen, walked.err().map(|refusal| refusal.code))
+        };
+        let whole = ["a", "a/b", "a/b/c", "a/b/up", "a/file"];
+        let deep = Some(TREE_TOO_DEEP.to_owned());
+        let levels = |levels: u64| Reach {
+            descriptors: levels + GIT_DESCRIPTORS,
+            ..Reach::ANYWHERE
+        };
+        let path = |path: usize| Reach {
+            path,
+            ..Reach::ANYWHERE
+        };
+        let longest = root.path().join("a/b/c").as_os_str().len();
+        for reach in [Reach::ANYWHERE, levels(3), path(longest + 1)] {
+            assert_eq!(walked(reach), (whole.map(str::to_owned).to_vec(), None));
+        }
+        // The directory beyond the reach is seen in the one above it and not opened.
+        for reach in [levels(2), path(longest)] {
+            assert_eq!(walked(reach).1, deep);
+        }
+        assert_eq!(walked(levels(1)).0, ["a", "a/b", "a/file"]);
+        assert_eq!(walked(path(longest - 2)).0, ["a", "a/b", "a/file"]);
 
         let length = 5 + "..".len() as u64;
         let paths = "a".len() + "a/b".len() + "a/b/c".len() + "a/b/up".len() + "a/file".len();

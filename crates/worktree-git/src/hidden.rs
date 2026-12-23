@@ -1,6 +1,6 @@
 //! State that `git status` does not report but that removing the tree would destroy.
 
-use crate::beneath;
+use crate::beneath::{self, Reach};
 use crate::tree::ManagedTree;
 use b10x_worktree_domain::Refusal;
 use std::path::{Path, PathBuf};
@@ -103,7 +103,7 @@ fn require_no_per_worktree_refs(tree: &ManagedTree) -> Result<(), Refusal> {
 /// images byte for byte; it is not descended into. Neither does Git list anything in a directory
 /// deeper than it can look, so a tree with one is refused as well.
 fn require_no_nested_dot_git(root: &Path, covered: &[PathBuf]) -> Result<(), Refusal> {
-    let extent = beneath::walk(root, Path::new(""), |path, entry| {
+    beneath::walk(root, Path::new(""), Reach::of_git(), |path, entry| {
         if covered.iter().any(|root| root == path) || path == Path::new(".git") {
             return Ok(false);
         }
@@ -118,6 +118,5 @@ fn require_no_nested_dot_git(root: &Path, covered: &[PathBuf]) -> Result<(), Ref
             .file_type()
             .map(|kind| kind.is_dir())
             .map_err(|error| beneath::unreadable(&root.join(path), &error))
-    })?;
-    extent.require_within_git(root)
+    })
 }

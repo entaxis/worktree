@@ -254,7 +254,7 @@ It is `worktree finish --archive` with two differences:
     in memory. It looks into no further directory after that.
   - `tree-too-deep`: Git holds one file descriptor for each level of directories and leaves out, without
     an error, what it cannot open. The levels and 64 more have to fit into the limit of the process
-    (`ulimit -n`), and the path of each directory into 4095 octets.
+    (`ulimit -n`), and the path of each directory into 4095 octets. A directory beyond that is not opened.
   - `file-not-regular`: the `.git` of the tree, or a `.gitignore`, `.gitattributes`, `.gitmodules` or
     `.worktreekeep` anywhere in it, is no regular file.
 

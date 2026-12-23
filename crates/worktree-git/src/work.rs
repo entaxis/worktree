@@ -5,7 +5,7 @@
 //! entry and past no link, and Git makes the commit from that copy with an index of its own. The
 //! attributes that decide how a join is made and shown are those of the base's commit.
 
-use crate::beneath::{Beneath, Room, open_file, unreadable, walk};
+use crate::beneath::{Beneath, Reach, Room, open_file, unreadable, walk};
 use crate::creation::{Orders, settings};
 use crate::digest::{hash_reader, hex};
 use crate::process::{self, Input, fed};
@@ -173,7 +173,7 @@ fn copy_files(
     let mut copied = BTreeSet::new();
     let mut left_out = 0;
     let mut left = Room::new(root, largest);
-    let extent = walk(root, Path::new(""), |path, entry| {
+    walk(root, Path::new(""), Reach::of_git(), |path, entry| {
         left.entry(path)?;
         let refuse = |code, what: &str| {
             Err(Refusal::new(
@@ -214,7 +214,6 @@ fn copy_files(
         copied.insert(path.to_path_buf());
         Ok(false)
     })?;
-    extent.require_within_git(root)?;
     Ok((copied, left_out))
 }
 
