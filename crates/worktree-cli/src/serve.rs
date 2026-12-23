@@ -22,8 +22,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{
-    DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, ServerConnection,
-    SignatureScheme, StreamOwned,
+    CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+    ServerConnection, SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use webpki::EndEntityCert;
 
 /// The version of the settings file.
 const SETTINGS_VERSION: u32 = 1;
@@ -193,8 +194,8 @@ fn provider() -> CryptoProvider {
     ring::default_provider()
 }
 
-/// Accepts a certificate the authorities signed for client authentication that carries the name
-/// of the right, and no connection without one.
+/// Accepts a certificate the authorities signed for client authentication that carries exactly the
+/// name of the right, and no connection without one.
 #[derive(Debug)]
 struct RightVerifier {
     authorities: Arc<dyn ClientCertVerifier>,
@@ -242,7 +243,18 @@ impl ClientCertVerifier for RightVerifier {
             .authorities
             .verify_client_cert(end_entity, intermediates, now)?;
         verify_server_name(&ParsedCertificate::try_from(end_entity)?, &self.name)?;
-        Ok(verified)
+        // That takes a wildcard for the name too, which would be one certificate for many rights.
+        let certificate =
+            EndEntityCert::try_from(end_entity).map_err(|_| CertificateError::BadEncoding)?;
+        let right = self.name.to_str();
+        if certificate
+            .valid_dns_names()
+            .any(|name| name.eq_ignore_ascii_case(&right))
+        {
+            Ok(verified)
+        } else {
+            Err(CertificateError::NotValidForName.into())
+        }
     }
 
     fn verify_tls12_signature(

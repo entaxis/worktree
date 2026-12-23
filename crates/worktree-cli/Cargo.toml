@@ -21,6 +21,7 @@ b10x-worktree-git.workspace = true
 b10x-worktree-state.workspace = true
 clap.workspace = true
 rustls.workspace = true
+rustls-webpki.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

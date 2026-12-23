@@ -15,7 +15,7 @@
   default, and `b10x-worktree` has `OrderDesk` and `OrderPort` for an embedder with a transport of its
   own.
 - The one Git command that may start a hook is the `git worktree add` of `create`.
-- New dependency `rustls` with `ring`.
+- New dependencies `rustls` with `ring`, and `rustls-webpki`, which `rustls` brings along.
 - Git runs with the settings of the repository the record names. Before the first Git command in a
   managed tree, `worktree` compares the tree's `.git` with the file `git worktree add` made, and
   gives every Git command there the administrative directory it found. A tree whose `.git` leads

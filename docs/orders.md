@@ -31,7 +31,7 @@ client_name = "checkouts.example.internal"
 | `filters` | The names of the content filters that may be set for the repository, `[]` for none. See [What runs on the machine](#what-runs-on-the-machine). |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
-| `client_name` | The DNS name the client's certificate has to carry. |
+| `client_name` | The DNS name the client's certificate has to carry, letter for letter; upper and lower case are the same. |
 
 Every setting is required and an unknown one is refused. Once it listens, the service prints the
 address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
@@ -52,7 +52,8 @@ fails and no octet of an order is read or answered. Sessions are not resumed, so
 shows the certificate again.
 
 One certificate name is one right, and one right is one caller: every holder of such a certificate sees
-and finishes the trees of every id.
+and finishes the trees of every id. A wildcard stands for no name, so rights whose certificates one
+authority signs stay apart.
 
 - A handshake has 10 seconds.
 - A caller has 10 minutes to send a whole order, counted only while the service waits for one, and 10

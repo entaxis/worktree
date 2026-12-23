@@ -30,7 +30,7 @@ const COUNT: &str = "WORKTREE_TEST_GIT_COUNT";
 /// Where the stand-in waits for the test.
 const GATE: &str = "WORKTREE_TEST_GATE";
 
-const RIGHT: &str = "checkouts.test";
+const RIGHT: &str = "checkouts.orders.test";
 const PATIENCE: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
@@ -1098,7 +1098,16 @@ fn certificates() {
             "another right",
             Some(identity(
                 &world.callers,
-                "releases.test",
+                "releases.orders.test",
+                client.clone(),
+                false,
+            )),
+        ),
+        (
+            "a wildcard over this right and others",
+            Some(identity(
+                &world.callers,
+                "*.orders.test",
                 client.clone(),
                 false,
             )),
