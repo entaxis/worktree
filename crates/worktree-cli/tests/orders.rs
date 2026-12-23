@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 15] = [
+    let tests: [(&str, fn()); 19] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -61,6 +61,10 @@ fn main() -> ExitCode {
         ("the_service_listens_on_loopback_alone", addresses),
         ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
         ("one_service_serves_a_registry", one_service),
+        ("no_hook_starts", no_hooks),
+        ("a_filter_in_the_tree_is_refused", filters),
+        ("only_so_many_trees_stand_at_once", trees_at_once),
+        ("the_settings_are_checked_at_the_start", settings),
     ];
     let only = args.next();
     let mut ran = 0;
@@ -79,6 +83,10 @@ fn main() -> ExitCode {
 // ---- the stand-in for git ----
 
 fn stand_in(args: &[OsString]) -> ExitCode {
+    assert!(
+        args.iter().any(|arg| arg == "core.hooksPath=/dev/null"),
+        "every Git call of the service starts no hook: {args:?}"
+    );
     let step = std::env::var(STEP).unwrap_or_default();
     let adds = args.iter().any(|arg| arg == "add");
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
@@ -99,6 +107,9 @@ fn stand_in(args: &[OsString]) -> ExitCode {
                 let _ = real(args);
             }
             kill_the_service();
+        }
+        "git-2.54" if args.iter().any(|arg| arg == "version") => {
+            println!("git version 2.54.0");
         }
         "half" if adds => {
             leave_half_made(args, when);
@@ -136,20 +147,21 @@ fn kill_the_service() {
     assert!(killed.success());
 }
 
-/// What a killed `git -C <repository> worktree add --detach <path> <commit>` can leave.
+/// What a killed `git <settings> -C <repository> worktree add --detach <path> <commit>` can leave.
 fn leave_half_made(args: &[OsString], state: &str) {
-    let (repository, path, commit) = (Path::new(&args[1]), Path::new(&args[5]), &args[6]);
+    let verb = args.iter().position(|arg| arg == "add").unwrap();
+    let (repository, path) = (Path::new(&args[verb - 2]), Path::new(&args[verb + 2]));
     let admin = repository
         .join(".git/worktrees")
         .join(path.file_name().unwrap());
     let git = std::env::var_os(REAL_GIT).unwrap();
     let add = |content: bool| {
         let mut command = Command::new(&git);
-        command.arg("-C").arg(repository).args(["worktree", "add"]);
+        command.args(&args[..=verb]);
         if !content {
             command.arg("--no-checkout");
         }
-        let status = command.arg("--detach").arg(path).arg(commit).status();
+        let status = command.args(&args[verb + 1..]).status();
         assert!(status.unwrap().success());
         std::fs::write(admin.join("locked"), "initializing").unwrap();
     };
@@ -263,6 +275,11 @@ fn git(path: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim_end().into()
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(path, mode).unwrap();
+}
+
 fn real_git() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|directory| directory.join("git"))
@@ -301,6 +318,7 @@ impl World {
         );
         std::fs::write(base.join("server.pem"), server.certificate.pem()).unwrap();
         std::fs::write(base.join("server.key"), server.key.serialize_pem()).unwrap();
+        set_mode(&base.join("server.key"), 0o600);
         std::fs::write(base.join("callers.pem"), callers.certificate.pem()).unwrap();
         let world = Self {
             commit: git(&repository, &["rev-parse", "HEAD"]),
@@ -310,7 +328,7 @@ impl World {
             servers,
             caller,
         };
-        world.write_settings("127.0.0.1:0");
+        world.write_settings("127.0.0.1:0", 1000);
         let profile = world.base().join("profile.toml");
         std::fs::write(
             &profile,
@@ -332,14 +350,15 @@ impl World {
         std::fs::canonicalize(self.root.path()).unwrap()
     }
 
-    fn write_settings(&self, listen: &str) {
+    fn write_settings(&self, listen: &str, trees: usize) {
         let base = self.base();
         let at = |name: &str| base.join(name).display().to_string();
         std::fs::write(
             base.join("serve.toml"),
             format!(
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
-                 base = 'refs/remotes/origin/main'\ncertificate = '{}'\nkey = '{}'\n\
+                 base = 'refs/remotes/origin/main'\ntrees = {trees}\n\
+                 certificate = '{}'\nkey = '{}'\n\
                  client_ca = '{}'\nclient_name = '{RIGHT}'\n",
                 self.repository.display(),
                 at("server.pem"),
@@ -377,8 +396,8 @@ impl World {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    /// Start the service with Git doing `step`; `None` when it ended before it listened.
-    fn start(&self, step: &str, gate: Option<SocketAddr>) -> Option<Service> {
+    /// The service with Git doing `step`.
+    fn service(&self, step: &str) -> Command {
         let count = self.root.path().join("count");
         let _ = std::fs::remove_file(&count);
         let path = std::env::var_os("PATH").unwrap();
@@ -390,8 +409,23 @@ impl World {
             .env("PATH", std::env::join_paths(directories).unwrap())
             .env(REAL_GIT, real_git())
             .env(STEP, step)
-            .env(COUNT, count)
-            .stdout(Stdio::piped());
+            .env(COUNT, count);
+        command
+    }
+
+    /// The code and the message the service is refused with at its start.
+    fn not_started(&self, step: &str) -> (String, String) {
+        let output = self.service(step).arg("--json").output().unwrap();
+        assert!(!output.status.success());
+        let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let text = |field: &str| refused[field].as_str().unwrap().to_owned();
+        (text("code"), text("message"))
+    }
+
+    /// Start the service with Git doing `step`; `None` when it ended before it listened.
+    fn start(&self, step: &str, gate: Option<SocketAddr>) -> Option<Service> {
+        let mut command = self.service(step);
+        command.stdout(Stdio::piped());
         if let Some(gate) = gate {
             command.env(GATE, gate.to_string());
         }
@@ -430,6 +464,10 @@ impl World {
             .collect()
     }
 
+    fn has_no_record(&self, id: &str) {
+        assert_eq!(self.records(id), [] as [Value; 0]);
+    }
+
     fn tree(&self, id: &str) -> PathBuf {
         let records = self.records(id);
         PathBuf::from(records[0]["path"].as_str().unwrap())
@@ -445,7 +483,7 @@ impl World {
         assert_eq!(
             answer,
             format!(
-                r#"{{"version":1,"ok":true,"order":"make","id":"{id}","state":"made","commit":"{}","path":"{}"}}"#,
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"make","id":"{id}","state":"made","commit":"{}","path":"{}"}}"#,
                 self.commit,
                 path.display()
             )
@@ -475,6 +513,36 @@ impl World {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|name| name == id || name.starts_with(&format!("{id}.")))
             .collect()
+    }
+
+    /// Commit a program at `path` that records its start, and publish the commit.
+    fn commit_program(&mut self, path: &str) {
+        self.program(&self.repository.join(path));
+        git(&self.repository, &["add", "."]);
+        git(&self.repository, &["commit", "-m", path]);
+        git(&self.repository, &["push", "--quiet", "origin", "main"]);
+        self.commit = git(&self.repository, &["rev-parse", "HEAD"]);
+    }
+
+    /// An executable that records its own start and passes its input on.
+    fn program(&self, path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let started = self.base().join("started");
+        let source = format!("#!/bin/sh\necho \"$0\" >> '{}'\ncat\n", started.display());
+        std::fs::write(path, source).unwrap();
+        set_mode(path, 0o755);
+    }
+
+    /// Which programs started since the last call.
+    fn started(&self) -> String {
+        let path = self.base().join("started");
+        let started = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        started
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        git(&self.repository, &["config", key, value]);
     }
 
     fn registry(&self) -> rusqlite::Connection {
@@ -517,7 +585,9 @@ fn finish(id: &str) -> String {
 }
 
 fn refusal(order: &str, id: &str, refusal: &str) -> String {
-    format!(r#"{{"version":1,"ok":false,"order":"{order}","id":"{id}","refusal":"{refusal}"}}"#)
+    format!(
+        r#"{{"version":1,"service":"worktree","ok":false,"order":"{order}","id":"{id}","refusal":"{refusal}"}}"#
+    )
 }
 
 #[expect(deprecated, reason = "the service uses the same provider")]
@@ -622,7 +692,7 @@ fn whole_way() {
     assert_eq!(
         finished,
         format!(
-            r#"{{"version":1,"ok":true,"order":"finish","id":"change-17","state":"finished","commit":"{0}","head":"{0}","path":"{1}"}}"#,
+            r#"{{"version":1,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"{0}","head":"{0}","path":"{1}"}}"#,
             world.commit,
             world.tree("change-17").display()
         )
@@ -681,6 +751,10 @@ fn no_orders() {
             r#"{"version":1,"order":"look","id":"a","path":"/"}"#,
             "order-not-readable",
         ),
+        (
+            r#"{"version":1,"service":"worktree","order":"look","id":"a"}"#,
+            "order-not-readable",
+        ),
         (r#"{"version":2,"do":"look"}"#, "version-not-supported"),
         (
             r#"{"version":1,"order":"remove","id":"a"}"#,
@@ -719,13 +793,18 @@ fn commits() {
     ] {
         let refused = refusal("make", id, name);
         assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
-        assert_eq!(caller.state(&look(id)), "refused");
+        assert_eq!(
+            caller.answer(&look(id)),
+            format!(
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"{id}","state":"refused","commit":"{commit}","refusal":"{name}"}}"#
+            )
+        );
         assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
         assert_eq!(
             caller.answer(&finish(id)),
             refusal("finish", id, "tree-not-ready")
         );
-        assert!(world.records(id).is_empty());
+        world.has_no_record(id);
     }
     git(
         &world.repository,
@@ -1021,7 +1100,7 @@ fn certificates() {
     );
     let mut caller = world.call(&service);
     assert_eq!(caller.state(&look("a")), "id-unknown", "nothing was saved");
-    assert!(world.records("a").is_empty());
+    world.has_no_record("a");
     assert_eq!(caller.state(&world.make("a")), "made");
 }
 
@@ -1034,7 +1113,7 @@ fn addresses() {
         "192.0.2.1:7421",
         "[::ffff:127.0.0.1]:0",
     ] {
-        world.write_settings(listen);
+        world.write_settings(listen, 1);
         let output = world.run(&["serve", "--settings", settings.to_str().unwrap()]);
         assert!(!output.status.success(), "{listen}");
         let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
@@ -1063,7 +1142,7 @@ fn finish_guarantees() {
     std::fs::write(&index_lock, "").unwrap();
     assert_eq!(caller.state(&finish("a")), "tree-locked");
     std::fs::remove_file(&index_lock).unwrap();
-    assert!(world.archives("a").is_empty());
+    assert_eq!(world.archives("a"), [] as [String; 0]);
 
     std::fs::write(tree.join("source"), "committed\n").unwrap();
     git(&tree, &["commit", "-am", "local only"]);
@@ -1087,9 +1166,9 @@ fn finish_guarantees() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(archive.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["unique_commits"].as_array().map(Vec::len), Some(1));
-    let patch = std::fs::read_to_string(archive.join("dirty.patch")).unwrap();
+    let changes = std::fs::read_to_string(archive.join("dirty.patch")).unwrap();
     for file in ["second", "untracked", "ignored"] {
-        assert!(patch.contains(&format!("b/{file}")), "{patch}");
+        assert!(changes.contains(&format!("b/{file}")), "{changes}");
     }
 }
 
@@ -1101,4 +1180,176 @@ fn one_service() {
     assert!(!output.status.success());
     let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(refused["code"], "orders-already-served");
+}
+
+/// A commit is somebody else's work: no file of it runs on the host.
+fn no_hooks() {
+    let mut world = World::new();
+    for hook in ["post-checkout", "post-index-change", "monitor", "named"] {
+        world.commit_program(&format!(".husky/{hook}"));
+    }
+    world.set("core.hooksPath", ".husky");
+    world.set("core.fsmonitor", ".husky/monitor");
+    world.set("hook.own.command", ".husky/named");
+    world.set("hook.own.event", "post-checkout");
+    let control = world.base().join("control");
+    let control = ["worktree", "add", "--detach", control.to_str().unwrap()];
+    git(
+        &world.repository,
+        &[&control[..], &[&world.commit]].concat(),
+    );
+    git(&world.base().join("control"), &["status"]);
+    let started = world.started();
+    let mut programs = vec!["post-checkout", "post-index-change", "monitor"];
+    // Git takes hooks from its configuration since 2.54.
+    let version = git(&world.repository, &["version"]);
+    let minor = version.split([' ', '.']).nth(3).unwrap();
+    if minor.parse::<u32>().unwrap() >= 54 {
+        programs.push("named");
+    }
+    for program in programs {
+        assert!(started.contains(program), "Git itself starts it: {started}");
+    }
+
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("whole")), "made");
+    assert_eq!(world.started(), "");
+    drop(caller);
+    drop(service);
+    let service = world.start("half:no-content", None).unwrap();
+    assert_eq!(world.call(&service).ask(&world.make("half")), None);
+    service.ended();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.settled("half"), "interrupted");
+    assert_eq!(caller.state(&world.make("half")), "made");
+    assert_eq!(world.started(), "");
+    for id in ["whole", "half"] {
+        let source = world.tree(id).join("source");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "original\n");
+        std::fs::write(source, "changed\n").unwrap();
+        assert_eq!(caller.state(&finish(id)), "finished");
+    }
+    assert_eq!(world.started(), "");
+}
+
+fn filters() {
+    let mut world = World::new();
+    std::fs::write(
+        world.repository.join(".gitattributes"),
+        "*.own filter=own\n",
+    )
+    .unwrap();
+    // Git checks files out in their order, the filter before the file it is for.
+    std::fs::write(world.repository.join("with.own"), "stored\n").unwrap();
+    world.commit_program("tools/filter");
+    world.set("filter.own.smudge", "tools/filter");
+    let control = world.base().join("control");
+    let control = ["worktree", "add", "--detach", control.to_str().unwrap()];
+    git(
+        &world.repository,
+        &[&control[..], &[&world.commit]].concat(),
+    );
+    assert_eq!(world.started(), "tools/filter\n", "Git itself starts it");
+
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    for command in [
+        "tools/filter",
+        "sh ./tools/filter",
+        "sh -c 'cd tools; sh filter'",
+    ] {
+        world.set("filter.own.smudge", command);
+        let refused = refusal("make", "a", "filter-in-tree");
+        assert_eq!(caller.answer(&world.make("a")), refused, "{command}");
+        assert_eq!(caller.state(&look("a")), "interrupted");
+        world.has_no_record("a");
+    }
+    assert_eq!(world.started(), "");
+
+    let outside = world.base().join("filter");
+    world.program(&outside);
+    world.set("filter.own.smudge", outside.to_str().unwrap());
+    let made = caller.answer(&world.make("a"));
+    assert_eq!(world.started().trim_end(), outside.to_str().unwrap());
+    world.assert_one_tree("a", &made);
+
+    world.set("filter.own.clean", "tools/filter");
+    let filtered = world.tree("a").join("with.own");
+    std::fs::write(filtered, "changed\n").unwrap();
+    let refused = refusal("finish", "a", "filter-in-tree");
+    assert_eq!(caller.answer(&finish("a")), refused);
+    assert_eq!(caller.state(&look("a")), "made");
+    assert_eq!(world.started(), "");
+    world.set("filter.own.clean", outside.to_str().unwrap());
+    assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+fn trees_at_once() {
+    let world = World::new();
+    world.write_settings("127.0.0.1:0", 2);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let made = caller.answer(&world.make("a"));
+    assert_eq!(caller.state(&world.make("b")), "made");
+    let refused = refusal("make", "c", "too-many-trees");
+    assert_eq!(caller.answer(&world.make("c")), refused);
+    assert_eq!(caller.state(&look("c")), "interrupted");
+    world.has_no_record("c");
+    assert_eq!(caller.answer(&world.make("a")), made);
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert_eq!(caller.answer(&world.make("c")), refused, "it still stands");
+    let repository = world.repository.to_str().unwrap();
+    world.ok(&["gc", "--repo", repository, "--apply", "--id", "a"]);
+    let made = caller.answer(&world.make("c"));
+    world.assert_one_tree("c", &made);
+    drop(caller);
+    drop(service);
+
+    // A tree that is being made has its place too, and an interrupted one keeps it.
+    world.write_settings("127.0.0.1:0", 3);
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = world
+        .start("hold", Some(gate.local_addr().unwrap()))
+        .unwrap();
+    let mut first = world.call(&service);
+    first.send(&world.make("d")).unwrap();
+    let (held, _) = gate.accept().unwrap();
+    let mut second = world.call(&service);
+    assert_eq!(second.state(&world.make("e")), "too-many-trees");
+    drop(service);
+    drop(held);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.settled("d"), "interrupted");
+    assert_eq!(caller.state(&world.make("e")), "too-many-trees");
+    let made = caller.answer(&world.make("d"));
+    world.assert_one_tree("d", &made);
+}
+
+fn settings() {
+    let world = World::new();
+    let key = world.base().join("server.key");
+    for mode in [0o644, 0o602, 0o604] {
+        set_mode(&key, mode);
+        let (code, message) = world.not_started("");
+        assert_eq!(code, "key-exposed");
+        assert!(message.contains(key.to_str().unwrap()), "{message}");
+        assert!(message.contains(&format!("{mode:04o}")), "{message}");
+    }
+    set_mode(&key, 0o640);
+    drop(world.serve());
+    std::fs::remove_file(&key).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &key).unwrap();
+    let (code, message) = world.not_started("");
+    assert_eq!(code, "certificate-settings-invalid");
+    assert!(message.ends_with("is no regular file"), "{message}");
+
+    world.write_settings("127.0.0.1:0", 0);
+    assert_eq!(world.not_started("").0, "settings-invalid");
+
+    let world = World::new();
+    let (code, _) = world.not_started("git-2.54");
+    assert_eq!(code, "git-version-not-supported");
 }

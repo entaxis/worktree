@@ -37,9 +37,10 @@ independent policy: every decision must come from the public façade.
   proven directory as `GIT_DIR`. No Git call of the tool looks for its repository in a tree.
   A `status` or `diff-files` there passes `--ignore-submodules=dirty`, since Git otherwise runs
   inside each populated submodule; the tool answers for a submodule itself, with settings of its
-  own. No command there starts a hook or a file system monitor (`NO_HOOKS`): none needs one, and a
-  setting can name a file of the tree for it. `git worktree remove` runs a `status` of its own in
-  the tree, so it gets the same. Filters stay, since they decide which files count as changed.
+  own. Every Git command comes from `tree::git()`, which starts no hook and no file system monitor
+  (`NO_HOOKS`): none needs one, and a setting can name a file of the tree for it. The one exception is
+  the `git worktree add` of the command line's `create`. Filters stay, since they decide which files
+  count as changed.
 - Never remove a worktree with `--force`.
 - Every removal requires an exact linked-worktree member whose HEAD remains stable across the final
   proof and intent observations, no tracked, untracked, or ignored state, no live lease or Git
@@ -253,14 +254,15 @@ independent policy: every decision must come from the public façade.
   this right. An order's text reaches Git only as a full hexadecimal commit id or as the closed
   alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
   changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
-  answer needs its kill case in `crates/worktree-cli/tests/orders.rs`.
+  answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is somebody
+  else's work: Git starts no file of it, neither as a hook nor as a filter (`runs_file_of_tree`).
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and
   relocation lifecycle claims, final HEAD updates, and lease exclusions are atomic, and
   proof-bearing removal intent is durable.
 - CLI JSON protocol version 4, reconciliation version 4, inspection format
   `worktree.inspection/2`, archive manifest formats `worktree.archive/1` (no nested repository),
   `worktree.archive/2` (adds `nested_repositories`) and `worktree.archive/3` (adds
-  `build_output`), hook protocol version 1, order protocol `worktree.orders/1`,
+  `build_output`), hook protocol version 1, order protocol `orders/1`,
   and configuration/workspace-policy version 1 are immutable after release. Cut a new surface
   version for a wire change.
 - Generated skill content comes from `worktree skill`; do not edit it by hand.

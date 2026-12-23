@@ -5,7 +5,7 @@
 //! state a kill can leave.
 
 use crate::{
-    CREATION_RUNNING, Clock, FinishOptions, GitPort, RegistryPort, WorktreeManager,
+    CREATION_RUNNING, Clock, FILTER_IN_TREE, FinishOptions, GitPort, RegistryPort, WorktreeManager,
     require_canonical_policy,
 };
 use b10x_worktree_domain::{
@@ -13,6 +13,7 @@ use b10x_worktree_domain::{
     OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, WorkspacePolicy, WorktreeRecord,
 };
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -38,19 +39,22 @@ pub struct OrderDesk<G, R, C> {
     policy: WorkspacePolicy,
     repository: PathBuf,
     base: GitRevision,
+    trees: NonZeroUsize,
     running: Mutex<BTreeSet<OrderName>>,
+    placed: Mutex<BTreeSet<OrderName>>,
     report: fn(&OrderName, OrderRefusal, &Refusal),
 }
 
-/// The one turn at an id. Dropping it ends the turn.
-struct Turn<'a> {
-    running: &'a Mutex<BTreeSet<OrderName>>,
+/// An id in a set of ids, until it is dropped: the one turn at an id, or the place of a tree no
+/// record holds yet.
+struct Held<'a> {
+    ids: &'a Mutex<BTreeSet<OrderName>>,
     id: OrderName,
 }
 
-impl Drop for Turn<'_> {
+impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.running
+        self.ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.id);
@@ -71,10 +75,10 @@ impl Stop {
     }
 
     fn not_made(refusal: Refusal) -> Self {
-        if refusal.code == CREATION_RUNNING {
-            Self::Running
-        } else {
-            Self::Refused(OrderRefusal::TreeNotMade, refusal)
+        match refusal.code.as_str() {
+            CREATION_RUNNING => Self::Running,
+            FILTER_IN_TREE => Self::Refused(OrderRefusal::FilterInTree, refusal),
+            _ => Self::Refused(OrderRefusal::TreeNotMade, refusal),
         }
     }
 
@@ -89,7 +93,8 @@ where
     R: RegistryPort + OrderPort,
     C: Clock,
 {
-    /// A desk for the repository at `repository`, whose trees start from commits on `base`.
+    /// A desk for the repository at `repository`, whose trees start from commits on `base` and of
+    /// which at most `trees` stand at once.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
@@ -97,6 +102,7 @@ where
         policy: WorkspacePolicy,
         repository: &Path,
         base: GitRevision,
+        trees: NonZeroUsize,
         report: fn(&OrderName, OrderRefusal, &Refusal),
     ) -> Result<Self, Refusal> {
         require_canonical_policy(&policy)?;
@@ -107,7 +113,9 @@ where
             policy,
             repository,
             base,
+            trees,
             running: Mutex::new(BTreeSet::new()),
+            placed: Mutex::new(BTreeSet::new()),
             report,
         })
     }
@@ -140,7 +148,7 @@ where
         }
     }
 
-    fn turn(&self, id: &OrderName) -> Result<Turn<'_>, Stop> {
+    fn turn(&self, id: &OrderName) -> Result<Held<'_>, Stop> {
         let taken = self
             .running
             .lock()
@@ -149,8 +157,39 @@ where
         if !taken {
             return Err(Stop::Running);
         }
-        Ok(Turn {
-            running: &self.running,
+        Ok(Held {
+            ids: &self.running,
+            id: id.clone(),
+        })
+    }
+
+    /// The place for one more tree, held until the registry's record of the tree takes it over.
+    fn place(&self, id: &OrderName) -> Result<Held<'_>, Stop> {
+        let mut placed = self.placed.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken: BTreeSet<String> = self
+            .manager
+            .registry
+            .list()
+            .map_err(Stop::failed)?
+            .into_iter()
+            .filter(|record| {
+                record.owner == ORDER_OWNER
+                    && record.repository_root == self.repository
+                    && record.lifecycle != Lifecycle::Removed
+            })
+            .map(|record| record.id.to_string())
+            .collect();
+        taken.extend(placed.iter().map(ToString::to_string));
+        if taken.len() >= self.trees.get() {
+            return Err(Stop::because(
+                OrderRefusal::TooManyTrees,
+                "order-trees-at-limit",
+                "as many trees of orders stand as the settings allow",
+            ));
+        }
+        placed.insert(id.clone());
+        Ok(Held {
+            ids: &self.placed,
             id: id.clone(),
         })
     }
@@ -250,8 +289,8 @@ where
                 record.lifecycle,
                 Lifecycle::Provisioning | Lifecycle::Failed
             ) {
-                self.manager
-                    .resume_create(&self.policy, &record, commit)
+                self.require_no_filter_in_tree(saved, &record.path)
+                    .and_then(|()| self.manager.resume_create(&self.policy, &record, commit))
                     .map_err(Stop::not_made)?;
             }
             return Ok(record.path);
@@ -276,8 +315,18 @@ where
             .map_err(taken)?;
         // The record's creation time names the order it belongs to.
         plan.planned_at = saved.saved_at;
+        self.require_no_filter_in_tree(saved, &plan.path)
+            .map_err(Stop::not_made)?;
+        let _place = self.place(&saved.id)?;
         self.manager.create(&self.policy, &plan).map_err(taken)?;
         Ok(plan.path)
+    }
+
+    /// A commit is somebody else's work, so Git may not run a file of it as a filter.
+    fn require_no_filter_in_tree(&self, saved: &OrderRecord, tree: &Path) -> Result<(), Refusal> {
+        self.manager
+            .git
+            .require_no_filter_in_tree(&self.repository, tree, saved.commit.as_str())
     }
 
     fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
@@ -404,7 +453,10 @@ where
             discard_cache: false,
             archive: true,
         };
-        match self.manager.finish_with(path, options) {
+        let finished = self
+            .require_no_filter_in_tree(saved, path)
+            .and_then(|()| self.manager.finish_with(path, options));
+        match finished {
             Ok(finished) => finished.evidence.head.ok_or_else(gone),
             Err(reason) => {
                 registry
@@ -413,6 +465,7 @@ where
                 let refusal = match reason.code.as_str() {
                     "live-session" => OrderRefusal::TreeInUse,
                     "worktree-locked" => OrderRefusal::TreeLocked,
+                    FILTER_IN_TREE => OrderRefusal::FilterInTree,
                     _ => OrderRefusal::TreeNotFinished,
                 };
                 Err(Stop::Refused(refusal, reason))

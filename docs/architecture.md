@@ -343,7 +343,9 @@ for a removable linked worktree.
 derives what a kill left from the saved order and the registry's record of the tree. The listener in the
 CLI crate reads lines, checks certificates and decides nothing. A creation that was interrupted is taken
 up by `GitPort::resume_detached`, which completes the checkout Git still marks as locked or clears a tree
-Git had not begun to fill. [Typed orders](orders.md) holds the protocol and every state a kill can leave.
+Git had not begun to fill. `ProcessGit::for_orders` starts no hook, and
+`GitPort::require_no_filter_in_tree` refuses a filter that is a file of the tree; what counts as one is
+decided in the domain crate. [Typed orders](orders.md) holds the protocol and every state a kill can leave.
 
 ### Seeding the Cargo target
 
@@ -465,7 +467,7 @@ in one transaction.
 | Inspection report | `worktree.inspection/2` | Proven recovery carries `kind` and `equivalent_commits`. |
 | Lifecycle hooks | 1 | Session start, heartbeat, and session end remain wire-compatible. |
 | Configuration and workspace policy | 1 | Existing activated profiles remain on schema version 1. |
-| Orders of a program | `worktree.orders/1` | One JSON object per line, with closed lists of states and refusals (`docs/orders.md`). |
+| Orders of a program | `orders/1` | One JSON object per line, with closed lists of states and refusals (`docs/orders.md`). |
 
 Wire-shape changes require a new surface version. The agent skill and its interface metadata are
 deterministic generator output from `worktree skill`, whose source of truth is the CLI generator.

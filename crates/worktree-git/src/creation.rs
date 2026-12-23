@@ -1,13 +1,14 @@
 //! Creation of a linked tree that a kill can interrupt at any point and a later call takes up.
 //!
-//! With a directory of locks, `git worktree add` holds the lock of its tree as standard input. A
-//! Git process that outlives its caller therefore keeps the lock until it ends, and no second one
-//! starts for the tree meanwhile.
+//! For the orders of a program, `git worktree add` starts no hook and holds the lock of its tree as
+//! standard input. A Git process that outlives its caller therefore keeps the lock until it ends,
+//! and no second one starts for the tree meanwhile.
 
-use crate::tree::ManagedTree;
+use crate::tree::{ManagedTree, git};
 use crate::{ProcessGit, gitfile_points_into};
-use b10x_worktree::{CREATION_RUNNING, GitPort as _};
-use b10x_worktree_domain::{CreatePlan, Refusal, WorktreeId};
+use b10x_worktree::{CREATION_RUNNING, FILTER_IN_TREE, GitPort as _};
+use b10x_worktree_domain::{CreatePlan, Refusal, WorktreeId, runs_file_of_tree};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -56,11 +57,23 @@ impl CreationLock {
 }
 
 impl ProcessGit {
-    /// Hold a lock file below `directory` through every creation of a linked tree.
-    #[must_use]
-    pub fn with_creation_locks(mut self, directory: PathBuf) -> Self {
-        self.creation_locks = Some(directory);
-        self
+    /// The adapter for orders of a program: no command starts a hook, and every creation of a
+    /// linked tree holds a lock file below `directory`.
+    ///
+    /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
+    /// hooks of an event.
+    pub fn for_orders(directory: PathBuf) -> Result<Self, Refusal> {
+        let version = Self::finished(git().arg("version"))?;
+        if version.starts_with(b"git version 2.54.") {
+            return Err(Refusal::new(
+                "git-version-not-supported",
+                "Git 2.54 cannot be told to start no hook its configuration names",
+            ));
+        }
+        Ok(Self {
+            creation_locks: Some(directory),
+            ..Self::default()
+        })
     }
 
     fn creation_lock(&self, id: &WorktreeId) -> Result<Option<CreationLock>, Refusal> {
@@ -151,7 +164,11 @@ impl ProcessGit {
             })?;
         }
         Self::require_canonical_future_path(&plan.path)?;
-        let mut command = Command::new("git");
+        let mut command = if lock.is_some() {
+            git()
+        } else {
+            Command::new("git")
+        };
         command.arg("-C").arg(&plan.repository_root).args([
             OsStr::new("worktree"),
             OsStr::new("add"),
@@ -234,6 +251,59 @@ impl ProcessGit {
                 plan.path.as_os_str(),
             ],
         )
+    }
+
+    /// Refuse when a filter the repository's settings name would run a file of the tree at `path`,
+    /// which stands at `commit` or will.
+    pub(crate) fn no_filter_in_tree(
+        repository: &Path,
+        path: &Path,
+        commit: &str,
+    ) -> Result<(), Refusal> {
+        Self::validate_object_id(commit)?;
+        let unread = |error: std::io::Error| {
+            Refusal::new(
+                "worktree-path-inspection-failed",
+                format!("{}: {error}", path.display()),
+            )
+        };
+        let listed = Self::output_bytes(repository, ["ls-tree", "-z", "--name-only", commit])?;
+        let mut names: BTreeSet<String> = listed
+            .split(|octet| *octet == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        // A tree that stands can have settings and files of its own.
+        let mut command = git();
+        command.arg("-C").arg(repository);
+        if let Ok(tree) = ManagedTree::prove(repository, path) {
+            command = tree.git();
+            for entry in std::fs::read_dir(path).map_err(unread)? {
+                let name = entry.map_err(unread)?.file_name();
+                names.insert(name.to_string_lossy().into_owned());
+            }
+        }
+        let settings = command
+            .args(["config", "-z", "--get-regexp"])
+            .arg(r"^filter\..*\.(clean|smudge|process)$")
+            .output()
+            .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+        // One is the status for no setting of the names.
+        if !matches!(settings.status.code(), Some(0 | 1)) {
+            return Err(Refusal::new(
+                "git-command-failed",
+                String::from_utf8_lossy(&settings.stderr).trim().to_owned(),
+            ));
+        }
+        for setting in settings.stdout.split(|octet| *octet == 0) {
+            let setting = String::from_utf8_lossy(setting);
+            if let Some((name, program)) = setting.split_once('\n')
+                && runs_file_of_tree(program, path, &names)
+            {
+                return Err(Refusal::new(FILTER_IN_TREE, format!("{name} = {program}")));
+            }
+        }
+        Ok(())
     }
 
     /// Whether `commit` is `branch` or an ancestor of it, both commit ids.

@@ -26,9 +26,10 @@ use rustls::{
     SignatureScheme, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,7 +39,8 @@ use std::time::{Duration, Instant};
 const SETTINGS_VERSION: u32 = 1;
 /// How long a caller has to show its certificate.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
-/// How long an open connection may bring no whole order, or not take an answer.
+/// How long a connection may bring no whole order while the service waits for one, or not take
+/// its answer. The time an order takes counts for neither.
 const SILENCE_LIMIT: Duration = Duration::from_secs(600);
 /// The most connections open at once, those without a certificate yet included.
 const CONNECTION_LIMIT: usize = 16;
@@ -59,6 +61,7 @@ struct Settings {
     listen: SocketAddr,
     repository: PathBuf,
     base: String,
+    trees: NonZeroUsize,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -129,8 +132,7 @@ impl Settings {
         }
         let verifier = RightVerifier::new(roots, &provider, &self.client_name)
             .map_err(|error| invalid("client_ca, client_name", &error))?;
-        let key =
-            PrivateKeyDer::from_pem_file(&self.key).map_err(|error| invalid("key", &error))?;
+        let key = read_key(&self.key)?;
         let mut tls = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| invalid("TLS 1.3", &error))?
@@ -142,6 +144,41 @@ impl Settings {
         tls.send_tls13_tickets = 0;
         Ok(tls)
     }
+}
+
+/// The service's key, from a regular file that others may neither read nor write. The file is not
+/// read otherwise. Its owner is not checked.
+fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, Refusal> {
+    let invalid = |error: &dyn std::fmt::Display| {
+        Refusal::new(
+            "certificate-settings-invalid",
+            format!("key: {}: {error}", path.display()),
+        )
+    };
+    let closed = |file: &Metadata| {
+        if !file.is_file() {
+            return Err(invalid(&"is no regular file"));
+        }
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o7777;
+            if mode & 0o006 != 0 {
+                return Err(Refusal::new(
+                    "key-exposed",
+                    format!(
+                        "key: {} has mode {mode:04o}; others must not be able to read or write it",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    };
+    // The first look keeps the open from waiting at a pipe, the second is of what was opened.
+    closed(&std::fs::metadata(path).map_err(|error| invalid(&error))?)?;
+    let mut file = File::open(path).map_err(|error| invalid(&error))?;
+    closed(&file.metadata().map_err(|error| invalid(&error))?)?;
+    PrivateKeyDer::from_pem_reader(&mut file).map_err(|error| invalid(&error))
 }
 
 /// The cryptography of `ring`. It offers no post-quantum key exchange, which a connection that
@@ -290,7 +327,7 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
     let config =
         load_config(&config_path().map_err(anyhow::Error::new)?).map_err(anyhow::Error::new)?;
     let policy = resolve_policy(&config, &settings.repository).map_err(anyhow::Error::new)?;
-    let git = ProcessGit::default().with_creation_locks(state.join("orders"));
+    let git = ProcessGit::for_orders(state.join("orders")).map_err(anyhow::Error::new)?;
     let manager =
         WorktreeManager::new(git, registry, SystemClock).with_archive_root(archive_root()?);
     OrderDesk::new(
@@ -298,6 +335,7 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         policy.clone(),
         &settings.repository,
         GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
+        settings.trees,
         report,
     )
     .map_err(anyhow::Error::new)

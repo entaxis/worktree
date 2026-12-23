@@ -18,7 +18,7 @@ const GIT_FILE_MISMATCH: &str = "worktree-git-file-mismatch";
 /// Settings under which a Git command starts no hook, be it a file of a hooks directory, one the
 /// configuration names (Git 2.55 and later can switch those off per event), or a file system
 /// monitor. A repository can keep each of them in the files of a tree.
-pub(crate) const NO_HOOKS: [&str; 12] = [
+const NO_HOOKS: [&str; 12] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -37,6 +37,14 @@ const GIT_ENTRY: &str = ".git";
 
 /// The longest file naming one path that is read: a path is at most 4096 bytes on Linux.
 const PATH_FILE_LIMIT: u64 = 64 * 1024;
+
+/// A `git` command that starts no hook. The one command of this tool that may start one is the
+/// `git worktree add` of a person's `create`.
+pub(crate) fn git() -> Command {
+    let mut command = Command::new("git");
+    command.args(NO_HOOKS);
+    command
+}
 
 /// A linked tree whose `.git` file names an administrative directory of the recorded repository
 /// that names the tree back.
@@ -121,11 +129,9 @@ impl ManagedTree {
 
     /// A `git` command in the tree that is told its repository and does not look for one.
     ///
-    /// It starts no hook: no command of this tool in an existing tree needs one.
     pub(crate) fn git(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = git();
         command
-            .args(NO_HOOKS)
             .arg("-C")
             .arg(&self.path)
             .env("GIT_DIR", &self.git_dir)
@@ -300,10 +306,10 @@ fn submodule_unchanged(root: &Path) -> Option<bool> {
         },
     )
     .ok()?;
-    let git = || {
-        let mut command = Command::new("git");
+    let inside = || {
+        let mut command = git();
         command
-            .args(["-c", "core.fsmonitor=false", "-C"])
+            .arg("-C")
             .arg(root)
             .env("GIT_DIR", own)
             .env("GIT_WORK_TREE", root)
@@ -311,7 +317,7 @@ fn submodule_unchanged(root: &Path) -> Option<bool> {
             .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"));
         command
     };
-    let status = ProcessGit::finished(git().args([
+    let status = ProcessGit::finished(inside().args([
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
@@ -320,7 +326,7 @@ fn submodule_unchanged(root: &Path) -> Option<bool> {
         "--ignore-submodules=dirty",
     ]))
     .ok()?;
-    let inner = populated_submodules(root, &mut git()).ok()?;
+    let inner = populated_submodules(root, &mut inside()).ok()?;
     Some(
         status.is_empty()
             && !inner

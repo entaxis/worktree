@@ -6,11 +6,14 @@
   make a tree at a commit, look what became of it, finish it. It listens on a loopback address alone,
   over TLS 1.3, and only for a client with the certificate made for this right. An order is saved
   before the service acts: the same order gets its first answer again, also after a kill of either
-  side, and the same id with other content is refused. Off by default. `docs/orders.md` is the
-  protocol, `worktree.orders/1`. The registry gets the table `typed_orders_1` at the first start of the
-  service; its version does not change.
-- `GitPort` has `resume_detached`, `creation_running` and `is_on`, each with a default, and
-  `b10x-worktree` has `OrderDesk` and `OrderPort` for an embedder with a transport of its own.
+  side, and the same id with other content is refused. Git starts no file of an ordered commit: the
+  service starts no hook and refuses a content filter that is a file of the tree. Its settings name how many
+  trees may stand at once. Off by default. `docs/orders.md` is the protocol, `orders/1`. The registry
+  gets the table `typed_orders_1` at the first start of the service; its version does not change.
+- `GitPort` has `resume_detached`, `creation_running`, `is_on` and `require_no_filter_in_tree`, each
+  with a default, and `b10x-worktree` has `OrderDesk` and `OrderPort` for an embedder with a transport
+  of its own.
+- The one Git command that may start a hook is the `git worktree add` of `create`.
 - New dependency `rustls` with `ring`.
 - Git runs with the settings of the repository the record names. Before the first Git command in a
   managed tree, `worktree` compares the tree's `.git` with the file `git worktree add` made, and

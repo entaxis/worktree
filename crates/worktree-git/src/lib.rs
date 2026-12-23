@@ -28,7 +28,7 @@ mod inspection;
 mod seed;
 mod tree;
 
-use tree::ManagedTree;
+use tree::{ManagedTree, git};
 
 /// Confirmed advertised commits, each mapped to the `remote:ref` names advertising it.
 type AdvertisedTips = BTreeMap<String, Vec<String>>;
@@ -75,7 +75,7 @@ pub(crate) enum Access<'a> {
 impl Access<'_> {
     /// A `git` command that runs with this access.
     fn git(self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = git();
         if let Self::Nobody { home } = self {
             command
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -451,7 +451,7 @@ impl ProcessGit {
     {
         let disabled_grafts = tempfile::NamedTempFile::new()
             .map_err(|error| Refusal::new("graft-isolation-failed", error.to_string()))?;
-        let output = Command::new("git")
+        let output = git()
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
@@ -998,7 +998,7 @@ impl ProcessGit {
         let log_stderr = log_errors
             .try_clone()
             .map_err(|error| Refusal::new("patch-id-failed", error.to_string()))?;
-        let mut log = Command::new("git")
+        let mut log = git()
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(repository)
@@ -1028,7 +1028,7 @@ impl ProcessGit {
             .stdout
             .take()
             .ok_or_else(|| Refusal::new("patch-id-failed", "git log stdout was unavailable"))?;
-        let ids = Command::new("git")
+        let ids = git()
             .arg("-C")
             .arg(repository)
             .args(["patch-id", "--verbatim"])
@@ -1338,6 +1338,15 @@ impl GitPort for ProcessGit {
         Self::commit_is_on(repository, commit, branch)
     }
 
+    fn require_no_filter_in_tree(
+        &self,
+        repository: &Path,
+        tree: &Path,
+        commit: &str,
+    ) -> Result<(), Refusal> {
+        Self::no_filter_in_tree(repository, tree, commit)
+    }
+
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {
         Self::observe_recovery(Access::User, Some(&self.shared), repository, head)
             .map(|(refs, _)| refs)
@@ -1443,16 +1452,15 @@ impl GitPort for ProcessGit {
     fn remove(&self, repository: &Path, worktree: &Path) -> Result<(), Refusal> {
         ManagedTree::prove(repository, worktree)?;
         make_directories_owner_writable(worktree)?;
-        // Git runs its own `status` in the tree first. That needs no hook; a filter decides which
-        // files count as changed, so the repository's stay in force.
-        let removal = ["worktree", "remove"].map(OsStr::new);
+        // Git runs its own `status` in the tree first. A filter decides which files count as
+        // changed, so the repository's stay in force.
         Self::status(
             repository,
-            tree::NO_HOOKS
-                .map(OsStr::new)
-                .into_iter()
-                .chain(removal)
-                .chain([worktree.as_os_str()]),
+            [
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                worktree.as_os_str(),
+            ],
         )
     }
 

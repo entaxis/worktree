@@ -21,6 +21,8 @@ pub use orders::{OrderDesk, OrderPort};
 
 /// Refusal code of a creation a Git process of an earlier call still carries out.
 pub const CREATION_RUNNING: &str = "creation-running";
+/// Refusal code of a content filter whose command would run a file of the tree.
+pub const FILTER_IN_TREE: &str = "filter-in-tree";
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {
@@ -77,6 +79,22 @@ pub trait GitPort: Send + Sync {
             "ancestry-unsupported",
             format!(
                 "this Git adapter cannot compare commits of {}",
+                repository.display()
+            ),
+        ))
+    }
+    /// Refuse as [`FILTER_IN_TREE`] when a content filter the settings of `repository` name would
+    /// run a file of the tree at `tree`, which stands at `commit` or will. The default refuses.
+    fn require_no_filter_in_tree(
+        &self,
+        repository: &Path,
+        _tree: &Path,
+        _commit: &str,
+    ) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "filters-unsupported",
+            format!(
+                "this Git adapter cannot read the filters of {}",
                 repository.display()
             ),
         ))

@@ -9,7 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
-use crate::tree::ManagedTree;
+use crate::tree::{ManagedTree, git};
 use crate::{Access, AdvertisedTips, ProcessGit, SharedAdvertisements, cache};
 use b10x_worktree::GitPort as _;
 use b10x_worktree_domain::{
@@ -95,7 +95,7 @@ impl Scratch {
 
     /// A Git command in `repository` whose new objects land in scratch and whose index is `index`.
     fn git(&self, repository: &Path, index: Option<&Path>) -> Command {
-        let mut command = Command::new("git");
+        let mut command = git();
         command.arg("-C").arg(repository);
         self.redirect(command, index)
     }
@@ -121,7 +121,7 @@ impl Scratch {
         let bare = self.path(name);
         let object_format = format!("--object-format={}", format.trim());
         run(
-            Command::new("git").args([
+            git().args([
                 OsStr::new("init"),
                 OsStr::new("--quiet"),
                 OsStr::new("--bare"),
@@ -1510,7 +1510,7 @@ fn verify_bundle(
         )
     };
     run(
-        Command::new("git")
+        git()
             .arg("-C")
             .arg(repository)
             .args(["bundle", "verify", "--quiet"])
@@ -1520,7 +1520,7 @@ fn verify_bundle(
     .map_err(invalid)?;
     let heads = text(
         run(
-            Command::new("git")
+            git()
                 .arg("-C")
                 .arg(repository)
                 .args(["bundle", "list-heads"])
@@ -1545,7 +1545,7 @@ fn verify_bundle(
     // Index the bundle's pack on its own, then compare what it holds with what HEAD needs.
     let isolated = scratch.bare_repository(repository, "verify")?;
     run(
-        Command::new("git")
+        git()
             .arg("-C")
             .arg(&isolated)
             .args(["bundle", "unbundle"])
@@ -1565,10 +1565,7 @@ fn verify_bundle(
         let index = std::fs::read(entry.path())
             .map_err(|error| io_refusal("archive-bundle-invalid", &entry.path(), &error))?;
         let listing = text(run(
-            Command::new("git")
-                .arg("-C")
-                .arg(&isolated)
-                .arg("show-index"),
+            git().arg("-C").arg(&isolated).arg("show-index"),
             Some(index),
         )?)?;
         carried.extend(
@@ -1741,7 +1738,7 @@ fn write_bundle(
     // The ref lives in a scratch repository, so the source repository gains no ref.
     let source = scratch.bare_repository(repository, "bundle")?;
     run(
-        Command::new("git")
+        git()
             .arg("-C")
             .arg(&source)
             .args(["update-ref", ARCHIVE_HEAD_REF, head]),
@@ -1757,7 +1754,7 @@ fn write_bundle(
     }
     let bundle = staging.join(ARCHIVE_BUNDLE_FILE);
     run(
-        Command::new("git")
+        git()
             .arg("-C")
             .arg(&source)
             .args(["bundle", "create", "--quiet"])
@@ -2713,7 +2710,7 @@ impl HeadTree {
         let command = if let Some(scratch) = &self.scratch {
             scratch.git(repository, None)
         } else {
-            let mut command = Command::new("git");
+            let mut command = git();
             command.arg("-C").arg(repository);
             command
         };
@@ -3099,7 +3096,7 @@ fn check_ignore(
             .env_remove("GIT_NOGLOB_PATHSPECS")
             .env_remove("GIT_ICASE_PATHSPECS");
     };
-    let mut init = Command::new("git");
+    let mut init = git();
     init.args(["init", "--quiet", "--bare"]).arg(&git_dir);
     isolated(&mut init);
     run(&mut init, None)?;
@@ -3112,7 +3109,7 @@ fn check_ignore(
     std::fs::write(&no_excludes, b"").map_err(|error| failed(&no_excludes, &error))?;
     let mut setting = OsString::from("core.excludesFile=");
     setting.push(&no_excludes);
-    let mut command = Command::new("git");
+    let mut command = git();
     command
         .current_dir(tree)
         .arg("-c")

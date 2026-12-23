@@ -8,8 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
-/// Version of the order protocol, `worktree.orders/1`.
+/// Version of the order protocol, `orders/1`.
 pub const ORDER_PROTOCOL_VERSION: u64 = 1;
+
+/// The service an answer names: other services speak the same protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum OrderService {
+    Worktree,
+}
 
 /// The most octets one line of the protocol holds, its line feed included.
 pub const ORDER_LINE_LIMIT: usize = 4096;
@@ -218,6 +225,10 @@ pub enum OrderRefusal {
     CommitUnknown,
     /// The commit is not on the base branch.
     CommitNotOnBase,
+    /// As many trees stand as the settings allow.
+    TooManyTrees,
+    /// A filter of the repository would run a file of the tree.
+    FilterInTree,
     /// Git did not make the tree.
     TreeNotMade,
     /// No order of this id was saved.
@@ -267,6 +278,7 @@ impl OrderRefusal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrderAnswer {
     version: u64,
+    service: OrderService,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     order: Option<OrderKind>,
@@ -293,6 +305,7 @@ impl OrderAnswer {
     ) -> Self {
         Self {
             version: ORDER_PROTOCOL_VERSION,
+            service: OrderService::Worktree,
             ok: false,
             order,
             id: id.cloned(),
@@ -309,6 +322,7 @@ impl OrderAnswer {
         let stands = matches!(state, OrderState::Made | OrderState::Finished);
         Self {
             version: ORDER_PROTOCOL_VERSION,
+            service: OrderService::Worktree,
             ok: true,
             order: Some(order),
             id: Some(record.id.clone()),
@@ -434,7 +448,7 @@ mod tests {
             let answer = make(id, "refresh", COMMIT).unwrap_err();
             assert_eq!(
                 answer,
-                r#"{"version":1,"ok":false,"order":"make","refusal":"id-not-allowed"}"#
+                r#"{"version":1,"service":"worktree","ok":false,"order":"make","refusal":"id-not-allowed"}"#
             );
         }
         for purpose in ["", "--force", "two words", "a_b"] {
@@ -460,6 +474,8 @@ mod tests {
             r#"{"version":1,"order":"look","id":"a","id":"b"}"#,
             r#"{"version":1,"order":"look"}"#,
             r#"{"version":"1","order":"look","id":"a"}"#,
+            r#"{"version":1.0,"order":"look","id":"a"}"#,
+            r#"{"version":1,"service":"worktree","order":"look","id":"a"}"#,
         ] {
             assert_eq!(checked(line), Err("unreadable".into()), "{line}");
         }
@@ -501,8 +517,14 @@ mod tests {
             assert_eq!(serde_json::to_value(refusal).unwrap(), stored);
             assert_eq!(OrderRefusal::from_stored(stored), Some(refusal));
         }
-        assert!(!OrderRefusal::TreeNotMade.ends_a_make());
-        assert_eq!(OrderRefusal::TreeNotMade.stored(), None);
+        for refusal in [
+            OrderRefusal::TreeNotMade,
+            OrderRefusal::TooManyTrees,
+            OrderRefusal::FilterInTree,
+        ] {
+            assert!(!refusal.ends_a_make());
+            assert_eq!(refusal.stored(), None);
+        }
         assert_eq!(OrderRefusal::from_stored("tree-not-made"), None);
     }
 
@@ -517,7 +539,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&record.make_answer().unwrap()).unwrap(),
             format!(
-                r#"{{"version":1,"ok":true,"order":"make","id":"change-17","state":"made","commit":"{COMMIT}","path":"/t/change-17"}}"#
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"make","id":"change-17","state":"made","commit":"{COMMIT}","path":"/t/change-17"}}"#
             )
         );
         let made = record.make_answer();
@@ -526,8 +548,20 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&record.finish_answer().unwrap()).unwrap(),
             format!(
-                r#"{{"version":1,"ok":true,"order":"finish","id":"change-17","state":"finished","commit":"{COMMIT}","head":"{}","path":"/t/change-17"}}"#,
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"{COMMIT}","head":"{}","path":"/t/change-17"}}"#,
                 "f".repeat(40)
+            )
+        );
+        record.refusal = Some(OrderRefusal::CommitUnknown);
+        assert_eq!(
+            serde_json::to_string(&OrderAnswer::of(
+                OrderKind::Look,
+                &record,
+                OrderState::Refused
+            ))
+            .unwrap(),
+            format!(
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17","state":"refused","commit":"{COMMIT}","refusal":"commit-unknown"}}"#
             )
         );
     }
