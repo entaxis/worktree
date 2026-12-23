@@ -233,7 +233,8 @@ pub(crate) struct Ended<T> {
     /// What was taken from its standard output.
     pub(crate) taken: T,
     pub(crate) errors: Vec<u8>,
-    fed: IoResult<()>,
+    /// Whether it was given its whole input.
+    pub(crate) fed: IoResult<()>,
     /// Whether a guard saw that a signal ended Git.
     killed: bool,
 }

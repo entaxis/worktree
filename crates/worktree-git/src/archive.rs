@@ -3134,35 +3134,23 @@ fn check_ignore(
         .arg(tree)
         .args(["check-ignore", "--no-index", "--stdin", "-z"]);
     isolated(&mut command);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    // Feed stdin from another thread so that a large output cannot deadlock against it.
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
-    writer
-        .join()
-        .map_err(|_| Refusal::new("git-command-failed", "stdin writer panicked"))?
-        .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
+    let ended = process::run(&mut command, process::fed(input), process::everything)?.answered()?;
     // `check-ignore` exits 1 when it ignores none of the paths.
-    match output.status.code() {
+    match ended.status.code() {
         Some(0) => {}
-        Some(1) if output.stdout.is_empty() => return Ok(Vec::new()),
+        Some(1) if ended.taken.is_empty() => {}
         _ => {
             return Err(unusable(format!(
                 "git check-ignore failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&ended.errors).trim()
             )));
         }
     }
-    Ok(output
-        .stdout
+    ended
+        .fed
+        .map_err(|error| Refusal::new("git-command-failed", error.to_string()))?;
+    Ok(ended
+        .taken
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(<[u8]>::to_vec)

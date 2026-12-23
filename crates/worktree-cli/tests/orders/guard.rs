@@ -6,9 +6,11 @@
 //! a repository it cannot read.
 
 use super::work::{advance, content, field, join, keep, show, write};
-use super::{World, finish, look, make, refused_start, state};
+use super::{World, finish, git, look, make, refused_start, state};
 use b10x_worktree::work::{Author, WorkSettings};
-use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, TreeBounds, WorktreeManager};
+use b10x_worktree::{
+    DeskSettings, GitPort as _, OrderDesk, SystemClock, TreeBounds, WorktreeManager,
+};
 use b10x_worktree_domain::{GitRevision, OrderMessage};
 use b10x_worktree_git::{OrderPrograms, ProcessGit};
 use b10x_worktree_state::{
@@ -27,6 +29,8 @@ pub(crate) const EMBEDDER: &str = "an-embedder";
 const FAILS: &str = "WORKTREE_TEST_GUARD_FAILS";
 /// What stands behind the number of an [`Unreadable`](Fault::Unreadable) call.
 const UNREADABLE: &str = " unreadable";
+/// Stands before the directory of an archive the embedding program is to read.
+const READ: &str = "read ";
 
 /// What goes wrong with one call.
 #[derive(Clone, Copy)]
@@ -64,10 +68,28 @@ pub(crate) fn guard(args: &[OsString]) -> ExitCode {
         }
     }
     let service = args[0].to_str().unwrap().parse().unwrap();
-    std::process::exit(b10x_worktree_git::guard(service, &command).unwrap())
+    match b10x_worktree_git::guard(service, &command) {
+        Ok(code) => std::process::exit(code),
+        // What the service's own program ends with then.
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
-/// The embedding program: it reads one order per line and writes one answer per line.
+/// The number of ignored paths in the patch of the archive in `directory`, and what is known of
+/// its nested repositories.
+fn read_archive(directory: &Path) -> String {
+    let manifest = std::fs::read(directory.join("manifest.json")).unwrap();
+    let manifest = serde_json::from_slice(&manifest).unwrap();
+    let git = ProcessGit::default();
+    let ignored = git
+        .scan_archive_patch(directory, &manifest)
+        .map(|patch| patch.exclusion.ignored.len());
+    let nested = git.nested_repositories_held(directory, &manifest);
+    format!("{ignored:?} {nested:?}")
+}
+
+/// The embedding program: it reads one order per line, or an archive to [`READ`], and writes one
+/// answer per line.
 pub(crate) fn embedder(repository: &Path) -> ExitCode {
     let whole = |number| NonZeroU64::new(number).unwrap();
     let many = NonZeroUsize::new(1000).unwrap();
@@ -109,7 +131,12 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
     })
     .unwrap();
     for line in std::io::stdin().lines() {
-        let order: OrderMessage = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = line.unwrap();
+        if let Some(directory) = line.strip_prefix(READ) {
+            println!("{}", read_archive(Path::new(directory)));
+            continue;
+        }
+        let order: OrderMessage = serde_json::from_str(&line).unwrap();
         let answer = desk.answer(order.check().unwrap());
         println!("{}", serde_json::to_string(&answer).unwrap());
     }
@@ -289,6 +316,39 @@ pub(crate) fn unreadable_repository() {
         content(&world, &field(&kept, "commit"), "source"),
         "changed"
     );
+}
+
+/// A call that ends without an answer says neither that no path is ignored nor that a repository
+/// names no remote.
+pub(crate) fn read_archives() {
+    let world = World::new();
+    let mut embedder = Embedder::start(&world);
+    assert_eq!(embedder.state(&make("t", "refresh", &world.commit)), "made");
+    let tree = world.tree("t");
+    write(&tree.join("ignored"), "ignored\n");
+    let nested = tree.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-b", "main"]);
+    git(&nested, &["remote", "add", "origin", "../elsewhere"]);
+    write(&nested.join("file"), "");
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-m", "nested"]);
+    assert_eq!(embedder.state(&finish("t")), "finished");
+
+    let archive = world.base().join("state/worktree/archives/demo/t");
+    let read = format!("{READ}{}", archive.display());
+    let whole = embedder.answer(&read);
+    assert!(whole.starts_with("Ok(1) "), "{whole}");
+    assert!(whole.contains("is the relative path"), "{whole}");
+    for number in 1.. {
+        let (answer, reached) = embedder.failing(Fault::Guard, number, &read);
+        if !reached {
+            assert_eq!(answer, whole);
+            break;
+        }
+        let refused = answer.contains("git-without-answer");
+        assert!(refused, "call {number}: {answer}");
+    }
 }
 
 pub(crate) fn no_git() {

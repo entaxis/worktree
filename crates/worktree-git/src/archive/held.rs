@@ -19,6 +19,7 @@
 //! account's credentials, and one that cannot be read without them leaves the image not held.
 
 use super::{Kind, Record, below, fingerprint, hash_reader, lossy, read_image, run};
+use crate::process::{self, Ended, Input};
 use crate::{Access, ProcessGit, SharedAdvertisements};
 use b10x_worktree_domain::{
     ArchiveManifest, NestedGap, NestedObservation, NestedRepositoryImage, archive_image_file,
@@ -298,27 +299,27 @@ impl Repository {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("its .git/config: {error}")),
         }
-        let output = self
-            .git()
+        let mut command = self.git();
+        command
             .args(["config", "--file"])
             .arg(&self.image_config)
-            .args(["--null", "--get-regexp", pattern])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("git is unavailable: {error}"))?;
+            .args(["--null", "--get-regexp", pattern]);
+        let ended = process::run(&mut command, Input::Nothing, process::everything)
+            .and_then(Ended::answered)
+            .map_err(|refusal| format!("its .git/config was not read: {refusal}"))?;
         // Exit status 1 is Git's answer that no key matches.
-        if output.status.code() == Some(1) && output.stdout.is_empty() {
+        if ended.status.code() == Some(1) && ended.taken.is_empty() {
             return Ok(Vec::new());
         }
-        if !output.status.success() {
+        if !ended.status.success() {
             return Err(format!(
                 "its .git/config cannot be read: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&ended.errors).trim()
             ));
         }
         let mut settings = Vec::new();
-        for entry in output
-            .stdout
+        for entry in ended
+            .taken
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
         {

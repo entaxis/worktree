@@ -136,6 +136,7 @@ const CASES: &[(&str, fn())] = &[
         "a_repository_git_cannot_read_ends_no_order",
         guard::unreadable_repository,
     ),
+    ("an_archive_is_read_whole_or_refused", guard::read_archives),
     ("a_service_without_git_ends_no_order", guard::no_git),
 ];
 
