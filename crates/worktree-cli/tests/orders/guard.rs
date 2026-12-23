@@ -224,8 +224,6 @@ impl Embedder {
                 assert_eq!(state(&answer), "service-failed", "call {number}: {answer}");
                 refused += 1;
             }
-            let looked = self.state(&look(&id));
-            assert_ne!(looked, "refused", "call {number} of {order}");
             assert_eq!(self.state(&order), end, "call {number} of {order}");
         }
         let least = match fault {

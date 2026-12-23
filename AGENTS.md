@@ -253,9 +253,9 @@ independent policy: every decision must come from the public façade.
   listens on a loopback address alone and reads no octet of an order before the client showed the
   certificate of this right. An order's text reaches Git only as a full hexadecimal commit id or as the
   closed alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
-  changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
-  answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is somebody
-  else's work: Git starts no file of it, neither as a hook nor as a filter (`filter_command_defect`,
+  changes, no refusal is saved, and `finish` is `finish --archive`, never forced. A new step between the
+  saving and the answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is
+  somebody else's work: Git starts no file of it, neither as a hook nor as a filter (`filter_command_defect`,
   `filter_names_tree`), and hands it to no filter or merge driver the settings do not list. `keep` writes
   nothing in a tree, no order moves a branch, and an order that goes on ends with the commit it would have
   made: whatever a commit is made from is saved with the order, but for the files of the tree. `join` and

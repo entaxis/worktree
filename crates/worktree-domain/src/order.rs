@@ -259,8 +259,6 @@ pub enum OrderState {
     Finished,
     /// The tree is gone.
     Removed,
-    /// The `make` was refused for good.
-    Refused,
     /// The change of the tree is a commit.
     Kept,
     /// The kept commit and the base are one commit.
@@ -369,33 +367,6 @@ pub enum OrderRefusal {
     ServiceFailed,
 }
 
-impl OrderRefusal {
-    /// Whether the refusal ends a `make` for good, so that it is saved as its first answer.
-    pub const fn ends_a_make(self) -> bool {
-        matches!(
-            self,
-            Self::IdTaken | Self::CommitUnknown | Self::CommitNotOnBase
-        )
-    }
-
-    /// The spelling of a refusal that [ends a `make`](Self::ends_a_make) in the durable state.
-    pub const fn stored(self) -> Option<&'static str> {
-        match self {
-            Self::IdTaken => Some("id-taken"),
-            Self::CommitUnknown => Some("commit-unknown"),
-            Self::CommitNotOnBase => Some("commit-not-on-base"),
-            _ => None,
-        }
-    }
-
-    /// Read [`Self::stored`] back.
-    pub fn from_stored(value: &str) -> Option<Self> {
-        [Self::IdTaken, Self::CommitUnknown, Self::CommitNotOnBase]
-            .into_iter()
-            .find(|refusal| refusal.stored() == Some(value))
-    }
-}
-
 /// One answer, its fields in the order they are written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrderAnswer {
@@ -479,9 +450,6 @@ impl OrderAnswer {
                 .clone()
                 .filter(|_| matches!(state, OrderState::Finished)),
             path: record.path.clone().filter(|_| stands),
-            refusal: record
-                .refusal
-                .filter(|_| matches!(state, OrderState::Refused)),
             ..Self::plain(true, Some(order), Some(&record.id))
         }
     }
@@ -555,8 +523,6 @@ pub struct OrderRecord {
     pub saved_at: i64,
     /// Where the tree stands, once it is made.
     pub path: Option<PathBuf>,
-    /// The refusal that ended the `make` for good.
-    pub refusal: Option<OrderRefusal>,
     /// When a `finish` that has not been refused was saved.
     pub finish_saved_at: Option<i64>,
     /// The commit the tree was finished at, once it is finished.
@@ -585,7 +551,6 @@ impl OrderRecord {
             parent,
             saved_at,
             path: None,
-            refusal: None,
             finish_saved_at: None,
             head: None,
         }
@@ -602,13 +567,6 @@ impl OrderRecord {
 
     /// The first answer to the `make`, once it was given.
     pub fn make_answer(&self) -> Option<OrderAnswer> {
-        if let Some(refusal) = self.refusal {
-            return Some(OrderAnswer::refused(
-                Some(OrderKind::Make),
-                Some(&self.id),
-                refusal,
-            ));
-        }
         self.path
             .is_some()
             .then(|| OrderAnswer::of(OrderKind::Make, self, OrderState::Made))
@@ -914,30 +872,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_refusal_is_stored_under_the_name_it_is_answered_with() {
-        for refusal in [
-            OrderRefusal::IdTaken,
-            OrderRefusal::CommitUnknown,
-            OrderRefusal::CommitNotOnBase,
-        ] {
-            assert!(refusal.ends_a_make());
-            let stored = refusal.stored().unwrap();
-            assert_eq!(serde_json::to_value(refusal).unwrap(), stored);
-            assert_eq!(OrderRefusal::from_stored(stored), Some(refusal));
-        }
-        for refusal in [
-            OrderRefusal::TreeNotMade,
-            OrderRefusal::TooManyTrees,
-            OrderRefusal::FilterInTree,
-            OrderRefusal::FilterNotAllowed,
-        ] {
-            assert!(!refusal.ends_a_make());
-            assert_eq!(refusal.stored(), None);
-        }
-        assert_eq!(OrderRefusal::from_stored("tree-not-made"), None);
-    }
-
-    #[test]
     fn the_answers_are_the_documented_lines() {
         let Ok(Order::Make(order)) = make("change-17", "refresh", COMMIT) else {
             panic!("the order is of its form");
@@ -962,16 +896,15 @@ mod tests {
                 "f".repeat(40)
             )
         );
-        record.refusal = Some(OrderRefusal::CommitUnknown);
         assert_eq!(
             serde_json::to_string(&OrderAnswer::of(
                 OrderKind::Look,
                 &record,
-                OrderState::Refused
+                OrderState::Interrupted
             ))
             .unwrap(),
             format!(
-                r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17","state":"refused","commit":"{COMMIT}","refusal":"commit-unknown"}}"#
+                r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17","state":"interrupted","commit":"{COMMIT}"}}"#
             )
         );
     }

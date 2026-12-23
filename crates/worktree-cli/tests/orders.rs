@@ -1130,6 +1130,7 @@ fn no_orders() {
     assert_eq!(caller.ask(&look("a")), None, "a long line ends it");
 }
 
+/// Nothing was done for a refused `make`, so its order goes on once nothing stands against it.
 fn commits() {
     let world = World::new();
     git(&world.repository, &["tag", "-a", "-m", "tag", "tag"]);
@@ -1140,39 +1141,49 @@ fn commits() {
         &["commit", "--allow-empty", "-m", "side"],
     );
     let side = git(&world.repository, &["rev-parse", "HEAD"]);
+    git(&world.repository, &["switch", "--quiet", "main"]);
     let service = world.serve();
     let mut caller = world.call(&service);
-    let absent = "0123456789abcdef0123456789abcdef01234567";
-    for (id, commit, name) in [
-        ("absent", absent, "commit-unknown"),
-        ("tag", tag.as_str(), "commit-unknown"),
-        ("side", side.as_str(), "commit-not-on-base"),
-    ] {
-        let refused = refusal("make", id, name);
-        assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
-        assert_eq!(
-            caller.answer(&look(id)),
-            format!(
-                r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"{id}","state":"refused","commit":"{commit}","refusal":"{name}"}}"#
-            )
-        );
-        assert_eq!(caller.answer(&make(id, "refresh", commit)), refused);
+    let mut refused = |id: &str, commit: &str, name: &str| {
+        for _ in 0..2 {
+            assert_eq!(
+                caller.answer(&make(id, "refresh", commit)),
+                refusal("make", id, name)
+            );
+            assert_eq!(
+                caller.answer(&look(id)),
+                format!(
+                    r#"{{"version":1,"service":"worktree","ok":true,"order":"look","id":"{id}","state":"interrupted","commit":"{commit}"}}"#
+                )
+            );
+        }
         assert_eq!(
             caller.answer(&finish(id)),
             refusal("finish", id, "tree-not-ready")
         );
         world.has_no_record(id);
-    }
+    };
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    refused("absent", absent, "commit-unknown");
+    refused("tag", &tag, "commit-unknown");
+    let store = world.repository.join(".git/objects");
+    let object = store.join(&side[..2]).join(&side[2..]);
+    let away = world.base().join("away");
+    std::fs::rename(&object, &away).unwrap();
+    refused("side", &side, "commit-unknown");
+    std::fs::rename(&away, &object).unwrap();
+    refused("side", &side, "commit-not-on-base");
     git(
         &world.repository,
         &["push", "--quiet", "origin", "side:main"],
     );
+    let made = caller.answer(&make("side", "refresh", &side));
+    assert_eq!(state(&made), "made", "{made}");
+    assert_eq!(caller.answer(&make("side", "refresh", &side)), made);
     assert_eq!(
-        caller.answer(&make("side", "refresh", &side)),
-        refusal("make", "side", "commit-not-on-base"),
-        "the first answer stays"
+        caller.answer(&make("side", "refresh", absent)),
+        refusal("make", "side", "id-has-other-content")
     );
-    assert_eq!(caller.state(&make("side-2", "refresh", &side)), "made");
 }
 
 fn somebody_else() {
@@ -1191,9 +1202,16 @@ fn somebody_else() {
     let mut caller = world.call(&service);
     assert_eq!(caller.state(&look("theirs")), "id-unknown");
     assert_eq!(caller.state(&finish("theirs")), "id-unknown");
-    assert_eq!(caller.state(&world.make("theirs")), "id-taken");
-    assert_eq!(caller.state(&finish("theirs")), "tree-not-ready");
-    assert_eq!(world.records("theirs")[0]["lifecycle"], "active");
+    for _ in 0..2 {
+        assert_eq!(caller.state(&world.make("theirs")), "id-taken");
+        assert_eq!(caller.state(&look("theirs")), "interrupted");
+        assert_eq!(caller.state(&finish("theirs")), "tree-not-ready");
+        assert_eq!(world.records("theirs")[0]["lifecycle"], "active");
+    }
+    world.ok(&["finish", world.tree("theirs").to_str().unwrap()]);
+    world.ok(&["gc", "--repo", repository, "--apply", "--id", "theirs"]);
+    let made = caller.answer(&world.make("theirs"));
+    world.assert_one_tree("theirs", &made);
 
     // The id of a tree of this right that was removed and then used by somebody else.
     caller.answer(&world.make("mine"));

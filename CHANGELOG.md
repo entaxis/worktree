@@ -15,6 +15,8 @@
   later alone (`system-not-supported`).
   `docs/orders.md` is the protocol, `orders/1`. The registry gets the tables `typed_orders_1` and
   `typed_steps_1` at the first start of the service; its version does not change.
+- `worktree serve` saves no refusal. An order that was refused goes on when it is sent again with the same id
+  and nothing stands against it any more.
 - An order of `worktree serve` is refused as `service-failed`, and goes on when it is sent again, when a Git
   call ended without an answer of Git, or could not read the repository when it looked for a commit.
   `b10x-worktree` has `without_answer` for such a refusal.

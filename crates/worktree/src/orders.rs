@@ -37,8 +37,6 @@ pub trait OrderPort: Send + Sync {
     fn find_order(&self, id: &OrderName) -> Result<Option<OrderRecord>, Refusal>;
     /// Record where the tree of an unanswered `make` stands.
     fn record_made(&self, id: &OrderName, path: &Path) -> Result<(), Refusal>;
-    /// Record the refusal that ends an unanswered `make` for good.
-    fn record_make_refused(&self, id: &OrderName, refusal: OrderRefusal) -> Result<(), Refusal>;
     /// Save when a `finish` was ordered, or with `None` that it was refused.
     fn save_finish(&self, id: &OrderName, now: Option<i64>) -> Result<(), Refusal>;
     /// Record the commit the tree was finished at.
@@ -372,20 +370,10 @@ where
         if let Some(answer) = saved.make_answer() {
             return Ok(answer);
         }
-        match self.carry_out(&saved) {
-            Ok(path) => {
-                registry.record_made(id, &path).map_err(Stop::failed)?;
-                saved.path = Some(path);
-                Ok(OrderAnswer::of(OrderKind::Make, &saved, OrderState::Made))
-            }
-            Err(Stop::Refused(refusal, reason)) if refusal.ends_a_make() => {
-                registry
-                    .record_make_refused(id, refusal)
-                    .map_err(Stop::failed)?;
-                Err(Stop::Refused(refusal, reason))
-            }
-            Err(stop) => Err(stop),
-        }
+        let path = self.carry_out(&saved)?;
+        registry.record_made(id, &path).map_err(Stop::failed)?;
+        saved.path = Some(path);
+        Ok(OrderAnswer::of(OrderKind::Make, &saved, OrderState::Made))
     }
 
     /// Bring the tree of `saved` to stand, from wherever an earlier try left it.
@@ -491,9 +479,6 @@ where
     }
 
     fn state(&self, saved: &OrderRecord) -> Result<OrderState, Stop> {
-        if saved.refusal.is_some() {
-            return Ok(OrderState::Refused);
-        }
         if self.is_running(&saved.id) {
             return Ok(OrderState::Running);
         }

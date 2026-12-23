@@ -3,14 +3,13 @@
 use crate::{SqliteRegistry, changed, database_error, path_text};
 use b10x_worktree::OrderPort;
 use b10x_worktree_domain::{
-    CommitId, OrderName, OrderRecord, OrderRefusal, Refusal, ShownFile, StepKind, StepRecord,
-    StepResult,
+    CommitId, OrderName, OrderRecord, Refusal, ShownFile, StepKind, StepRecord, StepResult,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const COLUMNS: &str = "id,repository_root,purpose,commit_id,saved_at,path,refusal,finish_saved_at,\
-                       head,from_id,parent_id";
+const COLUMNS: &str =
+    "id,repository_root,purpose,commit_id,saved_at,path,finish_saved_at,head,from_id,parent_id";
 const STEP_COLUMNS: &str = "id,repository_root,kind,tree,purpose,saved_at,base_id,taken_id,\
                             commit_id,conflict,ignored,ended,shown_path,shown_length,shown_sha256";
 
@@ -28,7 +27,6 @@ impl SqliteRegistry {
                    commit_id TEXT NOT NULL,
                    saved_at INTEGER NOT NULL,
                    path TEXT,
-                   refusal TEXT,
                    finish_saved_at INTEGER,
                    head TEXT,
                    from_id TEXT,
@@ -87,25 +85,10 @@ impl OrderPort for SqliteRegistry {
     fn record_made(&self, id: &OrderName, path: &Path) -> Result<(), Refusal> {
         changed(
             self.connection()?.execute(
-                "UPDATE typed_orders_1 SET path=?2
-                 WHERE id=?1 AND path IS NULL AND refusal IS NULL",
+                "UPDATE typed_orders_1 SET path=?2 WHERE id=?1 AND path IS NULL",
                 params![id.as_str(), path_text(path)?],
             ),
             "record-made",
-        )
-    }
-
-    fn record_make_refused(&self, id: &OrderName, refusal: OrderRefusal) -> Result<(), Refusal> {
-        let stored = refusal.stored().ok_or_else(|| {
-            Refusal::new("order-refusal-not-lasting", "this refusal ends no `make`")
-        })?;
-        changed(
-            self.connection()?.execute(
-                "UPDATE typed_orders_1 SET refusal=?2
-                 WHERE id=?1 AND path IS NULL AND refusal IS NULL",
-                params![id.as_str(), stored],
-            ),
-            "record-make-refused",
         )
     }
 
@@ -283,10 +266,9 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    (row.get::<_, Option<String>>(9)?, row.get::<_, String>(10)?),
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    (row.get::<_, Option<String>>(8)?, row.get::<_, String>(9)?),
                 ))
             },
         )
@@ -299,7 +281,6 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
                 commit,
                 saved_at,
                 path,
-                refusal,
                 finish_saved_at,
                 head,
                 (from, parent),
@@ -321,11 +302,6 @@ fn find(connection: &Connection, id: &OrderName) -> Result<Option<OrderRecord>, 
                     parent: CommitId::new(parent).ok_or_else(|| unreadable("parent"))?,
                     saved_at,
                     path: path.map(PathBuf::from),
-                    refusal: refusal
-                        .map(|stored| {
-                            OrderRefusal::from_stored(&stored).ok_or_else(|| unreadable("refusal"))
-                        })
-                        .transpose()?,
                     finish_saved_at,
                     head,
                 })
@@ -453,11 +429,6 @@ mod tests {
             assert!(registry.save_finish(&id, Some(8)).is_err(), "no tree yet");
             registry.record_made(&id, Path::new("/tree")).unwrap();
             assert!(registry.record_made(&id, Path::new("/other")).is_err());
-            assert!(
-                registry
-                    .record_make_refused(&id, OrderRefusal::CommitUnknown)
-                    .is_err()
-            );
             registry.save_finish(&id, Some(8)).unwrap();
         }
         let registry = SqliteRegistry::open(&path).unwrap();

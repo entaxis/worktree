@@ -139,15 +139,15 @@ one that another order has or that is `null`.
 ```json
 {"version":1,"service":"worktree","ok":true,"order":"make","id":"change-17","state":"made","commit":"0123456789abcdef0123456789abcdef01234567","path":"/srv/trees/example/change-17"}
 {"version":1,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"0123456789abcdef0123456789abcdef01234567","head":"89abcdef0123456789abcdef0123456789abcdef","path":"/srv/trees/example/change-17"}
-{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-18","state":"refused","commit":"0123456789abcdef0123456789abcdef01234567","refusal":"commit-not-on-base"}
+{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-18","state":"interrupted","commit":"0123456789abcdef0123456789abcdef01234567"}
 {"version":1,"service":"worktree","ok":false,"order":"make","id":"change-17","refusal":"id-has-other-content"}
 {"version":1,"service":"worktree","ok":true,"order":"keep","id":"change-17-kept","state":"kept","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"456789abcdef0123456789abcdef0123456789ab","ignored":2}
 {"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
 The fields come in this order and without spaces: `version`, `service`, `ok`, `order`, `id`, and then with
-`ok` true `state`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length`, `sha256` and
-`refusal`, as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
+`ok` true `state`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length` and `sha256`,
+as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
 `length` are integers, `ok` is a boolean, the others are strings. `service` is always `worktree`; an order
 does not carry it. `order` and `id` are absent where the line did not hold readable ones. A string escapes
 only what JSON demands.
@@ -173,7 +173,6 @@ only what JSON demands.
 | `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. |
 | `finished` | `finish`, `look` | The tree is finished. `head` is the commit it stood at. |
 | `removed` | `look` | The tree was finished or retired and is gone. |
-| `refused` | `look` | The `make` was refused for good; `refusal` says why. |
 
 | `refusal` | Answers | Meaning |
 | --- | --- | --- |
@@ -236,9 +235,9 @@ Both lists are closed. A refusal carries no text besides its name.
 - `show` saves its first answer with the `join` and is no order of its own.
 - The same `make` gets the first answer again, octet for octet, whatever became of the tree since. It
   gets `running` while the first one is being carried out.
-- `id-taken`, `commit-unknown` and `commit-not-on-base` are first answers too: they are saved, and
-  another try takes a new id. After every other refusal of a `make` that was saved the order stays open,
-  and `look` says `interrupted`.
+- The answers `made`, `finished`, `kept`, `joined`, `conflict` and `shown` are kept, and no refusal is. After
+  a refusal of a `make` that was saved, `commit-unknown`, `commit-not-on-base` and `id-taken` included, the
+  order stays open, `look` says `interrupted`, and the same order tries again.
 - An id that was saved for another repository is not saved again: every `make` with it is `id-taken`, and
   `look` and `finish` say `id-unknown`.
 - An id is never free again: no order and no command deletes a saved one.
@@ -460,9 +459,9 @@ The orders are two tables of the registry, `typed_orders_1` and `typed_steps_1`,
 its first start; no other command reads or writes them, and the registry's version does not change. A row of
 the first is a `make`. It holds the id, the repository, the purpose, the commit, the id in `from`, the parent
 of what is kept from the tree, the time it was saved, and then what is known: the tree's path once it is
-made, the lasting refusal, the time a `finish` was saved, and the commit the tree was finished at. A row of
-the second is a `keep` or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes,
-and then the commit it made, that this ended it, and the file that shows it.
+made, the time a `finish` was saved, and the commit the tree was finished at. A row of the second is a `keep`
+or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes, and then the commit it
+made, that this ended it, and the file that shows it.
 A tree made on an order is an ordinary record of the registry with the owner `typed-order` and the
 order's time as its creation time; only a record with both is the order's own.
 
