@@ -27,6 +27,13 @@ pub const FILTER_IN_TREE: &str = "filter-in-tree";
 pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
 /// Refusal code of a Git call that did not end within the time limit of a service for orders.
 pub const TIME_LIMIT: &str = "git-time-limit";
+/// Refusal code of a tree whose files are larger together than the settings of a service for
+/// orders allow.
+pub const TREE_TOO_LARGE: &str = "tree-too-large";
+/// Refusal code of a tree with directories so deep that Git leaves them out.
+pub const TREE_TOO_DEEP: &str = "tree-too-deep";
+/// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
+pub const FILE_NOT_REGULAR: &str = "file-not-regular";
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {
@@ -98,6 +105,17 @@ pub trait GitPort: Send + Sync {
                 "this Git adapter cannot read the filters of {}",
                 repository.display()
             ),
+        ))
+    }
+    /// Refuse the tree at `tree` as [`FILE_NOT_REGULAR`] when it holds a `.gitignore`, a
+    /// `.gitattributes`, a `.gitmodules`, a `.worktreekeep` or a `.git` of its own that is no
+    /// regular file, as [`TREE_TOO_LARGE`] when its files are larger together than `largest`
+    /// bytes, and as [`TREE_TOO_DEEP`] when Git would leave out its deepest directories. No file
+    /// is read. The default refuses.
+    fn require_finishable(&self, tree: &Path, _largest: u64) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "tree-size-unsupported",
+            format!("this Git adapter cannot measure {}", tree.display()),
         ))
     }
     /// Refresh advertisements and return exact remote refs containing the commit.

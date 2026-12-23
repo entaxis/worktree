@@ -16,6 +16,7 @@
 //! consulted again immediately before each one. `archive` reads the keep file through
 //! [`KeepSnapshot`]: a kept path is never build layout.
 
+use crate::beneath::open_file;
 use crate::tree::ManagedTree;
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CACHEDIR_TAG_SIGNATURE, CARGO_MANIFEST, CARGO_PROFILE_DEPS,
@@ -443,7 +444,7 @@ const ANCHOR_BEYOND: usize = 1024;
 
 /// The shortest path Git cannot name (`PATH_MAX` on Linux): Git's exclude engine lists nothing
 /// at or past it, so no keep pattern's verdict on such a path is known.
-const GIT_PATH_LIMIT: usize = 4096;
+pub(crate) const GIT_PATH_LIMIT: usize = 4096;
 
 /// A directory as the walks below a tree reach it: by its path, or, where that path would grow
 /// past `PATH_MAX`, by a path relative to a directory held open, so a tree a test nested deeper
@@ -632,9 +633,13 @@ fn keep_file(path: &Path, named: &Path) -> Result<Option<Vec<u8>>, Refusal> {
         Ok(metadata) if metadata.is_symlink() => Err(invalid(&"is a symbolic link")),
         Ok(metadata) if metadata.is_dir() => Err(invalid(&"is a directory")),
         Ok(metadata) if !metadata.is_file() => Err(invalid(&"is not a regular file")),
-        Ok(_) => std::fs::read(path)
-            .map(Some)
-            .map_err(|error| invalid(&format_args!("cannot be read: {error}"))),
+        Ok(_) => {
+            let mut bytes = Vec::new();
+            open_file(path)
+                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .map_err(|error| invalid(&format_args!("cannot be read: {error}")))?;
+            Ok(Some(bytes))
+        }
     }
 }
 
@@ -1498,12 +1503,8 @@ fn holds_profile(path: &Path) -> Result<bool, Refusal> {
 }
 
 fn cache_tagged(directory: &Path) -> bool {
-    let tag = directory.join(CACHEDIR_TAG_FILE);
-    if !regular_file(&tag) {
-        return false;
-    }
     let mut head = vec![0; CACHEDIR_TAG_SIGNATURE.len()];
-    std::fs::File::open(&tag)
+    open_file(&directory.join(CACHEDIR_TAG_FILE))
         .and_then(|mut file| file.read_exact(&mut head))
         .is_ok_and(|()| is_cache_tag(&head))
 }

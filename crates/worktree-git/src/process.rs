@@ -67,6 +67,21 @@ impl<T> Ended<T> {
     }
 }
 
+impl<T> Ended<Result<T, Refusal>> {
+    /// What was taken, or why nothing was. That comes before how the process ended, which may
+    /// have ended only because nobody read its output any more.
+    pub(crate) fn taken(self) -> Result<T, Refusal> {
+        let taken = self.taken?;
+        Ended {
+            status: self.status,
+            taken,
+            errors: self.errors,
+            fed: self.fed,
+        }
+        .success()
+    }
+}
+
 fn failed(message: &str) -> Refusal {
     Refusal::new("git-command-failed", message)
 }

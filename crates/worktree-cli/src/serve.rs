@@ -70,6 +70,7 @@ struct Settings {
     trees: NonZeroUsize,
     filters: BTreeSet<String>,
     git_seconds: NonZeroU64,
+    tree_bytes: NonZeroU64,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -387,6 +388,7 @@ fn desk(settings: &Settings, state: &Path) -> Result<Desk> {
         &settings.repository,
         GitRevision::new(settings.base.clone()).map_err(anyhow::Error::new)?,
         settings.trees,
+        settings.tree_bytes,
         report,
     )
     .map_err(anyhow::Error::new)

@@ -1,5 +1,6 @@
 //! State that `git status` does not report but that removing the tree would destroy.
 
+use crate::beneath;
 use crate::tree::ManagedTree;
 use b10x_worktree_domain::Refusal;
 use std::path::{Path, PathBuf};
@@ -20,12 +21,7 @@ pub(crate) fn require_none(
     require_no_index_flags(tree)?;
     require_staged_content_on_disk(tree)?;
     require_no_per_worktree_refs(tree)?;
-    let worktree = tree.path();
-    let covered = covered()?
-        .into_iter()
-        .map(|root| worktree.join(root))
-        .collect::<Vec<_>>();
-    require_no_nested_dot_git(worktree, worktree, &covered)
+    require_no_nested_dot_git(tree.path(), &covered()?)
 }
 
 fn hidden(path: &[u8], reason: &str) -> Refusal {
@@ -103,39 +99,25 @@ fn require_no_per_worktree_refs(tree: &ManagedTree) -> Result<(), Refusal> {
 
 /// Git lists nothing below a directory or file named `.git`, but removal deletes it.
 ///
-/// A directory in `covered` (absolute) is a nested repository root a verified archive images
-/// byte for byte; it is not descended into.
-fn require_no_nested_dot_git(
-    root: &Path,
-    directory: &Path,
-    covered: &[PathBuf],
-) -> Result<(), Refusal> {
-    let unreadable = |error: std::io::Error| {
-        Refusal::new(
-            "worktree-state-unreadable",
-            format!("{}: {error}", directory.display()),
-        )
-    };
-    for entry in std::fs::read_dir(directory).map_err(unreadable)? {
-        let entry = entry.map_err(unreadable)?;
-        let path = entry.path();
-        if covered.contains(&path) {
-            continue;
+/// A directory in `covered` (relative to `root`) is a nested repository root a verified archive
+/// images byte for byte; it is not descended into. Neither does Git list anything in a directory
+/// deeper than it can look, so a tree with one is refused as well.
+fn require_no_nested_dot_git(root: &Path, covered: &[PathBuf]) -> Result<(), Refusal> {
+    let extent = beneath::walk(root, Path::new(""), |path, entry| {
+        if covered.iter().any(|root| root == path) || path == Path::new(".git") {
+            return Ok(false);
         }
         if entry.file_name() == ".git" {
-            if directory == root {
-                continue;
-            }
-            let relative = path.strip_prefix(root).unwrap_or(&path);
             return Err(hidden(
-                relative.as_os_str().as_encoded_bytes(),
+                path.as_os_str().as_encoded_bytes(),
                 "Git neither lists nor archives anything below a nested .git, and removal would \
                  delete it",
             ));
         }
-        if entry.file_type().map_err(unreadable)?.is_dir() {
-            require_no_nested_dot_git(root, &path, covered)?;
-        }
-    }
-    Ok(())
+        entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .map_err(|error| beneath::unreadable(&root.join(path), &error))
+    })?;
+    extent.require_within_git(root)
 }

@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); 29] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -67,6 +67,9 @@ fn main() -> ExitCode {
         ("one_service_serves_a_registry", one_service),
         ("a_service_without_descriptors_goes_on", no_descriptor),
         ("a_handshake_has_ten_seconds", slow_handshake),
+        ("a_file_git_would_wait_at_is_refused", no_regular_files),
+        ("a_deep_tree_is_kept_whole_or_refused", deep_tree),
+        ("a_tree_has_a_largest_size", tree_size),
         ("two_orders_do_not_take_one_place", last_place),
         ("no_hook_starts", no_hooks),
         ("a_filter_is_named_by_an_absolute_path", filters),
@@ -402,7 +405,7 @@ impl World {
             format!(
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
                  base = 'refs/remotes/origin/main'\ntrees = {trees}\nfilters = []\n\
-                 git_seconds = 1000\n\
+                 git_seconds = 1000\ntree_bytes = 1000000\n\
                  certificate = '{}'\nkey = '{}'\n\
                  client_ca = '{}'\nclient_name = '{RIGHT}'\n",
                 self.repository.display(),
@@ -572,6 +575,16 @@ impl World {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|name| name == id || name.starts_with(&format!("{id}.")))
             .collect()
+    }
+
+    /// The patch the one archive of `id` holds.
+    fn patch(&self, id: &str) -> String {
+        assert_eq!(self.archives(id), [id]);
+        let archive = self.base().join("state/worktree/archives/demo").join(id);
+        let manifest = std::fs::read(archive.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        let patch = manifest["patch"]["file"].as_str().unwrap();
+        std::fs::read_to_string(archive.join(patch)).unwrap()
     }
 
     /// Commit a program at `path` that records its start, and publish the commit.
@@ -1477,6 +1490,118 @@ fn slow_handshake() {
     }
     assert!(begun.elapsed() > Duration::from_secs(8), "it ended early");
     assert_eq!(world.call(&service).state(&look("a")), "id-unknown");
+}
+
+fn pipe(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Git and this tool read these files wherever they lie, and a pipe would never end.
+fn no_regular_files() {
+    let world = World::new();
+    world.change_setting("git_seconds = 1000", "git_seconds = 10");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let inner = world.tree("a").join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join("note"), "kept\n").unwrap();
+    let refused = refusal("finish", "a", "file-not-regular");
+    for name in [
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".worktreekeep",
+    ] {
+        let path = inner.join(name);
+        pipe(&path);
+        assert_eq!(caller.answer(&finish("a")), refused, "{name}");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("note", &path).unwrap();
+        assert_eq!(caller.answer(&finish("a")), refused, "{name}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    let entry = world.tree("a").join(".git");
+    let kept = std::fs::read(&entry).unwrap();
+    std::fs::remove_file(&entry).unwrap();
+    pipe(&entry);
+    assert_eq!(caller.answer(&finish("a")), refused);
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::write(&entry, kept).unwrap();
+    assert_eq!(caller.state(&look("a")), "made");
+    assert_eq!(world.archives("a"), [] as [String; 0]);
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert!(world.patch("a").contains("+kept\n"));
+}
+
+/// Git holds one descriptor per level and says nothing of a level it cannot open.
+#[cfg(target_os = "linux")]
+fn deep_tree() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let top = world.tree("a").join("d");
+    let bottom = top.join(vec!["d"; 999].join("/"));
+    std::fs::create_dir_all(&bottom).unwrap();
+    std::fs::write(bottom.join("deep"), "at the bottom\n").unwrap();
+
+    service.limit_descriptors(512);
+    let refused = refusal("finish", "a", "tree-too-deep");
+    assert_eq!(caller.answer(&finish("a")), refused);
+    assert_eq!(caller.state(&look("a")), "made");
+    service.limit_descriptors(2048);
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert!(world.patch("a").contains("+at the bottom\n"));
+
+    // The command line keeps such a tree as well where Git cannot see to its bottom.
+    let repository = world.repository.to_str().unwrap();
+    let collect = ["gc", "--repo", repository, "--apply", "--id", "a", "--json"];
+    let mut command = Command::new("prlimit");
+    command.arg("--nofile=512:").arg("--");
+    let worktree = world.command(&collect);
+    command
+        .arg(worktree.get_program())
+        .args(worktree.get_args());
+    for (name, value) in worktree.get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
+    let output = command.output().unwrap();
+    assert!(bottom.join("deep").exists(), "{output:?}");
+    // The cleaning of a temporary directory holds one descriptor per level too.
+    let removed = Command::new("rm").arg("-rf").arg(&top).status().unwrap();
+    assert!(removed.success());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deep_tree() {}
+
+fn tree_size() {
+    let world = World::new();
+    world.change_setting("tree_bytes = 1000000", "tree_bytes = 2000");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let refused = refusal("finish", "a", "tree-too-large");
+    let large = world.tree("a").join("large");
+    // One file with a hole, more than the machine could hold in memory.
+    std::fs::File::create(&large)
+        .and_then(|file| file.set_len(1 << 42))
+        .unwrap();
+    assert_eq!(caller.answer(&finish("a")), refused);
+    assert_eq!(caller.state(&look("a")), "made");
+    std::fs::remove_file(&large).unwrap();
+    // Several that are too large together only, one of them where Git does not look.
+    std::fs::write(&large, "x".repeat(1000)).unwrap();
+    let ignored = world.tree("a").join("ignored");
+    std::fs::write(&ignored, "x".repeat(1000)).unwrap();
+    assert_eq!(caller.answer(&finish("a")), refused);
+    std::fs::remove_file(&ignored).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
+    assert!(world.patch("a").contains(&"x".repeat(1000)));
 }
 
 /// Two orders for the last place, the first held at each of its Git calls in turn.

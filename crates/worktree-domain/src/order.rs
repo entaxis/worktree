@@ -250,6 +250,12 @@ pub enum OrderRefusal {
     TreeLocked,
     /// The tree could not be proven recoverable.
     TreeNotFinished,
+    /// The files of the tree are larger together than the settings allow.
+    TreeTooLarge,
+    /// The directories of the tree go deeper than Git looks.
+    TreeTooDeep,
+    /// A file of the tree that Git reads is a link, a pipe or anything else but a file.
+    FileNotRegular,
     /// The tree was retired without an order.
     TreeGone,
     /// A Git call took longer than the settings allow.

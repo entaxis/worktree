@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 mod archive;
+mod beneath;
 mod cache;
 mod creation;
 mod hidden;
@@ -1365,6 +1366,10 @@ impl GitPort for ProcessGit {
 
     fn require_filters(&self, repository: &Path, tree: Option<&Path>) -> Result<(), Refusal> {
         self.only_filters(repository, tree)
+    }
+
+    fn require_finishable(&self, tree: &Path, largest: u64) -> Result<(), Refusal> {
+        beneath::require_finishable(tree, largest)
     }
 
     fn recovery_refs(&self, repository: &Path, head: &str) -> Result<Vec<String>, Refusal> {

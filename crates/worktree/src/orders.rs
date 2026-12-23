@@ -5,15 +5,16 @@
 //! state a kill can leave.
 
 use crate::{
-    CREATION_RUNNING, Clock, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions, GitPort,
-    RegistryPort, TIME_LIMIT, WorktreeManager, require_canonical_policy,
+    CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions,
+    GitPort, RegistryPort, TIME_LIMIT, TREE_TOO_DEEP, TREE_TOO_LARGE, WorktreeManager,
+    require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
     OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, WorkspacePolicy, WorktreeRecord,
 };
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -40,6 +41,7 @@ pub struct OrderDesk<G, R, C> {
     repository: PathBuf,
     base: GitRevision,
     trees: NonZeroUsize,
+    largest: NonZeroU64,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
     report: fn(&OrderName, OrderRefusal, &Refusal),
@@ -94,6 +96,9 @@ impl Stop {
             FILTER_IN_TREE => OrderRefusal::FilterInTree,
             FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
             TIME_LIMIT => OrderRefusal::TimeLimit,
+            TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
+            TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
+            FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,
             _ => otherwise,
         };
         Self::Refused(name, refusal)
@@ -111,8 +116,8 @@ where
     C: Clock,
 {
     /// A desk for the repository at `repository`, whose trees start from commits on `base` and of
-    /// which at most `trees` stand at once. There is no desk while a content filter is set there
-    /// that the Git adapter does not allow.
+    /// which at most `trees` stand at once. A tree is finished up to a size of `largest` bytes.
+    /// There is no desk while a content filter is set there that the Git adapter does not allow.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
@@ -121,6 +126,7 @@ where
         repository: &Path,
         base: GitRevision,
         trees: NonZeroUsize,
+        largest: NonZeroU64,
         report: fn(&OrderName, OrderRefusal, &Refusal),
     ) -> Result<Self, Refusal> {
         require_canonical_policy(&policy)?;
@@ -133,6 +139,7 @@ where
             repository,
             base,
             trees,
+            largest,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
             report,
@@ -472,8 +479,12 @@ where
             discard_cache: false,
             archive: true,
         };
+        // Before anything of the tree is read, by Git or here.
         let finished = self
-            .require_filters(path)
+            .manager
+            .git
+            .require_finishable(path, self.largest.get())
+            .and_then(|()| self.require_filters(path))
             .and_then(|()| self.manager.finish_with(path, options));
         match finished {
             Ok(finished) => finished.evidence.head.ok_or_else(gone),

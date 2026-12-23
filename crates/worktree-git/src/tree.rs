@@ -5,10 +5,12 @@
 //! add` wrote, without Git, and every command gets the administrative directory that comparison
 //! found. No command here looks for its repository in a tree.
 
+use crate::beneath::open_file;
 use crate::{ProcessGit, path_from_git_bytes, process};
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -222,14 +224,14 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
 /// The bytes of a small regular file, read without following a symbolic link at `path`.
 fn small_file(path: &Path) -> Result<Vec<u8>, String> {
     let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-    let metadata = std::fs::symlink_metadata(path).map_err(failed)?;
-    if !metadata.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if metadata.len() > PATH_FILE_LIMIT {
+    let mut bytes = Vec::new();
+    open_file(path)
+        .and_then(|file| file.take(PATH_FILE_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(failed)?;
+    if bytes.len() as u64 > PATH_FILE_LIMIT {
         return Err(format!("{} is too large to name a path", path.display()));
     }
-    std::fs::read(path).map_err(failed)
+    Ok(bytes)
 }
 
 /// The path `contents` is, without the line end Git writes after it.
@@ -377,12 +379,14 @@ fn submodule_head(git_dir: &Path) -> Option<String> {
     if let Ok(loose) = small_file(&git_dir.join(branch)) {
         return object(&loose);
     }
-    std::fs::read_to_string(git_dir.join("packed-refs"))
-        .ok()?
+    BufReader::new(open_file(&git_dir.join("packed-refs")).ok()?)
         .lines()
-        .filter_map(|line| line.split_once(' '))
-        .find(|(_, name)| *name == branch)
-        .and_then(|(id, _)| object(id.as_bytes()))
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let (id, name) = line.split_once(' ')?;
+            (name == branch).then(|| id.to_owned())
+        })
+        .and_then(|id| object(id.as_bytes()))
 }
 
 /// Mark `path` as changed in the working tree in porcelain records, as Git itself would.

@@ -9,6 +9,7 @@
 //! of its root directory and every entry below it, written from and verified against a canonical
 //! listing whose SHA-256 is the image's fingerprint.
 
+use crate::beneath;
 use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git};
 use crate::{AdvertisedTips, ProcessGit, cache};
@@ -305,27 +306,15 @@ fn observe(worktree: &Path, relative: &[u8]) -> Result<Record, Refusal> {
 /// The canonical listing of a nested repository: `root` and every entry below it, symlinks not
 /// followed, sorted by path bytes.
 fn list_root(worktree: &Path, root: &[u8]) -> Result<Vec<Record>, Refusal> {
-    fn walk(worktree: &Path, relative: &[u8], listing: &mut Vec<Record>) -> Result<(), Refusal> {
-        let record = observe(worktree, relative)?;
-        let directory = record.kind == Kind::Directory;
-        listing.push(record);
-        if !directory {
-            return Ok(());
-        }
-        let absolute = worktree.join(OsStr::from_bytes(relative));
-        let unreadable =
-            |error: std::io::Error| io_refusal("worktree-state-unreadable", &absolute, &error);
-        for entry in std::fs::read_dir(&absolute).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let mut child = relative.to_vec();
-            child.push(b'/');
-            child.extend_from_slice(entry.file_name().as_bytes());
-            walk(worktree, &child, listing)?;
-        }
-        Ok(())
+    let mut listing = vec![observe(worktree, root)?];
+    if listing[0].kind == Kind::Directory {
+        beneath::walk(worktree, Path::new(OsStr::from_bytes(root)), |path, _| {
+            let record = observe(worktree, path.as_os_str().as_bytes())?;
+            let directory = record.kind == Kind::Directory;
+            listing.push(record);
+            Ok(directory)
+        })?;
     }
-    let mut listing = Vec::new();
-    walk(worktree, root, &mut listing)?;
     listing.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(listing)
 }
@@ -750,11 +739,18 @@ fn remove_imaged_root(
                 )
                 .map_err(failed)?;
             }
-            for entry in std::fs::read_dir(&absolute).map_err(failed)? {
-                let entry = entry.map_err(failed)?;
+            // The directory is closed before anything below it is removed.
+            let names = std::fs::read_dir(&absolute)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .map_err(failed)?;
+            for name in names {
                 let mut child = relative.to_vec();
                 child.push(b'/');
-                child.extend_from_slice(entry.file_name().as_bytes());
+                child.extend_from_slice(name.as_bytes());
                 remove(worktree, &child, expected, removed, changed)?;
             }
             let again = observe(worktree, relative)?;
@@ -799,12 +795,13 @@ fn remove_imaged_root(
 /// Digest one archive file as it is on disk now.
 fn describe(archive: &Path, name: &str) -> Result<ArchiveFile, Refusal> {
     let path = archive.join(name);
-    let bytes =
-        std::fs::read(&path).map_err(|error| io_refusal("archive-write-failed", &path, &error))?;
+    let (sha256, bytes) = std::fs::File::open(&path)
+        .and_then(hash_reader)
+        .map_err(|error| io_refusal("archive-write-failed", &path, &error))?;
     Ok(ArchiveFile {
         file: name.to_owned(),
-        sha256: sha256_hex(&bytes),
-        bytes: bytes.len() as u64,
+        sha256,
+        bytes,
     })
 }
 
@@ -821,8 +818,8 @@ fn require_file(archive: &Path, file: &ArchiveFile, name: &str) -> Result<(), Re
         ));
     }
     let path = archive.join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let (sha256, bytes) = match std::fs::File::open(&path).and_then(hash_reader) {
+        Ok(found) => found,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Refusal::new(
                 "archive-incomplete",
@@ -831,7 +828,7 @@ fn require_file(archive: &Path, file: &ArchiveFile, name: &str) -> Result<(), Re
         }
         Err(error) => return Err(io_refusal("archive-unreadable", &path, &error)),
     };
-    if bytes.len() as u64 != file.bytes || sha256_hex(&bytes) != file.sha256 {
+    if bytes != file.bytes || sha256 != file.sha256 {
         return Err(Refusal::new(
             "archive-digest-mismatch",
             format!(
@@ -1765,7 +1762,9 @@ fn write_patch(
     if head_tree.trim() == tree {
         return Ok((tree, None, roots, build_output));
     }
-    let patch = run(
+    let patch_path = staging.join(ARCHIVE_PATCH_FILE);
+    let written = patch_path.clone();
+    process::run(
         scratch.git_in(proven, None).args([
             "diff",
             "--binary",
@@ -1780,11 +1779,15 @@ fn write_patch(
             head,
             tree.as_str(),
         ]),
-        None,
-    )?;
-    let patch_path = staging.join(ARCHIVE_PATCH_FILE);
-    std::fs::write(&patch_path, &patch)
-        .map_err(|error| io_refusal("archive-write-failed", &patch_path, &error))?;
+        Input::Nothing,
+        // The file is written as Git writes the patch, so none of it is held in memory.
+        move |mut patch| {
+            Ok(std::fs::File::create_new(&written)
+                .and_then(|mut file| std::io::copy(&mut patch, &mut file))
+                .map_err(|error| io_refusal("archive-write-failed", &written, &error)))
+        },
+    )?
+    .taken()?;
     require_patch_recreates(proven, scratch, head, &patch_path, &tree)?;
     Ok((
         tree,
