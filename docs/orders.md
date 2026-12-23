@@ -283,7 +283,9 @@ prune-archives` deletes no archive of a tree that still stands, so it takes movi
 The `.worktreekeep` files of a tree say which build output its archive holds all the same. The service reads
 65536 bytes of them together, and refuses a tree in which they hold more as `worktreekeep-too-large`. For Git
 each line of one below the root is a pattern with the path of its directory before it. These patterns have the
-same bound together, and the same refusal.
+same bound together, and the same refusal. The one at the root goes to Git as the service read it, in a file
+with mode 600 below `worktree/orders/keep-files/` in the state directory, which is gone when Git has listed
+what it keeps. So the lines the service read decide, whatever the file in the tree holds by then.
 
 None of these refusals is saved. The same `finish` tries again.
 
@@ -487,7 +489,8 @@ order's time as its creation time; only a record with both is the order's own.
 | a ref holds the commit | a commit without a saved answer | saves the answer |
 | `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
 
-A copy a killed `keep` left is deleted at the next start of the service.
+What a killed `keep` or `finish` left in `worktree/orders/keeping/` and `worktree/orders/keep-files/` is
+deleted at the next start of the service.
 
 A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
 locked, nor that it does not.

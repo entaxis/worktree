@@ -34,6 +34,8 @@ use tempfile::NamedTempFile;
 const HELD: &str = "refs/worktree-orders/";
 /// The directory of the copies below that of the service.
 const COPIES: &str = "keeping";
+/// The directory of the keep files Git gets below that of the service.
+pub(crate) const KEEP_FILES: &str = "keep-files";
 /// The directory of the shown files below that of the service.
 const SHOWN: &str = "shown";
 /// The first line of a shown file, with the version of its form.
@@ -54,7 +56,10 @@ const WHOLE_INDEX: [&str; 4] = [
 
 /// Remove the copies an earlier service left when it was killed.
 pub(crate) fn clear_copies(directory: &Path) -> Result<(), Refusal> {
-    remove_directory(&directory.join(COPIES)).map_err(|error| copy_failed(&error))
+    for copies in [COPIES, KEEP_FILES] {
+        remove_directory(&directory.join(copies)).map_err(|error| copy_failed(&error))?;
+    }
+    Ok(())
 }
 
 fn remove_directory(path: &Path) -> IoResult<()> {
@@ -65,7 +70,7 @@ fn remove_directory(path: &Path) -> IoResult<()> {
 }
 
 /// Make the directory `path` for this account alone.
-fn private_directory(path: &Path) -> IoResult<()> {
+pub(crate) fn private_directory(path: &Path) -> IoResult<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

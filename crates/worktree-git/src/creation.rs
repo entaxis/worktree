@@ -35,7 +35,8 @@ pub struct OrderPrograms {
 /// What the adapter for the orders of a program works with.
 #[derive(Debug)]
 pub(crate) struct Orders {
-    /// The directory of the creation locks, of the copies a `keep` makes and of the shown files.
+    /// The directory of the creation locks, of the copies a `keep` makes, of the keep files Git
+    /// gets and of the shown files.
     pub(crate) locks: PathBuf,
     /// What Git may start.
     pub(crate) programs: OrderPrograms,
@@ -115,7 +116,9 @@ impl ProcessGit {
                 format!("PATH has the entry `{}`", entry.display()),
             ));
         }
-        process::serve_orders(limit, path_bytes)?;
+        let files = std::path::absolute(locks.join(crate::work::KEEP_FILES))
+            .map_err(|error| Refusal::new("state-directory-not-found", error.to_string()))?;
+        process::serve_orders(limit, path_bytes, files)?;
         let version = Self::finished(git().arg("version"))?;
         if version.starts_with(b"git version 2.54.") {
             return Err(Refusal::new(

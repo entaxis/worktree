@@ -19,6 +19,7 @@
 use crate::beneath::open_file;
 use crate::process::{self, Paths};
 use crate::tree::ManagedTree;
+use crate::work::private_directory;
 use b10x_worktree::{WORKTREEKEEP_TOO_LARGE, without_answer};
 use b10x_worktree_domain::{
     CACHEDIR_TAG_FILE, CACHEDIR_TAG_SIGNATURE, CARGO_MANIFEST, CARGO_PROFILE_DEPS,
@@ -31,10 +32,11 @@ use b10x_worktree_domain::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use tempfile::NamedTempFile;
 
 /// Classified ignored entries, relative to the tree root.
 #[derive(Default)]
@@ -712,7 +714,12 @@ fn kept_paths(
     scope: Option<&Path>,
     files: &KeepFiles,
 ) -> Result<BTreeSet<PathBuf>, Refusal> {
-    let excludes = exclude_arguments(files)?;
+    // It stands until both listings are over.
+    let own = own_keep_file(files)?;
+    let root = own
+        .as_ref()
+        .map_or(Path::new(KEEP_FILE), NamedTempFile::path);
+    let excludes = exclude_arguments(files, root)?;
     let listing = |directories: bool| -> Result<BTreeSet<PathBuf>, Refusal> {
         let mut args: Vec<OsString> = vec!["ls-files".into(), "-z".into(), "--others".into()];
         args.push("--ignored".into());
@@ -763,18 +770,42 @@ fn kept_paths(
     Ok(kept)
 }
 
-/// The arguments that make Git's exclude engine read the keep files: the root's through
-/// `--exclude-from`, which Git ranks lowest, and each nested one's lines, shallow to deep, as
-/// `--exclude` patterns, which Git ranks highest, the last matching one deciding. A
+/// The keep file of the root as it was read, in a file of a process that serves orders, which Git
+/// gets in the place of the one in the tree. The file is gone with the value. Any other process has
+/// none.
+fn own_keep_file(files: &KeepFiles) -> Result<Option<NamedTempFile>, Refusal> {
+    let (Some(directory), Some(text)) = (process::own_files(), files.get(Path::new(KEEP_FILE)))
+    else {
+        return Ok(None);
+    };
+    let write = || {
+        private_directory(directory)?;
+        let mut file = NamedTempFile::new_in(directory)?;
+        file.write_all(text)?;
+        Ok(file)
+    };
+    write().map(Some).map_err(|error: std::io::Error| {
+        Refusal::new(
+            "keep-file-not-copied",
+            format!("{}: {error}", directory.display()),
+        )
+    })
+}
+
+/// The arguments that make Git's exclude engine read the keep files: the root's, which stands at
+/// `root`, through `--exclude-from`, which Git ranks lowest, and each nested one's lines, shallow to
+/// deep, as `--exclude` patterns, which Git ranks highest, the last matching one deciding. A
 /// nested file's lines are rewritten to match relative to its own directory as a `.gitignore`
 /// there would ([`nested_patterns`]), so a deeper file keeps a path a shallower one negates, and
 /// its own negation lines, which would take a keep away, are left out. The patterns have no more
 /// bytes together than this process has a [limit](keep_files_limit) for.
-fn exclude_arguments(files: &KeepFiles) -> Result<Vec<OsString>, Refusal> {
+fn exclude_arguments(files: &KeepFiles, root: &Path) -> Result<Vec<OsString>, Refusal> {
     let mut left = keep_files_limit();
     let mut args = Vec::new();
     if files.contains_key(Path::new(KEEP_FILE)) {
-        args.push(OsString::from(format!("--exclude-from={KEEP_FILE}")));
+        let mut argument = OsString::from("--exclude-from=");
+        argument.push(root);
+        args.push(argument);
     }
     let mut nested: Vec<(&PathBuf, &Vec<u8>)> = files
         .iter()

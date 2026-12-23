@@ -377,8 +377,9 @@ for that refusal too, so a part of a listing is never read as the whole.
 
 A file or directory an archive takes from a tree is opened below its root, directory by directory and
 without following a link (`beneath.rs`). Git gets the file that is held open, not the file's path, and
-`write_patch` copies the patch from Git into its file. [Typed orders](orders.md) holds the protocol and
-every state a kill can leave.
+`write_patch` copies the patch from Git into its file. A process that serves orders gives Git the root's keep
+file as it read it, in a file of its own (`own_keep_file`), and names none of the tree. [Typed
+orders](orders.md) holds the protocol and every state a kill can leave.
 
 ### Seeding the Cargo target
 

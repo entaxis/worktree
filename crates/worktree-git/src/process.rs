@@ -18,6 +18,7 @@ use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT, TREE_PATHS_
 use b10x_worktree_domain::Refusal;
 use std::io::{Error, ErrorKind, PipeReader, PipeWriter, Read, Result as IoResult, Write as _};
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -29,6 +30,8 @@ struct Bounds {
     limit: Duration,
     /// The most bytes the paths may have together that one listing or one walk finds.
     paths: NonZeroU64,
+    /// Where the process puts what Git is to read as a file.
+    files: PathBuf,
 }
 
 static BOUNDS: OnceLock<Bounds> = OnceLock::new();
@@ -37,14 +40,29 @@ static BOUNDS: OnceLock<Bounds> = OnceLock::new();
 const ERRORS: u64 = 64 * 1024;
 
 /// From now on this process serves orders. `limit` is the longest a Git call of it may take, and
-/// `paths` the most bytes of paths it takes from one listing or finds in one walk.
-pub(crate) fn serve_orders(limit: Duration, paths: NonZeroU64) -> Result<(), Refusal> {
-    BOUNDS.set(Bounds { limit, paths }).map_err(|_| {
+/// `paths` the most bytes of paths it takes from one listing or finds in one walk. What it writes for
+/// Git to read as a file goes into the directory `files`.
+pub(crate) fn serve_orders(
+    limit: Duration,
+    paths: NonZeroU64,
+    files: PathBuf,
+) -> Result<(), Refusal> {
+    let bounds = Bounds {
+        limit,
+        paths,
+        files,
+    };
+    BOUNDS.set(bounds).map_err(|_| {
         Refusal::new(
             "orders-already-served",
             "this process already has an adapter for orders",
         )
     })
+}
+
+/// Where a process that serves orders puts what Git is to read as a file.
+pub(crate) fn own_files() -> Option<&'static Path> {
+    BOUNDS.get().map(|bounds| bounds.files.as_path())
 }
 
 /// Whether this process serves orders.

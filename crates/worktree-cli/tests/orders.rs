@@ -36,7 +36,8 @@ const STEP: &str = "WORKTREE_TEST_GIT_STEP";
 const COUNT: &str = "WORKTREE_TEST_GIT_COUNT";
 /// Where the stand-in waits for the test.
 const GATE: &str = "WORKTREE_TEST_GATE";
-/// The directory of a tree that a link takes the place of while Git hashes files.
+/// The directory of a tree that a link takes the place of while Git hashes files, or the file of
+/// one that holds something else while Git lists what is kept.
 const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
 /// The directory of a tree that is filled during an order.
 const FILLED: &str = "WORKTREE_TEST_FILLED";
@@ -83,6 +84,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_tree_has_a_largest_size", tree_size),
     ("the_keep_files_of_a_tree_have_a_bound", keep_files),
     ("the_patterns_of_keep_files_have_the_bound", keep_patterns),
+    ("git_gets_the_keep_file_that_was_read", keep_file_read),
     (
         "a_link_in_the_place_of_a_directory_is_not_followed",
         swapped,
@@ -250,6 +252,15 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             kill_the_service();
         }
         "swap" if args.iter().any(|arg| arg == "hash-object") => return swap_and_hash(args),
+        "keeps" => {
+            if let Some(file) = args.iter().find_map(|arg| {
+                let arg = arg.to_str().unwrap_or_default();
+                arg.strip_prefix("--exclude-from=")
+            }) {
+                return list_kept(args, Path::new(file));
+            }
+            return real(args);
+        }
         "patch"
             if ["diff", "--binary"]
                 .iter()
@@ -379,6 +390,29 @@ fn swap_and_hash(args: &[OsString]) -> ExitCode {
     std::fs::remove_file(&place).unwrap();
     std::fs::rename(away, place).unwrap();
     ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
+}
+
+/// Let the file of [`SWAPPED`] hold another line while Git lists what is kept, and note the modes
+/// of the directory and of the `file` Git reads, with its path.
+fn list_kept(args: &[OsString], file: &Path) -> ExitCode {
+    let mode = |path: &Path| {
+        std::fs::metadata(path).map_or(0, |found| {
+            std::os::unix::fs::PermissionsExt::mode(&found.permissions()) & 0o7777
+        })
+    };
+    let modes = [mode(file.parent().unwrap()), mode(file)];
+    let mut noted = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::var_os(COUNT).unwrap())
+        .unwrap();
+    writeln!(noted, "{:o} {:o} {}", modes[0], modes[1], file.display()).unwrap();
+    let place = PathBuf::from(std::env::var_os(SWAPPED).unwrap());
+    let own = std::fs::read(&place).unwrap();
+    std::fs::write(&place, "nothing\n").unwrap();
+    let ended = real(args);
+    std::fs::write(&place, own).unwrap();
+    ended
 }
 
 fn real(args: &[OsString]) -> ExitCode {
@@ -1304,6 +1338,7 @@ fn finish_kills() {
             let service = world.serve();
             assert_eq!(world.call(&service).state(&world.make(id)), "made");
             std::fs::write(world.tree(id).join("note"), "kept\n").unwrap();
+            std::fs::write(world.tree(id).join(".worktreekeep"), "note\n").unwrap();
         },
         finish,
         |id, caller| {
@@ -1316,6 +1351,11 @@ fn finish_kills() {
             assert_eq!(world.archives(id), [id], "one archive, none set aside");
             let note = std::fs::read_to_string(world.tree(id).join("note")).unwrap();
             assert_eq!(note, "kept\n");
+            let files = world.base().join("state/worktree/orders/keep-files");
+            // An archive that stands by then is used as it is, and no file is made for Git.
+            if let Ok(files) = std::fs::read_dir(files) {
+                assert_eq!(files.count(), 0);
+            }
         },
     );
 }
@@ -2078,6 +2118,50 @@ fn keep_patterns() {
     }
     std::fs::write(&file, "a\n".repeat(32)).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+/// What the service read is what an archive holds, whatever stands in the file when Git lists.
+fn keep_file_read() {
+    let world = World::new();
+    let service = world.serve();
+    assert_eq!(world.call(&service).state(&world.make("a")), "made");
+    drop(service);
+    let tree = world.tree("a");
+    for (path, content) in [
+        (".worktreekeep", "/target/debug/deps/libkept.rlib\n"),
+        (
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        ),
+        ("target/debug/.fingerprint/one/dep-lib", "x"),
+        ("target/debug/deps/libkept.rlib", "of the kept one\n"),
+        ("target/debug/deps/libother.rlib", "of the other one\n"),
+    ] {
+        work::write(&tree.join(path), content);
+    }
+    let mut command = world.service("keeps");
+    command.env(SWAPPED, tree.join(".worktreekeep"));
+    let service = World::listening(command).unwrap();
+    assert_eq!(world.call(&service).state(&finish("a")), "finished");
+    let patch = world.patch("a");
+    assert!(patch.contains("+of the kept one\n"), "{patch}");
+    assert!(!patch.contains("of the other one"), "{patch}");
+
+    // Git read a file of the service, which is gone with the order.
+    let own = world.base().join("state/worktree/orders/keep-files");
+    let noted = std::fs::read_to_string(world.base().join("count")).unwrap();
+    assert!(!noted.is_empty());
+    for line in noted.lines() {
+        let path = line.strip_prefix("700 600 ").expect(line);
+        assert_eq!(Path::new(path).parent().unwrap(), own);
+    }
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    drop(service);
+
+    // One that a kill leaves goes at the next start.
+    std::fs::write(own.join("left"), "").unwrap();
+    let _service = world.serve();
+    assert!(!own.join("left").exists());
 }
 
 fn tree_size() {

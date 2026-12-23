@@ -28,7 +28,8 @@
   gives way to a new connection. 64 connections are open at once, those that are being closed included.
 - `finish` of `worktree serve` is refused as `archives-set-aside` while three archives of its tree are set
   aside, and as `worktreekeep-too-large` when the `.worktreekeep` files of the tree hold more than 65536 bytes
-  together, or the patterns of the nested ones, each with the path of its directory, have more.
+  together, or the patterns of the nested ones, each with the path of its directory, have more. Git gets the
+  one at the root in a file of the service, as the service read it.
 - `worktree serve` keeps what changed in a tree as one commit (`keep`), joins the last kept commit with the
   base branch as one commit on top of it or as a conflict a new tree can take (`join`), and writes what a
   join changes into one file (`show`). A `make` starts a tree from a kept commit or from a conflict by the id
