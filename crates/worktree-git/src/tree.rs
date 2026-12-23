@@ -5,8 +5,9 @@
 //! add` wrote, without Git, and every command gets the administrative directory that comparison
 //! found. No command here looks for its repository in a tree.
 
-use crate::beneath::open_file;
+use crate::beneath::{Beneath, open_file};
 use crate::{ProcessGit, path_from_git_bytes, process};
+use b10x_worktree::TIME_LIMIT;
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -36,6 +37,9 @@ const NO_HOOKS: [&str; 12] = [
 ];
 
 const GIT_ENTRY: &str = ".git";
+
+/// The refusal of an index that records a submodule outside its tree or in a Git directory.
+const SUBMODULE_PATH_INVALID: &str = "submodule-path-invalid";
 
 /// The longest file naming one path that is read: a path is at most 4096 bytes on Linux.
 const PATH_FILE_LIMIT: u64 = 64 * 1024;
@@ -199,7 +203,7 @@ impl ManagedTree {
             .chain(options),
         )?;
         for submodule in populated_submodules(&self.path, &mut self.git())? {
-            if submodule_changed(&self.path.join(&submodule)) {
+            if submodule_changed(&self.path.join(&submodule))? {
                 add_worktree_change(&mut status, submodule.as_os_str().as_encoded_bytes());
             }
         }
@@ -267,7 +271,9 @@ fn common_directory(repository: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// The submodules the index of `git` records whose directories below `root` hold a `.git`.
+/// The submodules the index of `git` records whose directories below `root` hold a `.git`. A
+/// submodule behind a link is none: Git takes it for deleted. An index may have been written by
+/// anybody, so a path in it that Git would not have put there is refused.
 fn populated_submodules(root: &Path, git: &mut Command) -> Result<BTreeSet<PathBuf>, Refusal> {
     let mut populated = BTreeSet::new();
     let listing = ProcessGit::finished(git.args(["ls-files", "-z", "--stage"]))?;
@@ -279,9 +285,21 @@ fn populated_submodules(root: &Path, git: &mut Command) -> Result<BTreeSet<PathB
             continue;
         };
         let path = path_from_git_bytes(&entry[tab + 1..])?;
-        let directory = root.join(&path);
-        if std::fs::symlink_metadata(&directory).is_ok_and(|found| found.is_dir())
-            && std::fs::symlink_metadata(directory.join(GIT_ENTRY)).is_ok()
+        let names = path.as_os_str().as_encoded_bytes().split(|b| *b == b'/');
+        if names.into_iter().any(|name| {
+            matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(GIT_ENTRY.as_bytes())
+        }) {
+            return Err(Refusal::new(
+                SUBMODULE_PATH_INVALID,
+                format!(
+                    "{}: its index records a submodule at {}, which is no path of a submodule",
+                    root.display(),
+                    path.display()
+                ),
+            ));
+        }
+        if Beneath::entry(root, &path.join(GIT_ENTRY))
+            .is_ok_and(|entry| std::fs::symlink_metadata(entry.address()).is_ok())
         {
             populated.insert(path);
         }
@@ -290,75 +308,99 @@ fn populated_submodules(root: &Path, git: &mut Command) -> Result<BTreeSet<PathB
 }
 
 /// Whether the submodule at `root` holds anything its HEAD does not, at any depth; one that
-/// cannot be read counts as changed.
-fn submodule_changed(root: &Path) -> bool {
-    !submodule_unchanged(root).unwrap_or(false)
+/// cannot be read counts as changed. An index with a path that is refused, and a Git call at its
+/// time limit, say nothing about it.
+fn submodule_changed(root: &Path) -> Result<bool, Refusal> {
+    let Some(view) = SubmoduleView::of(root) else {
+        return Ok(true);
+    };
+    match view.changed(root) {
+        Err(refusal) if ![SUBMODULE_PATH_INVALID, TIME_LIMIT].contains(&refusal.code.as_str()) => {
+            Ok(true)
+        }
+        looked => looked,
+    }
 }
 
-/// Ask Git in a scratch Git directory with settings of its own that reads the submodule's index
-/// and objects and holds a copy of its HEAD and its `info/exclude`. The submodule's settings are
-/// not read and nothing in it is written. `None` when the submodule has no such state to copy.
-fn submodule_unchanged(root: &Path) -> Option<bool> {
-    let entry = root.join(GIT_ENTRY);
-    let git_dir = if std::fs::symlink_metadata(&entry).ok()?.is_dir() {
-        entry
-    } else {
-        canonical(&root.join(git_file_target(&entry).ok()?)).ok()?
-    };
-    if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
-        return None;
-    }
-    let head = submodule_head(&git_dir)?;
-    let index = git_dir.join("index");
-    if !std::fs::symlink_metadata(&index).ok()?.is_file() {
-        return None;
-    }
-    let scratch = tempfile::tempdir().ok()?;
-    let own = scratch.path();
-    for directory in ["objects", "refs", "info"] {
-        std::fs::create_dir(own.join(directory)).ok()?;
-    }
-    if let Ok(exclude) = small_file(&git_dir.join("info/exclude")) {
-        std::fs::write(own.join("info/exclude"), exclude).ok()?;
-    }
-    std::fs::write(own.join("HEAD"), format!("{head}\n")).ok()?;
-    std::fs::write(
-        own.join("config"),
-        if head.len() == 64 {
-            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectFormat \
-             = sha256\n"
+/// A scratch Git directory with settings of its own that reads a submodule's index and objects
+/// and holds a copy of its HEAD and its `info/exclude`. The submodule's settings are not read and
+/// nothing in it is written.
+struct SubmoduleView {
+    scratch: tempfile::TempDir,
+    git_dir: PathBuf,
+}
+
+impl SubmoduleView {
+    /// `None` when the submodule at `root` has no such state to copy.
+    fn of(root: &Path) -> Option<Self> {
+        let entry = root.join(GIT_ENTRY);
+        let git_dir = if std::fs::symlink_metadata(&entry).ok()?.is_dir() {
+            entry
         } else {
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
-        },
-    )
-    .ok()?;
-    let inside = || {
+            canonical(&root.join(git_file_target(&entry).ok()?)).ok()?
+        };
+        if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
+            return None;
+        }
+        let head = submodule_head(&git_dir)?;
+        if !std::fs::symlink_metadata(git_dir.join("index"))
+            .ok()?
+            .is_file()
+        {
+            return None;
+        }
+        let scratch = tempfile::tempdir().ok()?;
+        let own = scratch.path();
+        for directory in ["objects", "refs", "info"] {
+            std::fs::create_dir(own.join(directory)).ok()?;
+        }
+        if let Ok(exclude) = small_file(&git_dir.join("info/exclude")) {
+            std::fs::write(own.join("info/exclude"), exclude).ok()?;
+        }
+        std::fs::write(own.join("HEAD"), format!("{head}\n")).ok()?;
+        let (version, format) = if head.len() == 64 {
+            (1, "[extensions]\n\tobjectFormat = sha256\n")
+        } else {
+            (0, "")
+        };
+        let settings =
+            format!("[core]\n\trepositoryformatversion = {version}\n\tbare = false\n{format}");
+        std::fs::write(own.join("config"), settings).ok()?;
+        Some(Self { scratch, git_dir })
+    }
+
+    /// A Git command on the submodule at `root`.
+    fn git(&self, root: &Path) -> Command {
         let mut command = git();
         command
             .arg("-C")
             .arg(root)
-            .env("GIT_DIR", own)
+            .env("GIT_DIR", self.scratch.path())
             .env("GIT_WORK_TREE", root)
-            .env("GIT_INDEX_FILE", &index)
-            .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"));
+            .env("GIT_INDEX_FILE", self.git_dir.join("index"))
+            .env("GIT_OBJECT_DIRECTORY", self.git_dir.join("objects"));
         command
-    };
-    let status = ProcessGit::finished(inside().args([
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ]))
-    .ok()?;
-    let inner = populated_submodules(root, &mut inside()).ok()?;
-    Some(
-        status.is_empty()
-            && !inner
-                .iter()
-                .any(|submodule| submodule_changed(&root.join(submodule))),
-    )
+    }
+
+    fn changed(&self, root: &Path) -> Result<bool, Refusal> {
+        let status = ProcessGit::finished(self.git(root).args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ]))?;
+        if !status.is_empty() {
+            return Ok(true);
+        }
+        for submodule in populated_submodules(root, &mut self.git(root))? {
+            if submodule_changed(&root.join(submodule))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The commit a submodule's HEAD names, read from its files: directly, or through one loose or
@@ -505,6 +547,52 @@ mod tests {
         assert_eq!(tree.common_dir(), recorded.join(".git"));
     }
 
+    /// The submodules found in `path` when its index names one at `place`. Git writes no index
+    /// with some of these places, so the entry is made at `free`, of the same length, first.
+    fn submodules_at(path: &Path, free: &str, place: &str) -> Result<BTreeSet<PathBuf>, Refusal> {
+        assert_eq!(free.len(), place.len());
+        let head = git(path, &["rev-parse", "HEAD"]);
+        let entry = format!("160000,{head},{free}");
+        git(path, &["update-index", "--add", "--cacheinfo", &entry]);
+        let index = path.join(".git/index");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let at = bytes
+            .windows(free.len())
+            .position(|window| window == free.as_bytes())
+            .unwrap();
+        bytes[at..at + place.len()].copy_from_slice(place.as_bytes());
+        std::fs::write(&index, bytes).unwrap();
+        let mut command = Command::new("git");
+        populated_submodules(path, command.arg("-C").arg(path))
+    }
+
+    #[test]
+    fn a_submodule_lies_in_the_tree_that_records_it() {
+        let root = tempfile::tempdir().unwrap();
+        repository(root.path(), "x");
+        for (name, free, place) in [
+            ("above", "aa/x", "../x"),
+            ("within", "a/aa/x", "a/../x"),
+            ("absolute", "aa/x", "/a/x"),
+            ("git", "aaaa/x", ".git/x"),
+            ("other-case", "a/aaaa", "a/.GiT"),
+        ] {
+            let path = repository(root.path(), name);
+            let refusal = submodules_at(&path, free, place).unwrap_err();
+            assert_eq!(refusal.code, SUBMODULE_PATH_INVALID, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_submodule_behind_a_link_is_not_looked_into() {
+        let root = tempfile::tempdir().unwrap();
+        let path = repository(root.path(), "loop");
+        std::os::unix::fs::symlink("..", path.join("up")).unwrap();
+        assert!(path.join("up/loop/.git").is_dir());
+        let found = submodules_at(&path, "up/loop", "up/loop").unwrap();
+        assert_eq!(found, BTreeSet::new());
+    }
+
     #[test]
     fn a_change_in_a_submodule_is_one_record_beside_git_s_own() {
         let mut status = b"M  sub\0?? sub2\0".to_vec();
@@ -520,13 +608,13 @@ mod tests {
         let head = git(&path, &["rev-parse", "HEAD"]);
         let git_dir = path.join(".git");
         assert_eq!(submodule_head(&git_dir), Some(head.clone()));
-        assert!(!submodule_changed(&path));
+        assert!(!submodule_changed(&path).unwrap());
         git(&path, &["pack-refs", "--all"]);
         assert_eq!(submodule_head(&git_dir), Some(head.clone()));
         git(&path, &["checkout", "--quiet", "--detach"]);
         assert_eq!(submodule_head(&git_dir), Some(head));
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/absent\n").unwrap();
         assert_eq!(submodule_head(&git_dir), None);
-        assert!(submodule_changed(&path));
+        assert!(submodule_changed(&path).unwrap());
     }
 }

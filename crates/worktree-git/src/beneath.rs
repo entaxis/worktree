@@ -39,6 +39,15 @@ impl Beneath {
         Self::open(root, names)
     }
 
+    /// The entry `relative` below `root`. The entry itself is not looked at.
+    pub(crate) fn entry(root: &Path, relative: &Path) -> IoResult<Self> {
+        let name = relative.file_name().ok_or_else(leads_out)?;
+        let directory = relative.parent().ok_or_else(leads_out)?;
+        let mut place = Self::directory(root, directory)?;
+        place.address.push(name);
+        Ok(place)
+    }
+
     #[cfg(target_os = "linux")]
     fn open<'a>(root: &Path, names: impl Iterator<Item = IoResult<&'a OsStr>>) -> IoResult<Self> {
         use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -238,6 +247,19 @@ mod tests {
             );
         }
         assert!(Beneath::directory(&tree.join("link"), Path::new("")).is_err());
+
+        std::fs::write(root.path().join("outside/file"), "").unwrap();
+        std::fs::write(tree.join("real/file"), "").unwrap();
+        let open = |path: &str| {
+            Beneath::entry(&tree, Path::new(path)).and_then(|entry| open_file(entry.address()))
+        };
+        assert!(open("real/file").is_ok());
+        for refused in ["link/file", "../outside/file", "link", "real/..", ""] {
+            assert!(open(refused).is_err(), "{refused}");
+        }
+        let link = Beneath::entry(&tree, Path::new("link")).unwrap();
+        let link = std::fs::symlink_metadata(link.address()).unwrap();
+        assert!(link.is_symlink());
     }
 
     #[test]
