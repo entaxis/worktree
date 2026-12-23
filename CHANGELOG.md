@@ -10,8 +10,9 @@
   service starts no hook and refuses a content filter that lies in the tree. Its settings list the
   content filters that may be set, each with a command that starts with an absolute path, and name how
   many trees may stand at once, the longest a Git call may take and the largest tree that is finished.
-  Git gets no setting from the environment and, on Linux, ends with the service. `finish` asks no remote:
-  a commit is held when a ref of the primary checkout holds it. Off by default.
+  Git gets no setting from the environment and ends with the service. `finish` asks no remote:
+  a commit is held when a ref of the primary checkout holds it. Off by default. It starts on Linux 5.3 or
+  later alone (`system-not-supported`).
   `docs/orders.md` is the protocol, `orders/1`. The registry gets the tables `typed_orders_1` and
   `typed_steps_1` at the first start of the service; its version does not change.
 - An order of `worktree serve` is refused as `service-failed`, and goes on when it is sent again, when a Git
@@ -32,9 +33,8 @@
   false. The formats 1 to 3 are written as before.
 - `GitPort` has `resume_detached`, `creation_running`, `is_on`, `require_filters` and
   `require_finishable`, each with a default, and `b10x-worktree` has `OrderDesk`, `OrderPort` and
-  `work::WorkPort` for an embedder with a transport of its own. One that uses `ProcessGit::for_orders` on
-  Linux also calls
-  `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
+  `work::WorkPort` for an embedder with a transport of its own. One that uses `ProcessGit::for_orders`
+  also calls `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
 - `gc` refuses a tree as `tree-too-deep` when its directories go deeper than Git can look with the
   file descriptors and the length of a path it has.
 - An archive reads a tree's files without following a link that takes the place of a directory

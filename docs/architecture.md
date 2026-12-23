@@ -362,7 +362,7 @@ commit and touch no file there. The row of a `make` holds the parent of everythi
 for a tree that takes a conflict is the base of that join.
 
 `process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
-process group. On Linux the group's leader is a guard, this program started once more (`order-git`): it
+process group. The group's leader is a guard, this program started once more (`order-git`): it
 watches the service and Git through process descriptors and ends the group when the service is gone first.
 It opens a pipe of the service before it starts Git and says there how Git ended. Without that word the call
 is refused as `git-without-answer`, whatever its exit code; `without_answer` tells such a refusal from one

@@ -93,14 +93,16 @@ impl ProcessGit {
     /// checkout in a partial clone. This holds for the whole process, so there is one such adapter
     /// in it and no other.
     ///
-    /// Refuses with Git 2.54, which takes hooks from the configuration and has no switch for all
-    /// hooks of an event, and with an entry of `PATH` that is no absolute path: Git and its filters
-    /// run in the root of a tree, where such an entry leads into the tree.
+    /// Refuses on any system but Linux 5.3 or later, with Git 2.54, which takes hooks from the
+    /// configuration and has no switch for all hooks of an event, and with an entry of `PATH` that is
+    /// no absolute path: Git and its filters run in the root of a tree, where such an entry leads into
+    /// the tree.
     pub fn for_orders(
         locks: PathBuf,
         programs: OrderPrograms,
         limit: Duration,
     ) -> Result<Self, Refusal> {
+        process::require_system()?;
         // Without `PATH` a shell looks where it was built to, so that is refused as an empty entry.
         let path = std::env::var_os("PATH").unwrap_or_default();
         if let Some(entry) = std::env::split_paths(&path).find(|entry| !entry.is_absolute()) {

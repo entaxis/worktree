@@ -55,6 +55,10 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    // The service runs there alone.
+    if !cfg!(target_os = "linux") {
+        return ExitCode::SUCCESS;
+    }
     let tests: &[(&str, fn())] = &[
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
@@ -129,6 +133,7 @@ fn main() -> ExitCode {
         ),
         ("a_tree_in_use_is_not_kept", work::lease),
         ("each_bound_holds_at_its_limit", work::bounds),
+        ("an_older_linux_is_refused_at_the_start", older_linux),
         ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
         (
             "finish_leaves_three_archives_set_aside_to_an_operator",
@@ -2196,6 +2201,27 @@ fn trees_at_once() {
     assert_eq!(caller.state(&world.make("e")), "too-many-trees");
     let made = caller.answer(&world.make("d"));
     world.assert_one_tree("d", &made);
+}
+
+/// `setarch` has the system give a program the number 2.6 for its release.
+fn older_linux() {
+    let world = World::new();
+    let service = world.service("");
+    let mut older = world.within(Path::new("setarch"));
+    older
+        .arg("--uname-2.6")
+        .arg(service.get_program())
+        .args(service.get_args())
+        .envs(
+            service
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        );
+    let (code, message) = refused_start(older);
+    assert_eq!(code, "system-not-supported");
+    assert!(message.contains("Linux 5.3 or later"), "{message}");
+    assert!(message.contains("this is Linux 2.6."), "{message}");
+    drop(world.serve());
 }
 
 fn settings() {

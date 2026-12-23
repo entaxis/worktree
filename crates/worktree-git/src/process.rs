@@ -5,10 +5,11 @@
 //! refused as [`TIME_LIMIT`]. Everywhere else a call runs as long as it takes, in the group of its
 //! caller, so that a signal from a terminal reaches it.
 //!
-//! A process that is killed can end nothing itself. On Linux a Git call of the service therefore
-//! runs under a [`guard`], a process of this program that watches both and ends the group once the
-//! service is gone. It says over a pipe of its own how Git ended, and its exit code is Git's only
-//! when it did; every other call is refused as [`GIT_WITHOUT_ANSWER`].
+//! A process that is killed can end nothing itself. A Git call of the service therefore runs under a
+//! [`guard`], a process of this program that watches both and ends the group once the service is
+//! gone. It says over a pipe of its own how Git ended, and its exit code is Git's only when it did;
+//! every other call is refused as [`GIT_WITHOUT_ANSWER`]. A guard needs Linux 5.3, so orders are
+//! served there alone.
 
 use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT};
 use b10x_worktree_domain::Refusal;
@@ -45,9 +46,40 @@ const ENDED: &[u8] = b"ended";
 /// What a guard says of a command that a signal ended.
 const KILLED: &[u8] = b"killed";
 
-/// Whether the Git calls of this process run under a guard.
-fn guarded() -> bool {
-    cfg!(target_os = "linux") && serves_orders()
+/// The first Linux with everything the service uses: a guard waits for the end of a process
+/// through its descriptor.
+const FIRST_LINUX: (u32, u32) = (5, 3);
+
+/// Refuse a system on which this program cannot serve orders.
+pub(crate) fn require_system() -> Result<(), Refusal> {
+    #[cfg(target_os = "linux")]
+    let system = {
+        let system = rustix::system::uname();
+        let release = system.release().to_string_lossy();
+        if is_late_enough(&release) {
+            return Ok(());
+        }
+        format!("Linux {release}")
+    };
+    #[cfg(not(target_os = "linux"))]
+    let system = std::env::consts::OS;
+    let (major, minor) = FIRST_LINUX;
+    Err(Refusal::new(
+        "system-not-supported",
+        format!("orders are served on Linux {major}.{minor} or later, and this is {system}"),
+    ))
+}
+
+/// Whether the Linux `release`, which starts with its two numbers, is the first one or later.
+#[cfg(any(target_os = "linux", test))]
+fn is_late_enough(release: &str) -> bool {
+    let mut numbers = release
+        .split(|character: char| !character.is_ascii_digit())
+        .map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= FIRST_LINUX,
+        _ => false,
+    }
 }
 
 /// The pipe on which the guard of one call says how Git ended. No other process is given it.
@@ -89,10 +121,9 @@ fn without(reason: &str) -> Refusal {
     )
 }
 
-/// A `git` command. Where this process serves orders and the system lets a guard watch it, the
-/// command is that of the guard.
+/// A `git` command. Where this process serves orders, the command is that of the guard.
 pub(crate) fn git() -> Command {
-    if guarded() {
+    if serves_orders() {
         // The program that runs, also when another one has taken its place on disk.
         let mut command = Command::new("/proc/self/exe");
         command.args([GUARD, &std::process::id().to_string(), "git"]);
@@ -286,7 +317,7 @@ pub(crate) fn run<T: Send + 'static>(
     if limit.is_some() {
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
-    let report = guarded().then(|| Report::of(command)).transpose()?;
+    let report = serves_orders().then(|| Report::of(command)).transpose()?;
     let mut child = command
         .spawn()
         .map_err(|error| Refusal::new(GIT_UNAVAILABLE, error.to_string()))?;
@@ -392,4 +423,19 @@ fn end(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orders_are_served_from_the_first_linux_on() {
+        for release in ["5.3.0", "5.3-rc1", "5.10.0-21-amd64", "6.0.1", "10.0"] {
+            assert!(is_late_enough(release), "{release}");
+        }
+        for release in ["5.2.21", "4.19.0-9", "2.6.66", "5", "5.", "", "rolling"] {
+            assert!(!is_late_enough(release), "{release}");
+        }
+    }
 }

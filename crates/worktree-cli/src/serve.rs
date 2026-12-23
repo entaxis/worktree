@@ -335,7 +335,8 @@ impl ClientCertVerifier for RightVerifier {
     }
 }
 
-/// Listen until the process ends, or until the listener fails for good.
+/// Listen until the process ends, or until the listener fails for good. The adapter for orders
+/// refuses a system it is not made for.
 pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     let settings = Settings::read(&args.settings).map_err(anyhow::Error::new)?;
     let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);

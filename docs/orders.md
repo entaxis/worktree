@@ -3,7 +3,8 @@
 `worktree serve` lets a program that has neither a shell nor Git ask for a managed tree, ask what
 became of it, and finish it. The program can also have what changed in a tree kept as a commit, have that
 commit joined with the base branch, and have the join shown as a file. The service is off by default:
-nothing starts it but the command itself, and it needs a settings file. This page is the whole protocol,
+nothing starts it but the command itself, and it needs a settings file. It runs on Linux from version 5.3
+and refuses to start anywhere else, as `system-not-supported`. This page is the whole protocol,
 `orders/1`, as this service speaks it: another service can have other orders in the same frame, and an
 answer names its service.
 
@@ -400,11 +401,10 @@ taken away, those that name other settings files included.
 Every Git call has `git_seconds`. One that takes longer is ended with every process in its process group,
 the filters it started included.
 
-On Linux, from version 5.3, a Git call also ends with the service, however that ends: `worktree` starts
-itself once more for each call, as `worktree order-git`, and this guard ends the process group when the
-service is gone. It cannot reach a process that left the group, or one that stayed when Git had ended.
-Run the service as a systemd unit that keeps `KillMode=control-group`, its default, and those end as well.
-On another system there is no guard, and whatever starts the service has to end what it leaves.
+A Git call also ends with the service, however that ends: `worktree` starts itself once more for each call,
+as `worktree order-git`, and this guard ends the process group when the service is gone. It cannot reach a
+process that left the group, or one that stayed when Git had ended. Run the service as a systemd unit that
+keeps `KillMode=control-group`, its default, and those end as well.
 
 The guard says over a pipe of its own that Git ended, and only then its exit code is Git's. A call without
 that word, and one that a signal ended, says nothing about what the service asked: the order is refused as
@@ -442,9 +442,9 @@ A copy a killed `keep` left is deleted at the next start of the service.
 A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
 locked, nor that it does not.
 
-A Git process can outlive the service, for a moment or where no guard runs. Each one that makes a tree
-therefore holds a lock on `worktree/orders/<id>.lock` in the state directory, as its standard input, for as
-long as it runs. Until it ends the order is `running`, and no second Git starts for it.
+A Git process can outlive the service for a moment. Each one that makes a tree therefore holds a lock on
+`worktree/orders/<id>.lock` in the state directory, as its standard input, for as long as it runs. Until it
+ends the order is `running`, and no second Git starts for it.
 
 An operator may clear an interrupted creation with `worktree reconcile`; the same order then creates the
 tree anew, because nobody was told of the first one.
