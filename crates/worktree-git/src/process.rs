@@ -7,11 +7,12 @@
 //!
 //! A process that is killed can end nothing itself. On Linux a Git call of the service therefore
 //! runs under a [`guard`], a process of this program that watches both and ends the group once the
-//! service is gone.
+//! service is gone. It says over a pipe of its own how Git ended, and its exit code is Git's only
+//! when it did; every other call is refused as [`GIT_WITHOUT_ANSWER`].
 
-use b10x_worktree::TIME_LIMIT;
+use b10x_worktree::{GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, TIME_LIMIT};
 use b10x_worktree_domain::Refusal;
-use std::io::{Error, Read as _, Result as IoResult, Write as _};
+use std::io::{Error, PipeReader, PipeWriter, Read as _, Result as IoResult, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -37,11 +38,61 @@ pub(crate) fn serves_orders() -> bool {
 
 /// The first argument this program is started with to be the [`guard`] of a Git call.
 pub const GUARD: &str = "order-git";
+/// Names the pipe on which a guard says how the command ended.
+const REPORT: &str = "WORKTREE_GUARD_REPORT";
+/// What a guard says of a command that ended by itself.
+const ENDED: &[u8] = b"ended";
+/// What a guard says of a command that a signal ended.
+const KILLED: &[u8] = b"killed";
+
+/// Whether the Git calls of this process run under a guard.
+fn guarded() -> bool {
+    cfg!(target_os = "linux") && serves_orders()
+}
+
+/// The pipe on which the guard of one call says how Git ended. No other process is given it.
+struct Report {
+    said: PipeReader,
+    open: PipeWriter,
+}
+
+impl Report {
+    /// The pipe for the guard that `command` starts.
+    fn of(command: &mut Command) -> Result<Self, Refusal> {
+        let (said, open) = std::io::pipe().map_err(|error| without(&error.to_string()))?;
+        #[cfg(unix)]
+        {
+            let name = std::os::fd::AsRawFd::as_raw_fd(&open);
+            command.env(REPORT, format!("/proc/{}/fd/{name}", std::process::id()));
+        }
+        Ok(Self { said, open })
+    }
+
+    /// Whether a signal ended Git, as the guard said before it ended with `status`.
+    fn killed(self, status: ExitStatus, errors: &[u8]) -> Result<bool, Refusal> {
+        let Self { mut said, open } = self;
+        drop(open);
+        let mut word = Vec::new();
+        let heard = said.read_to_end(&mut word).is_ok() && status.code().is_some();
+        match word.as_slice() {
+            ENDED if heard => Ok(false),
+            KILLED if heard => Ok(true),
+            _ => Err(without(String::from_utf8_lossy(errors).trim())),
+        }
+    }
+}
+
+fn without(reason: &str) -> Refusal {
+    Refusal::new(
+        GIT_WITHOUT_ANSWER,
+        format!("the guard of a Git call did not see Git end: {reason}"),
+    )
+}
 
 /// A `git` command. Where this process serves orders and the system lets a guard watch it, the
 /// command is that of the guard.
 pub(crate) fn git() -> Command {
-    if cfg!(target_os = "linux") && serves_orders() {
+    if guarded() {
         // The program that runs, also when another one has taken its place on disk.
         let mut command = Command::new("/proc/self/exe");
         command.args([GUARD, &std::process::id().to_string(), "git"]);
@@ -56,7 +107,9 @@ pub(crate) fn git() -> Command {
 /// When the service ends first, however it ends, this ends its own process group: itself, the
 /// command, and what the command started. It has to be the leader of that group. A program that
 /// calls [`ProcessGit::for_orders`](crate::ProcessGit::for_orders) calls this when it is started
-/// with [`GUARD`], the id of the service and the command as its arguments.
+/// with [`GUARD`], the id of the service and the command as its arguments, and ends with the code
+/// this returns. The service gets to know over a pipe that the command ended; a refusal of this
+/// function, whatever code the program ends with then, is no answer of the command.
 #[cfg(target_os = "linux")]
 pub fn guard(service: u32, command: &[std::ffi::OsString]) -> Result<i32, Refusal> {
     use rustix::event::{PollFd, PollFlags, poll};
@@ -80,10 +133,17 @@ pub fn guard(service: u32, command: &[std::ffi::OsString]) -> Result<i32, Refusa
     let (program, args) = command
         .split_first()
         .ok_or_else(|| refused("there is no command"))?;
+    // Nothing is started whose end could not be reported.
+    let report = std::env::var_os(REPORT).ok_or_else(|| refused("no place for a report"))?;
+    let mut report = std::fs::OpenOptions::new()
+        .write(true)
+        .open(report)
+        .map_err(|error| refused(&error.to_string()))?;
     let mut child = Command::new(program)
         .args(args)
+        .env_remove(REPORT)
         .spawn()
-        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+        .map_err(|error| Refusal::new(GIT_UNAVAILABLE, error.to_string()))?;
     let watch = || {
         let running = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?;
         let mut ends = [&running, &serving].map(|end| PollFd::new(end, PollFlags::IN));
@@ -97,9 +157,15 @@ pub fn guard(service: u32, command: &[std::ffi::OsString]) -> Result<i32, Refusa
     if !matches!(watch(), Ok(true)) {
         let _ = kill_process_group(getpgrp(), Signal::KILL);
     }
-    let status = child
-        .wait()
-        .map_err(|error| Refusal::new("git-guard-failed", error.to_string()))?;
+    let status = child.wait().map_err(|error| refused(&error.to_string()))?;
+    let word = if status.code().is_some() {
+        ENDED
+    } else {
+        KILLED
+    };
+    report
+        .write_all(word)
+        .map_err(|error| refused(&error.to_string()))?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
@@ -137,16 +203,27 @@ pub(crate) struct Ended<T> {
     pub(crate) taken: T,
     pub(crate) errors: Vec<u8>,
     fed: IoResult<()>,
+    /// Whether a guard saw that a signal ended Git.
+    killed: bool,
 }
 
 impl<T> Ended<T> {
+    /// The same, unless a signal ended the process before it could answer.
+    pub(crate) fn answered(self) -> Result<Self, Refusal> {
+        if self.killed {
+            return Err(Refusal::new(GIT_WITHOUT_ANSWER, "a signal ended Git"));
+        }
+        Ok(self)
+    }
+
     /// What was taken, once the process succeeded and read its whole input.
     pub(crate) fn success(self) -> Result<T, Refusal> {
-        if !self.status.success() {
-            return Err(failed(String::from_utf8_lossy(&self.errors).trim()));
+        let ended = self.answered()?;
+        if !ended.status.success() {
+            return Err(failed(String::from_utf8_lossy(&ended.errors).trim()));
         }
-        self.fed.map_err(|error| failed(&error.to_string()))?;
-        Ok(self.taken)
+        ended.fed.map_err(|error| failed(&error.to_string()))?;
+        Ok(ended.taken)
     }
 }
 
@@ -160,6 +237,7 @@ impl<T> Ended<Result<T, Refusal>> {
             taken,
             errors: self.errors,
             fed: self.fed,
+            killed: self.killed,
         }
         .success()
     }
@@ -208,9 +286,10 @@ pub(crate) fn run<T: Send + 'static>(
     if limit.is_some() {
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
+    let report = guarded().then(|| Report::of(command)).transpose()?;
     let mut child = command
         .spawn()
-        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+        .map_err(|error| Refusal::new(GIT_UNAVAILABLE, error.to_string()))?;
     let until = limit.map(|limit| (limit, Instant::now() + limit));
 
     let (sender, receiver) = channel();
@@ -271,6 +350,10 @@ pub(crate) fn run<T: Send + 'static>(
         left -= 1;
     }
     let status = child.wait().map_err(|error| failed(&error.to_string()))?;
+    let killed = match report {
+        Some(report) => report.killed(status, &errors)?,
+        None => false,
+    };
     let taken = taken.unwrap_or_else(|| Err(Error::other("Git had no standard output")));
     match taken {
         Ok(taken) => Ok(Ended {
@@ -278,7 +361,9 @@ pub(crate) fn run<T: Send + 'static>(
             taken,
             errors,
             fed,
+            killed,
         }),
+        Err(error) if killed => Err(without(&error.to_string())),
         Err(_) if !status.success() => Err(failed(String::from_utf8_lossy(&errors).trim())),
         Err(error) => Err(failed(&error.to_string())),
     }

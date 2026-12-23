@@ -363,6 +363,10 @@ for a tree that takes a conflict is the base of that join.
 `process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
 process group. On Linux the group's leader is a guard, this program started once more (`order-git`): it
 watches the service and Git through process descriptors and ends the group when the service is gone first.
+It opens a pipe of the service before it starts Git and says there how Git ended. Without that word the call
+is refused as `git-without-answer`, whatever its exit code; `without_answer` tells such a refusal from one
+that Git gave, and code that reads a "no" out of a refusal or an exit code asks it first
+(`Ended::answered`).
 
 A file or directory an archive takes from a tree is opened below its root, directory by directory and
 without following a link (`beneath.rs`). Git gets the file that is held open, not the file's path, and

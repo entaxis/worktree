@@ -1,6 +1,6 @@
 //! Git CLI adapter. Commands are executed directly, never through a shell.
 
-use b10x_worktree::GitPort;
+use b10x_worktree::{GitPort, without_answer};
 #[cfg(unix)]
 use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchiveReference, ArchiveRequest,
@@ -439,7 +439,7 @@ impl ProcessGit {
             .args(["cat-file", "-e", revision.as_str()])
             .env("GIT_GRAFT_FILE", disabled_grafts.path());
         let ended = process::run(&mut command, Input::Nothing, process::everything)?;
-        Ok(ended.status.success())
+        Ok(ended.answered()?.status.success())
     }
 
     /// Run one ancestry query with replacement objects and graft ancestry disabled.
@@ -1282,6 +1282,9 @@ impl GitPort for ProcessGit {
             .to_owned();
         let head = Self::output(&root, ["rev-parse", "HEAD"])
             .map_err(|error| {
+                if without_answer(&error) {
+                    return error;
+                }
                 Refusal::new(
                     "repository-without-commit",
                     format!(

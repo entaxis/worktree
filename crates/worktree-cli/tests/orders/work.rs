@@ -8,15 +8,15 @@ use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn keep(id: &str, tree: &str) -> String {
+pub(crate) fn keep(id: &str, tree: &str) -> String {
     format!(r#"{{"version":1,"order":"keep","id":"{id}","tree":"{tree}"}}"#)
 }
 
-fn join(id: &str, tree: &str) -> String {
+pub(crate) fn join(id: &str, tree: &str) -> String {
     format!(r#"{{"version":1,"order":"join","id":"{id}","tree":"{tree}"}}"#)
 }
 
-fn show(id: &str) -> String {
+pub(crate) fn show(id: &str) -> String {
     format!(r#"{{"version":1,"order":"show","id":"{id}"}}"#)
 }
 
@@ -25,7 +25,7 @@ fn make_from(id: &str, from: &str) -> String {
 }
 
 /// A field of `answer`; empty when it has none.
-fn field(answer: &str, name: &str) -> String {
+pub(crate) fn field(answer: &str, name: &str) -> String {
     let answer: Value = serde_json::from_str(answer).unwrap();
     match &answer[name] {
         Value::Null => String::new(),
@@ -41,7 +41,7 @@ fn answered(order: &str, id: &str, state: &str, tree: &str) -> String {
     )
 }
 
-fn write(path: &Path, content: &str) {
+pub(crate) fn write(path: &Path, content: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
 }
@@ -64,7 +64,7 @@ fn sha256(path: &Path) -> String {
 }
 
 /// Commit `content` at `path` on the base branch and publish it.
-fn advance(world: &World, path: &str, content: &str) -> String {
+pub(crate) fn advance(world: &World, path: &str, content: &str) -> String {
     write(&world.repository.join(path), content);
     git(&world.repository, &["add", path]);
     git(&world.repository, &["commit", "-m", path]);

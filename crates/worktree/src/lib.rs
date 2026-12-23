@@ -27,6 +27,10 @@ pub const FILTER_IN_TREE: &str = "filter-in-tree";
 pub const FILTER_NOT_ALLOWED: &str = "filter-not-allowed";
 /// Refusal code of a Git call that did not end within the time limit of a service for orders.
 pub const TIME_LIMIT: &str = "git-time-limit";
+/// Refusal code of a Git call of a service for orders whose guard did not see Git end by itself.
+pub const GIT_WITHOUT_ANSWER: &str = "git-without-answer";
+/// Refusal code of a Git call that did not start.
+pub const GIT_UNAVAILABLE: &str = "git-unavailable";
 /// Refusal code of a tree whose files are larger together than the settings of a service for
 /// orders allow.
 pub const TREE_TOO_LARGE: &str = "tree-too-large";
@@ -34,6 +38,13 @@ pub const TREE_TOO_LARGE: &str = "tree-too-large";
 pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
 pub const FILE_NOT_REGULAR: &str = "file-not-regular";
+
+/// Whether `refusal` is that of a Git call which ended without an answer of Git. Such a refusal
+/// says nothing about what the call asked.
+#[must_use]
+pub fn without_answer(refusal: &Refusal) -> bool {
+    [TIME_LIMIT, GIT_WITHOUT_ANSWER, GIT_UNAVAILABLE].contains(&refusal.code.as_str())
+}
 
 /// Time source used by lifecycle decisions.
 pub trait Clock: Send + Sync {
@@ -1588,13 +1599,12 @@ where
             }
         }
         let existing = self.existing_archive(record)?;
-        if let Some(dir) = &existing
-            && self
-                .git
-                .verify_archived_state(record, dir, &snapshot.head)
-                .is_ok()
-        {
-            return Ok(None);
+        if let Some(dir) = &existing {
+            match self.git.verify_archived_state(record, dir, &snapshot.head) {
+                Ok(()) => return Ok(None),
+                Err(refusal) if without_answer(&refusal) => return Err(refusal),
+                Err(_) => {}
+            }
         }
         self.archive_record(&self.current(record)?, existing.is_some())
             .map(Some)

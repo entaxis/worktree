@@ -7,7 +7,7 @@
 
 use crate::beneath::{Beneath, open_file};
 use crate::{ProcessGit, path_from_git_bytes, process};
-use b10x_worktree::TIME_LIMIT;
+use b10x_worktree::without_answer;
 use b10x_worktree_domain::Refusal;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -308,14 +308,14 @@ fn populated_submodules(root: &Path, git: &mut Command) -> Result<BTreeSet<PathB
 }
 
 /// Whether the submodule at `root` holds anything its HEAD does not, at any depth; one that
-/// cannot be read counts as changed. An index with a path that is refused, and a Git call at its
-/// time limit, say nothing about it.
+/// cannot be read counts as changed. An index with a path that is refused, and a Git call without
+/// an answer, say nothing about it.
 fn submodule_changed(root: &Path) -> Result<bool, Refusal> {
     let Some(view) = SubmoduleView::of(root) else {
         return Ok(true);
     };
     match view.changed(root) {
-        Err(refusal) if ![SUBMODULE_PATH_INVALID, TIME_LIMIT].contains(&refusal.code.as_str()) => {
+        Err(refusal) if refusal.code != SUBMODULE_PATH_INVALID && !without_answer(&refusal) => {
             Ok(true)
         }
         looked => looked,

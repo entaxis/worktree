@@ -7,8 +7,8 @@
 
 use crate::{
     CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions,
-    GitPort, RegistryPort, TIME_LIMIT, TREE_TOO_DEEP, TREE_TOO_LARGE, WorktreeManager,
-    require_canonical_policy,
+    GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort, TIME_LIMIT, TREE_TOO_DEEP,
+    TREE_TOO_LARGE, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -138,6 +138,7 @@ impl Stop {
             FILTER_IN_TREE => OrderRefusal::FilterInTree,
             FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
             TIME_LIMIT => OrderRefusal::TimeLimit,
+            GIT_WITHOUT_ANSWER | GIT_UNAVAILABLE => OrderRefusal::ServiceFailed,
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
             FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,

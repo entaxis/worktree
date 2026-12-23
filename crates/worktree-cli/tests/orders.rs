@@ -6,6 +6,8 @@
 //! a test names, kills the service that called it.
 #![cfg(unix)]
 
+#[path = "orders/guard.rs"]
+mod guard;
 #[path = "orders/work.rs"]
 mod work;
 
@@ -45,7 +47,15 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 45] = [
+    let args: Vec<OsString> = args.collect();
+    match args.split_first() {
+        Some((first, rest)) if first == b10x_worktree_git::GUARD => return guard::guard(rest),
+        Some((first, rest)) if first == guard::EMBEDDER => {
+            return guard::embedder(Path::new(&rest[0]));
+        }
+        _ => {}
+    }
+    let tests: &[(&str, fn())] = &[
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -118,12 +128,13 @@ fn main() -> ExitCode {
         ),
         ("a_tree_in_use_is_not_kept", work::lease),
         ("each_bound_holds_at_its_limit", work::bounds),
+        ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
+        ("a_service_without_git_ends_no_order", guard::no_git),
     ];
     // The names of the cases to run; without one every case runs.
-    let only: Vec<OsString> = args.collect();
     let (mut passed, mut failed) = (0, Vec::new());
-    for (name, test) in tests {
-        if !only.is_empty() && !only.iter().any(|only| only == name) {
+    for &(name, test) in tests {
+        if !args.is_empty() && !args.iter().any(|only| only == name) {
             continue;
         }
         println!("orders: {name}");
@@ -528,9 +539,15 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_worktree"));
+        let mut command = self.within(Path::new(env!("CARGO_BIN_EXE_worktree")));
+        command.args(args);
         command
-            .args(args)
+    }
+
+    /// `program` with the directories and the Git settings of this world.
+    fn within(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
             .current_dir(self.root.path())
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))

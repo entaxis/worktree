@@ -14,6 +14,8 @@
   a commit is held when a ref of the primary checkout holds it. Off by default.
   `docs/orders.md` is the protocol, `orders/1`. The registry gets the tables `typed_orders_1` and
   `typed_steps_1` at the first start of the service; its version does not change.
+- An order of `worktree serve` is refused as `service-failed`, and goes on when it is sent again, when a Git
+  call ended without an answer of Git. `b10x-worktree` has `without_answer` for such a refusal.
 - `worktree serve` keeps what changed in a tree as one commit (`keep`), joins the last kept commit with the
   base branch as one commit on top of it or as a conflict a new tree can take (`join`), and writes what a
   join changes into one file (`show`). A `make` starts a tree from a kept commit or from a conflict by the id

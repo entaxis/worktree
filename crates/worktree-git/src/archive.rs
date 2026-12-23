@@ -14,7 +14,7 @@ use crate::digest::{hash_reader, hex};
 use crate::process::{self, Input};
 use crate::tree::{ManagedTree, git};
 use crate::{AdvertisedTips, ProcessGit, cache};
-use b10x_worktree::GitPort as _;
+use b10x_worktree::{GitPort as _, without_answer};
 use b10x_worktree_domain::{
     ARCHIVE_BUNDLE_FILE, ARCHIVE_HEAD_REF, ARCHIVE_MANIFEST_FILE, ARCHIVE_PATCH_FILE,
     ArchiveContents, ArchiveDirectoryEntry, ArchiveEntryKind, ArchiveEvidence, ArchiveFile,
@@ -2659,13 +2659,15 @@ impl HeadTree {
         let arguments =
             |tree: &str| ["ls-tree", "-r", "-t", "-z", "--full-tree", tree].map(String::from);
         let (listing, scratch) =
-            if let Ok(listing) = ProcessGit::output_bytes(repository, arguments(&manifest.head)) {
-                (listing, None)
-            } else {
-                let scratch = temporary_scratch(repository)?;
-                let tree = archived_head_tree(&scratch, repository, archive, manifest)?;
-                let listing = run(scratch.git(repository, None).args(arguments(&tree)), None)?;
-                (listing, Some(scratch))
+            match ProcessGit::output_bytes(repository, arguments(&manifest.head)) {
+                Ok(listing) => (listing, None),
+                Err(refusal) if without_answer(&refusal) => return Err(refusal),
+                Err(_) => {
+                    let scratch = temporary_scratch(repository)?;
+                    let tree = archived_head_tree(&scratch, repository, archive, manifest)?;
+                    let listing = run(scratch.git(repository, None).args(arguments(&tree)), None)?;
+                    (listing, Some(scratch))
+                }
             };
         let mut head = Self {
             files: BTreeSet::new(),
@@ -2804,8 +2806,10 @@ fn tree_ignore_files(
             .arg(&rules_patch),
         None,
     );
-    if applied.is_err() {
-        return Ok(None);
+    match applied {
+        Ok(_) => {}
+        Err(refusal) if without_answer(&refusal) => return Err(refusal),
+        Err(_) => return Ok(None),
     }
     let listing = run(
         scratch
@@ -3237,8 +3241,9 @@ fn archived_head_tree(
         .and_then(text)
         .map(|tree| tree.trim().to_owned())
     };
-    if let Ok(tree) = read() {
-        return Ok(tree);
+    match read() {
+        Err(refusal) if !without_answer(&refusal) => {}
+        looked => return looked,
     }
     let Some(bundle) = &manifest.bundle else {
         return Err(unusable(format!(
@@ -3256,6 +3261,9 @@ fn archived_head_tree(
         None,
     )?;
     read().map_err(|refusal| {
+        if without_answer(&refusal) {
+            return refusal;
+        }
         unusable(format!(
             "HEAD {} is in neither {} nor the archive's bundle: {}",
             manifest.head,

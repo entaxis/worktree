@@ -527,7 +527,7 @@ impl WorkPort for ProcessGit {
             .args(["merge-tree", "--write-tree", "-z"])
             .args(["--name-only", "--no-messages"])
             .args([commit.parent.as_str(), taken.as_str()]);
-        let ended = process::run(&mut command, Input::Nothing, process::everything)?;
+        let ended = process::run(&mut command, Input::Nothing, process::everything)?.answered()?;
         let conflict = match ended.status.code() {
             Some(0) => false,
             Some(1) => true,

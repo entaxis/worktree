@@ -425,7 +425,7 @@ pub(crate) fn settings(
     pattern: &str,
 ) -> Result<Vec<(String, String)>, Refusal> {
     command.args(["config", "-z", "--get-regexp", pattern]);
-    let settings = process::run(command, Input::Nothing, process::everything)?;
+    let settings = process::run(command, Input::Nothing, process::everything)?.answered()?;
     // One is the status for no setting of the names.
     if !matches!(settings.status.code(), Some(0 | 1)) {
         return Err(Refusal::new(

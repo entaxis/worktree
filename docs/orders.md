@@ -203,7 +203,7 @@ only what JSON demands.
 | `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
 | `show-too-large` | `show` | The file is longer than `show_bytes`. |
 | `join-not-shown` | `show` | The file could not be written, or it would not be the one of the first answer. |
-| `service-failed` | all | The service could not read or write its state. The same order goes on. |
+| `service-failed` | all | The service could not read or write its state, or Git ended without an answer. The same order goes on. |
 
 Both lists are closed. A refusal carries no text besides its name.
 
@@ -390,6 +390,11 @@ itself once more for each call, as `worktree order-git`, and this guard ends the
 service is gone. It cannot reach a process that left the group, or one that stayed when Git had ended.
 Run the service as a systemd unit that keeps `KillMode=control-group`, its default, and those end as well.
 On another system there is no guard, and whatever starts the service has to end what it leaves.
+
+The guard says over a pipe of its own that Git ended, and only then its exit code is Git's. A call without
+that word, and one that a signal ended, says nothing about what the service asked: the order is refused as
+`service-failed`, no refusal is saved, and the same order goes on. The service does not start after such a
+call either (`git-without-answer`).
 
 ## Durable state
 
