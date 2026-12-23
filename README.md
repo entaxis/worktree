@@ -182,10 +182,10 @@ tree, the manager compares the tree's `.git` with the file `git worktree add` ma
 that names the tree's administrative directory in that repository, which names the tree back. Any
 other `.git` is refused by name as `worktree-git-file-mismatch` and no Git command runs there;
 `git worktree repair <tree>`, run in the repository, writes the file again. The repository's own
-filters and hooks stay in force, but the Git call that removes a tree runs no hook and no file
-system monitor. The settings of a submodule or of any other repository inside a tree are never in
-force. `--repo` with a path inside a managed tree means the repository of its record, and a path in
-another repository inside that tree is refused as `repository-inside-managed-tree`.
+filters stay in force. No Git command in an existing tree starts a hook, and the one that removes a
+tree starts no file system monitor. The settings of a submodule or of any other repository inside a
+tree are never in force. `--repo` with a path inside a managed tree means the repository of its record,
+and a path in another repository inside that tree is refused as `repository-inside-managed-tree`.
 
 Recovery proof is based only on exact refs currently advertised by configured remotes. Branches,
 tags, pull-request refs such as `refs/pull/*`, and custom namespaces can all prove recovery. The

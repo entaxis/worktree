@@ -739,6 +739,37 @@ fn a_repository_in_an_ignored_directory_starts_nothing_until_its_archive_is_prun
 }
 
 #[test]
+fn no_command_in_an_existing_tree_starts_a_hook() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree("hooks");
+    let named = tree.to_str().unwrap();
+    // A relative path of hooks is one below the tree Git works in.
+    git(
+        &fixture.repository,
+        &["config", "--local", "core.hooksPath", ".husky"],
+    );
+    for hook in [
+        "post-index-change",
+        "post-checkout",
+        "reference-transaction",
+    ] {
+        fixture.program(&tree.join(".husky").join(hook), "hook");
+    }
+    git(&tree, &["read-tree", "HEAD"]);
+    assert_eq!(fixture.started(), ["hook"], "Git itself starts it");
+
+    write(&tree.join("source"), "changed\n");
+    fixture.ok(&["discard-cache", named]);
+    fixture.ok(&["finish", "--archive", named]);
+    fixture.sweep("hooks");
+    // The removal writes the index of the tree back to HEAD first.
+    let applied = fixture.gc("--apply", "hooks");
+    assert!(applied["evidence"].is_object(), "{applied}");
+    assert!(!tree.exists());
+    fixture.started_nothing();
+}
+
+#[test]
 fn discard_cache_starts_nothing_a_submodule_names() {
     let fixture = Fixture::new();
     let (tree, nested) = fixture.tree_with_submodule("sub");
