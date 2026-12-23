@@ -382,6 +382,8 @@ pub struct OrderAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<OrderState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    decided: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tree: Option<OrderName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kept: Option<CommitId>,
@@ -415,6 +417,7 @@ impl OrderAnswer {
             order,
             id: id.cloned(),
             state: None,
+            decided: None,
             tree: None,
             kept: None,
             base: None,
@@ -466,6 +469,7 @@ impl OrderAnswer {
         let result = record.result.as_ref().filter(|_| ended);
         Self {
             state: Some(state),
+            decided: (state == OrderState::Interrupted).then_some(record.result.is_some()),
             tree: Some(record.tree.clone()),
             kept: record.taken.clone(),
             base: Some(record.base.clone()),
@@ -710,10 +714,21 @@ mod tests {
         let of = r#""id":"change-17-joined""#;
         let from = format!(r#""tree":"change-17","kept":"{b}","base":"{a}""#);
         let open = OrderAnswer::of_step(OrderKind::Look, &step, OrderState::Interrupted);
+        let decided = |word: &str| {
+            format!(
+                r#"{start},"order":"look",{of},"state":"interrupted","decided":{word},{from}}}"#
+            )
+        };
+        assert_eq!(text(&open), decided("true"));
+        let result = step.result.take();
+        let open = OrderAnswer::of_step(OrderKind::Look, &step, OrderState::Interrupted);
+        assert_eq!(text(&open), decided("false"));
+        let runs = OrderAnswer::of_step(OrderKind::Look, &step, OrderState::Running);
         assert_eq!(
-            text(&open),
-            format!(r#"{start},"order":"look",{of},"state":"interrupted",{from}}}"#)
+            text(&runs),
+            format!(r#"{start},"order":"look",{of},"state":"running",{from}}}"#)
         );
+        step.result = result;
 
         step.ended = true;
         let joined = step.answer(OrderKind::Look).unwrap().with_tip(commit("a"));

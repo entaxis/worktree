@@ -514,15 +514,20 @@ where
     }
 
     /// What became of a `keep` or a `join`.
-    pub(super) fn look_at_step(&self, step: &StepRecord) -> Result<OrderAnswer, Stop> {
-        let answer = step.answer(OrderKind::Look).unwrap_or_else(|| {
-            let state = if self.is_running(&step.id) {
-                OrderState::Running
-            } else {
-                OrderState::Interrupted
-            };
-            OrderAnswer::of_step(OrderKind::Look, step, state)
-        });
+    pub(super) fn look_at_step(&self, mut step: StepRecord) -> Result<OrderAnswer, Stop> {
+        let running = !step.ended && self.is_running(&step.id);
+        if !running && !step.ended {
+            // It may have come further between the two.
+            step = self.saved_step(&step.id)?.unwrap_or(step);
+        }
+        let state = if running {
+            OrderState::Running
+        } else {
+            OrderState::Interrupted
+        };
+        let answer = step
+            .answer(OrderKind::Look)
+            .unwrap_or_else(|| OrderAnswer::of_step(OrderKind::Look, &step, state));
         Ok(match step.kind {
             StepKind::Keep => answer,
             StepKind::Join => answer.with_tip(self.base_tip()?),

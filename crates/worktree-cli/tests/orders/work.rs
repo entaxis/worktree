@@ -307,6 +307,11 @@ pub(crate) fn shown() {
 
 /// How many commits in the repository are of the order `id`.
 fn commits_of(world: &World, id: &str) -> usize {
+    commits(world, id).len()
+}
+
+/// The commits in the repository that are of the order `id`, whether or not a ref holds them.
+fn commits(world: &World, id: &str) -> Vec<String> {
     let objects = git(
         &world.repository,
         &[
@@ -324,7 +329,8 @@ fn commits_of(world: &World, id: &str) -> usize {
                 .lines()
                 .any(|found| found == line)
         })
-        .count()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// After a kill the order `line` with the id `id` ends with the one commit it ever made.
@@ -663,6 +669,80 @@ pub(crate) fn locked_ref() {
         assert_eq!(commits_of(&world, id), 1);
         let commit = field(&answer, "commit");
         assert_eq!(content(&world, &commit, "source"), "changed");
+    }
+}
+
+/// A step that was interrupted is decided once its commit is made. It ends with that commit then,
+/// and before with what the tree holds when it is sent again.
+pub(crate) fn decided() {
+    let world = World::new();
+    world.change_setting("git_seconds = 1000", "git_seconds = 5");
+    let tree = {
+        let service = world.serve();
+        let files = [("source", "first\n")];
+        let mut caller = world.call(&service);
+        changed_tree(&world, &mut caller, "t", &world.commit, &files)
+    };
+    let source = tree.join("source");
+    // The answer of the order `line`, sent again after the time limit ended its call of `verb`.
+    let again = |verb: &str, id: &str, line: &str, decided: bool, meanwhile: &dyn Fn()| {
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = world
+            .start(&format!("stall:{verb}"), Some(gate.local_addr().unwrap()))
+            .unwrap();
+        let mut caller = world.call(&service);
+        assert_eq!(caller.state(line), "time-limit");
+        drop(gate);
+        let looks = |caller: &mut Caller| {
+            let seen = caller.answer(&look(id));
+            assert_eq!(field(&seen, "state"), "interrupted", "{seen}");
+            assert_eq!(field(&seen, "decided"), decided.to_string(), "{seen}");
+            assert_eq!(field(&seen, "commit"), "", "{seen}");
+        };
+        looks(&mut caller);
+        meanwhile();
+        looks(&mut caller);
+        let answer = caller.answer(line);
+        assert!(!answer.contains("decided"), "{answer}");
+        assert_eq!(caller.answer(line), answer);
+        assert_eq!(commits(&world, id), [field(&answer, "commit")]);
+        answer
+    };
+    let holds = |answer: &str| {
+        assert_eq!(field(answer, "state"), "kept", "{answer}");
+        content(&world, &field(answer, "commit"), "source")
+    };
+
+    let kept = again("write-tree", "before", &keep("before", "t"), false, &|| {
+        write(&source, "second\n");
+    });
+    assert_eq!(holds(&kept), "second");
+    let kept = again("update-ref", "after", &keep("after", "t"), true, &|| {
+        write(&source, "third\n");
+    });
+    assert_eq!(holds(&kept), "second");
+    // A commit that is gone is made again, from the files as they are by then.
+    let kept = again("update-ref", "gone", &keep("gone", "t"), true, &|| {
+        write(&source, "fourth\n");
+        let commit = commits(&world, "gone").remove(0);
+        let (directory, file) = commit.split_at(2);
+        let objects = world.repository.join(".git/objects");
+        std::fs::remove_file(objects.join(directory).join(file)).unwrap();
+    });
+    assert_eq!(holds(&kept), "fourth");
+
+    let mut tip = world.commit.clone();
+    for (verb, id, decided) in [
+        ("merge-tree", "join-before", false),
+        ("update-ref", "join-after", true),
+    ] {
+        let joined = again(verb, id, &join(id, "t"), decided, &|| {
+            advance(&world, id, "of main\n");
+        });
+        assert_eq!(field(&joined, "state"), "joined", "{joined}");
+        assert_eq!(field(&joined, "base"), tip);
+        assert_eq!(field(&joined, "kept"), field(&kept, "commit"));
+        tip = git(&world.repository, &["rev-parse", "HEAD"]);
     }
 }
 

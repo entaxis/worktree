@@ -468,7 +468,7 @@ where
 
     fn look(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
         if let Some(step) = self.saved_step(id)? {
-            return self.look_at_step(&step);
+            return self.look_at_step(step);
         }
         let saved = self.saved(id)?;
         let state = self.state(&saved)?;

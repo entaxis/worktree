@@ -145,17 +145,19 @@ one that another order has or that is `null`.
 {"version":1,"service":"worktree","ok":false,"order":"make","id":"change-17","refusal":"id-has-other-content"}
 {"version":1,"service":"worktree","ok":true,"order":"keep","id":"change-17-kept","state":"kept","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"456789abcdef0123456789abcdef0123456789ab","ignored":2}
 {"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"0123456789abcdef0123456789abcdef01234567"}
+{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-19-kept","state":"interrupted","decided":true,"tree":"change-19","base":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
 The fields come in this order and without spaces: `version`, `service`, `ok`, `order`, `id`, and then with
-`ok` true `state`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length` and `sha256`,
-as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
-`length` are integers, `ok` is a boolean, the others are strings. `service` is always `worktree`; an order
-does not carry it. `order` and `id` are absent where the line did not hold readable ones. A string escapes
-only what JSON demands.
+`ok` true `state`, `decided`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length` and
+`sha256`, as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
+`length` are integers, `ok` and `decided` are booleans, the others are strings. `service` is always
+`worktree`; an order does not carry it. `order` and `id` are absent where the line did not hold readable ones.
+A string escapes only what JSON demands.
 
 | Field | Of a `keep` | Of a `join` |
 | --- | --- | --- |
+| `decided` | With `interrupted`: whether its commit is made and saved. | The same. |
 | `tree` | The id of the tree. | The id of the tree. |
 | `kept` | | The kept commit it took. |
 | `base` | The parent of the commit. | The commit of the base branch it was built on, and the parent of the result. |
@@ -172,7 +174,7 @@ only what JSON demands.
 | `conflict` | `join`, `look` | The two change the same place. A `make` with `from` gets a tree that holds the marks. |
 | `shown` | `show` | The file at `path` holds what the join changes. |
 | `running` | all | An order for this id is being carried out. Look again. |
-| `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. |
+| `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. `decided` says from where a `keep` or a `join` does. |
 | `finished` | `finish`, `look` | The tree is finished. `head` is the commit it stood at. |
 | `removed` | `look` | The tree was finished or retired and is gone. |
 
@@ -235,6 +237,13 @@ Both lists are closed. A refusal carries no text besides its name.
 - Their first answers are `kept`, `joined` and `conflict`. After a refusal the order stays open, `look` says
   `interrupted`, and the same order tries again. `start-unknown`, `tree-unknown` and `nothing-kept` come
   before anything is saved, and leave the id free.
+- An `interrupted` answer for a `keep` or a `join` has `decided`. With `true` the commit of the order is made
+  and saved, and the same order ends with that commit, whatever the tree holds by now. With `false` a `keep`
+  that is sent again reads the tree as it is then. The answer names no commit in either case.
+- A caller that sends a refused or unanswered `keep` again and may have changed the tree since asks `look`
+  first. With `decided` `true` it sends a new id when it wants the tree as it is now. A saved commit that is
+  gone from the repository is made again from the files as they are, so `decided` does not promise the older
+  files.
 - `show` saves its first answer with the `join` and is no order of its own.
 - The same `make` gets the first answer again, octet for octet, whatever became of the tree since. It
   gets `running` while the first one is being carried out.
