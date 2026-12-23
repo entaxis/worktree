@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 20] = [
+    let tests: [(&str, fn()); 21] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         ("the_service_listens_on_loopback_alone", addresses),
         ("finish_keeps_the_guarantees_of_finish", finish_guarantees),
         ("one_service_serves_a_registry", one_service),
+        ("a_service_that_cannot_accept_ends", no_descriptor),
         ("no_hook_starts", no_hooks),
         ("a_filter_in_the_tree_is_refused", filters),
         ("a_filter_nobody_listed_is_refused", other_filters),
@@ -1214,6 +1215,33 @@ fn one_service() {
     let refused: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(refused["code"], "orders-already-served");
 }
+
+/// Without a free descriptor the service ends; it does not try again without a pause.
+#[cfg(target_os = "linux")]
+fn no_descriptor() {
+    let world = World::new();
+    let mut service = world.serve();
+    let process = service.child.id().to_string();
+    let open = Path::new("/proc").join(&process).join("fd");
+    let free = (0..1024)
+        .find(|number: &u32| std::fs::symlink_metadata(open.join(number.to_string())).is_err())
+        .unwrap();
+    let limited = Command::new("prlimit")
+        .args(["--pid", &process, &format!("--nofile={free}:{free}")])
+        .status()
+        .unwrap();
+    assert!(limited.success());
+    // Linux reserves a descriptor before it waits, so this caller may still be accepted.
+    let mut socket = TcpStream::connect(service.address).unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    let _ = socket.read(&mut [0]);
+    let next = TcpStream::connect(service.address);
+    assert!(next.is_err(), "the service still listens");
+    assert!(!service.child.wait().unwrap().success());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_descriptor() {}
 
 /// A commit is somebody else's work: no file of it runs on the host.
 fn no_hooks() {

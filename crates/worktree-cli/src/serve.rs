@@ -270,7 +270,7 @@ impl ClientCertVerifier for RightVerifier {
     }
 }
 
-/// Listen until the process ends.
+/// Listen until the process ends, or until no connection can be accepted any more.
 pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     let settings = Settings::read(&args.settings).map_err(anyhow::Error::new)?;
     let tls = Arc::new(settings.tls().map_err(anyhow::Error::new)?);
@@ -287,7 +287,19 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     )?;
     let open = Arc::new(AtomicUsize::new(0));
     for socket in listener.incoming() {
-        let Ok(socket) = socket else { continue };
+        let socket = match socket {
+            Ok(socket) => socket,
+            // These two are of the one connection. Any other error would come again at once.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let Some(place) = Place::take(&open) else {
             continue;
         };
