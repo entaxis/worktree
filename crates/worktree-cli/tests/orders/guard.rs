@@ -7,7 +7,7 @@
 use super::work::{advance, field, join, keep, show, write};
 use super::{World, finish, look, make, refused_start, state};
 use b10x_worktree::work::{Author, WorkSettings};
-use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, WorktreeManager};
+use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, TreeBounds, WorktreeManager};
 use b10x_worktree_domain::{GitRevision, OrderMessage};
 use b10x_worktree_git::{OrderPrograms, ProcessGit};
 use b10x_worktree_state::{
@@ -68,7 +68,10 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
     let settings = DeskSettings {
         base: GitRevision::new("refs/remotes/origin/main").unwrap(),
         trees: many,
-        tree_bytes: whole(1_000_000),
+        tree: TreeBounds {
+            bytes: whole(1_000_000),
+            path_bytes: whole(1_000_000),
+        },
         work: WorkSettings {
             author,
             keep_files: whole(1000),

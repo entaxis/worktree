@@ -16,6 +16,8 @@
   `typed_steps_1` at the first start of the service; its version does not change.
 - An order of `worktree serve` is refused as `service-failed`, and goes on when it is sent again, when a Git
   call ended without an answer of Git. `b10x-worktree` has `without_answer` for such a refusal.
+- The setting `tree_path_bytes` bounds the paths of a tree's entries together, and `finish` and `keep` refuse
+  a tree above it as `tree-paths-too-large`. `GitPort::require_finishable` takes both bounds as `TreeBounds`.
 - `worktree serve` keeps what changed in a tree as one commit (`keep`), joins the last kept commit with the
   base branch as one commit on top of it or as a conflict a new tree can take (`join`), and writes what a
   join changes into one file (`show`). A `make` starts a tree from a kept commit or from a conflict by the id

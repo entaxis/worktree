@@ -5,7 +5,7 @@
 //! entry and past no link, and Git makes the commit from that copy with an index of its own. The
 //! attributes that decide how a join is made and shown are those of the base's commit.
 
-use crate::beneath::{Beneath, open_file, unreadable, walk};
+use crate::beneath::{Beneath, Room, open_file, unreadable, walk};
 use crate::creation::{Orders, settings};
 use crate::digest::{hash_reader, hex};
 use crate::process::{self, Input, fed};
@@ -16,7 +16,7 @@ use b10x_worktree::work::{
     NOTHING_TO_KEEP, NewCommit, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE,
     ShowRequest, WorkPort,
 };
-use b10x_worktree::{FILE_NOT_REGULAR, GitPort as _, TREE_TOO_LARGE};
+use b10x_worktree::{FILE_NOT_REGULAR, GitPort as _, TreeBounds};
 use b10x_worktree_domain::{
     CommitId, OrderName, Refusal, ShownFile, StepResult, filter_command_defect,
 };
@@ -168,11 +168,13 @@ fn copy_files(
     root: &Path,
     files: &Path,
     mut ignored: HashSet<PathBuf>,
-    largest: u64,
+    largest: &TreeBounds,
 ) -> Result<(BTreeSet<PathBuf>, u64), Refusal> {
     let mut copied = BTreeSet::new();
-    let (mut left_out, mut left) = (0, largest);
+    let mut left_out = 0;
+    let mut left = Room::new(root, largest);
     let extent = walk(root, Path::new(""), |path, entry| {
+        left.entry(path)?;
         let refuse = |code, what: &str| {
             Err(Refusal::new(
                 code,
@@ -206,17 +208,9 @@ fn copy_files(
         if !kind.is_file() {
             return refuse(FILE_NOT_REGULAR, "no regular file");
         }
-        let length = copy_file(root, path, &files.join(path), left)
+        let length = copy_file(root, path, &files.join(path), left.files())
             .map_err(|error| unreadable(&root.join(path), &error))?;
-        left = left.checked_sub(length).ok_or_else(|| {
-            Refusal::new(
-                TREE_TOO_LARGE,
-                format!(
-                    "{}: its files are larger together than the {largest} bytes the settings allow",
-                    root.display()
-                ),
-            )
-        })?;
+        left.file(length)?;
         copied.insert(path.to_path_buf());
         Ok(false)
     })?;
@@ -467,8 +461,7 @@ impl WorkPort for ProcessGit {
             .filter(|path| !path.is_empty())
             .map(|path| path_from_git_bytes(path.strip_suffix(b"/").unwrap_or(path)))
             .collect::<Result<_, _>>()?;
-        let (copied, ignored) =
-            copy_files(tree.path(), &copy.files(), ignored, request.tree_bytes)?;
+        let (copied, ignored) = copy_files(tree.path(), &copy.files(), ignored, request.largest)?;
         Self::finished(copy.git_on_files(&tree).args([
             "-c",
             "core.safecrlf=false",

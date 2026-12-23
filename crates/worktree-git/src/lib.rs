@@ -1,6 +1,6 @@
 //! Git CLI adapter. Commands are executed directly, never through a shell.
 
-use b10x_worktree::{GitPort, without_answer};
+use b10x_worktree::{GitPort, TreeBounds, without_answer};
 #[cfg(unix)]
 use b10x_worktree_domain::{
     ArchiveContents, ArchiveEvidence, ArchiveManifest, ArchiveReference, ArchiveRequest,
@@ -1376,7 +1376,7 @@ impl GitPort for ProcessGit {
         self.only_filters(repository, tree)
     }
 
-    fn require_finishable(&self, tree: &Path, largest: u64) -> Result<(), Refusal> {
+    fn require_finishable(&self, tree: &Path, largest: &TreeBounds) -> Result<(), Refusal> {
         beneath::require_finishable(tree, largest)
     }
 

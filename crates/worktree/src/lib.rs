@@ -34,6 +34,9 @@ pub const GIT_UNAVAILABLE: &str = "git-unavailable";
 /// Refusal code of a tree whose files are larger together than the settings of a service for
 /// orders allow.
 pub const TREE_TOO_LARGE: &str = "tree-too-large";
+/// Refusal code of a tree whose entries have paths that are longer together than the settings of
+/// a service for orders allow.
+pub const TREE_PATHS_TOO_LARGE: &str = "tree-paths-too-large";
 /// Refusal code of a tree with directories so deep that Git leaves them out.
 pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
@@ -44,6 +47,15 @@ pub const FILE_NOT_REGULAR: &str = "file-not-regular";
 #[must_use]
 pub fn without_answer(refusal: &Refusal) -> bool {
     [TIME_LIMIT, GIT_WITHOUT_ANSWER, GIT_UNAVAILABLE].contains(&refusal.code.as_str())
+}
+
+/// How large a tree may be that an order reads.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeBounds {
+    /// The most bytes its files and links have together.
+    pub bytes: std::num::NonZeroU64,
+    /// The most bytes the paths of its entries have together, each from the root of the tree.
+    pub path_bytes: std::num::NonZeroU64,
 }
 
 /// Time source used by lifecycle decisions.
@@ -120,10 +132,10 @@ pub trait GitPort: Send + Sync {
     }
     /// Refuse the tree at `tree` as [`FILE_NOT_REGULAR`] when it holds a `.gitignore`, a
     /// `.gitattributes`, a `.gitmodules`, a `.worktreekeep` or a `.git` of its own that is no
-    /// regular file, as [`TREE_TOO_LARGE`] when its files are larger together than `largest`
-    /// bytes, and as [`TREE_TOO_DEEP`] when Git would leave out its deepest directories. No file
+    /// regular file, as [`TREE_TOO_LARGE`] or [`TREE_PATHS_TOO_LARGE`] when it is larger
+    /// than `largest`, and as [`TREE_TOO_DEEP`] when Git would leave out its deepest directories. No file
     /// is read. The default refuses.
-    fn require_finishable(&self, tree: &Path, _largest: u64) -> Result<(), Refusal> {
+    fn require_finishable(&self, tree: &Path, _largest: &TreeBounds) -> Result<(), Refusal> {
         Err(Refusal::new(
             "tree-size-unsupported",
             format!("this Git adapter cannot measure {}", tree.display()),

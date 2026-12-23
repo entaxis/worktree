@@ -128,6 +128,7 @@ fn main() -> ExitCode {
         ),
         ("a_tree_in_use_is_not_kept", work::lease),
         ("each_bound_holds_at_its_limit", work::bounds),
+        ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
         ("a_failed_guard_is_no_answer_of_git", guard::failed_guard),
         ("a_service_without_git_ends_no_order", guard::no_git),
     ];
@@ -511,6 +512,7 @@ impl World {
                 "version = 1\nlisten = '{listen}'\nrepository = '{}'\n\
                  base = 'refs/remotes/origin/main'\ntrees = {trees}\nfilters = []\n\
                  merge_drivers = []\ngit_seconds = 1000\ntree_bytes = 1000000\n\
+                 tree_path_bytes = 3000000\n\
                  author_name = 'Order Service'\nauthor_email = 'orders@example.invalid'\n\
                  keep_files = 1000\nkeep_bytes = 100000\ncommits = 1000\n\
                  show_file_bytes = 10000\nshow_bytes = 100000\n\
@@ -1753,6 +1755,51 @@ fn tree_size() {
     std::fs::remove_file(&ignored).unwrap();
     assert_eq!(caller.state(&finish("a")), "finished");
     assert!(world.patch("a").contains(&"x".repeat(1000)));
+}
+
+/// Empty files and directories have no bytes, but a path each.
+fn tree_paths() {
+    let world = World::new();
+    world.change_setting("tree_path_bytes = 3000000", "tree_path_bytes = 1000");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&world.make("a")), "made");
+    let tree = world.tree("a");
+    let kept = r#"{"version":1,"order":"keep","id":"k","tree":"a"}"#;
+    std::fs::write(tree.join("source"), "changed\n").unwrap();
+    // The entries every tree of this world has.
+    let own = [".git", ".gitignore", "second", "source"].concat().len();
+    let name = |length: usize| "e".repeat(length);
+    let above = |inside: usize| name(150) + "/" + &name(inside);
+    // The path of an entry counts from the root, with that of its directory.
+    let inside = [1, 2, 3].map(|part| above(150 + part));
+    let inside_length: usize = inside.iter().map(String::len).sum();
+    assert!(own + 150 + inside_length > 1000);
+    for (path, directory) in inside.iter().zip([true, false, true]) {
+        let path = tree.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if directory {
+            std::fs::create_dir(path).unwrap();
+        } else {
+            std::fs::write(path, "").unwrap();
+        }
+    }
+    for (order, id, line) in [("finish", "a", finish("a")), ("keep", "k", kept.to_owned())] {
+        let refused = refusal(order, id, "tree-paths-too-large");
+        assert_eq!(caller.answer(&line), refused);
+    }
+    assert_eq!(caller.state(&look("a")), "made");
+
+    // At the bound to the octet.
+    std::fs::remove_dir(tree.join(&inside[2])).unwrap();
+    let left = 1000 - own - 150 - inside[0].len() - inside[1].len();
+    std::fs::write(tree.join(name(left)), "").unwrap();
+    assert_eq!(caller.state(kept), "kept");
+    std::fs::rename(tree.join(name(left)), tree.join(name(left + 1))).unwrap();
+    let refused = refusal("finish", "a", "tree-paths-too-large");
+    assert_eq!(caller.answer(&finish("a")), refused);
+    std::fs::remove_file(tree.join(name(left + 1))).unwrap();
+    assert_eq!(caller.state(&finish("a")), "finished");
 }
 
 fn swapped() {

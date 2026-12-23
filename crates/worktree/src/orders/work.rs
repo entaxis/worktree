@@ -6,7 +6,7 @@
 //! with the commit it would have ended with.
 
 use super::{Held, OrderDesk, OrderPort, Stop};
-use crate::{Clock, GitPort, RegistryPort};
+use crate::{Clock, GitPort, RegistryPort, TreeBounds};
 use b10x_worktree_domain::{
     CommitId, Lifecycle, OrderAnswer, OrderKind, OrderName, OrderRecord, OrderRefusal, OrderStart,
     OrderState, Refusal, ShownFile, StepKind, StepOrder, StepRecord, StepResult, WorktreeRecord,
@@ -116,8 +116,8 @@ pub struct KeepRequest<'a> {
     pub tree: &'a Path,
     /// The commit the tree started at. A file it holds is not ignored.
     pub start: &'a CommitId,
-    /// The most bytes that are read of the tree.
-    pub tree_bytes: u64,
+    /// How large the tree may be.
+    pub largest: &'a TreeBounds,
     /// The most files that may differ from the parent.
     pub files: u64,
     /// The most bytes those files may have together.
@@ -419,7 +419,7 @@ where
         let record = self.standing(&made)?;
         self.require_no_lease(&record)?;
         let git = &self.manager.git;
-        git.require_finishable(&record.path, self.largest.get())
+        git.require_finishable(&record.path, &self.largest)
             .and_then(|()| self.require_filters(&record.path))
             .map_err(Stop::not_committed)?;
         let message = message(step, "Tree", step.tree.as_str());
@@ -429,7 +429,7 @@ where
                 id: &step.id,
                 tree: &record.path,
                 start: &made.commit,
-                tree_bytes: self.largest.get(),
+                largest: &self.largest,
                 files: self.work.keep_files.get(),
                 bytes: self.work.keep_bytes.get(),
             })

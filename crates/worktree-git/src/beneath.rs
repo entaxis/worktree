@@ -6,7 +6,9 @@
 //! of the tree. Elsewhere each directory is looked at before the path is used.
 
 use crate::cache::GIT_PATH_LIMIT;
-use b10x_worktree::{FILE_NOT_REGULAR, TREE_TOO_DEEP, TREE_TOO_LARGE};
+use b10x_worktree::{
+    FILE_NOT_REGULAR, TREE_PATHS_TOO_LARGE, TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds,
+};
 use b10x_worktree_domain::{KEEP_FILE, Refusal};
 use std::ffi::OsStr;
 use std::fs::{DirEntry, File, OpenOptions};
@@ -188,12 +190,69 @@ pub(crate) fn walk(
     Ok(extent)
 }
 
-/// Refuse a tree at `root` that Git cannot read to its end or that is larger than `largest`: the
-/// lengths of all its files and links together, ignored ones and build output included. No file
-/// is opened.
-pub(crate) fn require_finishable(root: &Path, largest: u64) -> Result<(), Refusal> {
-    let mut left = largest;
+/// What a tree may still hold while it is walked.
+pub(crate) struct Room<'a> {
+    root: &'a Path,
+    largest: &'a TreeBounds,
+    files: u64,
+    paths: u64,
+}
+
+impl<'a> Room<'a> {
+    pub(crate) fn new(root: &'a Path, largest: &'a TreeBounds) -> Self {
+        Self {
+            root,
+            largest,
+            files: largest.bytes.get(),
+            paths: largest.path_bytes.get(),
+        }
+    }
+
+    /// The bytes files may still have.
+    pub(crate) fn files(&self) -> u64 {
+        self.files
+    }
+
+    /// Take the room of an entry, whatever it is: that of its path from the root.
+    pub(crate) fn entry(&mut self, path: &Path) -> Result<(), Refusal> {
+        let length = path.as_os_str().len() as u64;
+        self.paths = self.paths.checked_sub(length).ok_or_else(|| {
+            Refusal::new(
+                TREE_PATHS_TOO_LARGE,
+                format!(
+                    "{}: the paths of its entries are longer together than the {} bytes the \
+                     settings allow",
+                    self.root.display(),
+                    self.largest.path_bytes
+                ),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Take the room of a file or a link of `length` bytes.
+    pub(crate) fn file(&mut self, length: u64) -> Result<(), Refusal> {
+        self.files = self.files.checked_sub(length).ok_or_else(|| {
+            Refusal::new(
+                TREE_TOO_LARGE,
+                format!(
+                    "{}: its files are larger together than the {} bytes the settings allow",
+                    self.root.display(),
+                    self.largest.bytes
+                ),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Refuse a tree at `root` that Git cannot read to its end or that is larger than `largest`, with
+/// all its files, links and directories, ignored ones and build output included. No file is
+/// opened, and no directory once the entries before it have taken the room.
+pub(crate) fn require_finishable(root: &Path, largest: &TreeBounds) -> Result<(), Refusal> {
+    let mut left = Room::new(root, largest);
     let extent = walk(root, Path::new(""), |path, entry| {
+        left.entry(path)?;
         let failed = |error: Error| unreadable(&root.join(path), &error);
         let kind = entry.file_type().map_err(failed)?;
         let name = entry.file_name();
@@ -210,16 +269,7 @@ pub(crate) fn require_finishable(root: &Path, largest: u64) -> Result<(), Refusa
         if kind.is_dir() {
             return Ok(true);
         }
-        let length = entry.metadata().map_err(failed)?.len();
-        left = left.checked_sub(length).ok_or_else(|| {
-            Refusal::new(
-                TREE_TOO_LARGE,
-                format!(
-                    "{}: its files are larger together than the {largest} bytes the settings allow",
-                    root.display()
-                ),
-            )
-        })?;
+        left.file(entry.metadata().map_err(failed)?.len())?;
         Ok(false)
     })?;
     extent.require_within_git(root)
@@ -292,8 +342,38 @@ mod tests {
         assert_eq!(extent.levels, 3);
 
         let length = 5 + "..".len() as u64;
-        assert!(require_finishable(root.path(), length).is_ok());
-        let refusal = require_finishable(root.path(), length - 1).unwrap_err();
-        assert_eq!(refusal.code, TREE_TOO_LARGE);
+        let paths = "a".len() + "a/b".len() + "a/b/c".len() + "a/b/up".len() + "a/file".len();
+        let paths = paths as u64;
+        let refused = |bytes, path_bytes| {
+            require_finishable(root.path(), &bounds(bytes, path_bytes))
+                .err()
+                .map(|refusal| refusal.code)
+        };
+        assert_eq!(refused(length, paths), None);
+        assert_eq!(refused(length - 1, paths).unwrap(), TREE_TOO_LARGE);
+        assert_eq!(refused(length, paths - 1).unwrap(), TREE_PATHS_TOO_LARGE);
+    }
+
+    fn bounds(bytes: u64, path_bytes: u64) -> TreeBounds {
+        TreeBounds {
+            bytes: bytes.try_into().unwrap(),
+            path_bytes: path_bytes.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn no_directory_is_opened_beyond_the_bound_of_the_paths() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["aa", "bb", "cc"] {
+            // Whoever looks into one of them is refused for another reason.
+            std::fs::create_dir_all(root.path().join(directory).join(".gitignore")).unwrap();
+        }
+        let refused = |path_bytes| {
+            require_finishable(root.path(), &bounds(1, path_bytes))
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(refused(5), TREE_PATHS_TOO_LARGE);
+        assert_eq!(refused(100), FILE_NOT_REGULAR);
     }
 }

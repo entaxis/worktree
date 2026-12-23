@@ -21,6 +21,7 @@ filters = []
 merge_drivers = []
 git_seconds = 300
 tree_bytes = 2000000000
+tree_path_bytes = 50000000
 author_name = "Order Service"
 author_email = "orders@example.com"
 keep_files = 2000
@@ -44,6 +45,7 @@ client_name = "checkouts.example.internal"
 | `merge_drivers` | The names of the merge drivers that may be set for the repository, `[]` for none. See [Join](#join). |
 | `git_seconds` | The longest one Git call of the service may take, in seconds, 1 or more. |
 | `tree_bytes` | The largest tree `finish` and `keep` take, in bytes, 1 or more. See [Finish](#finish). |
+| `tree_path_bytes` | The most bytes the paths of all entries of such a tree may have together, 1 or more. See [Finish](#finish). |
 | `author_name`, `author_email` | The author and committer of every commit the service makes. Each starts and ends with a letter or a digit and holds no control character, `<` or `>`; any other is refused at the start as `author-not-allowed`. |
 | `keep_files` | The most files one `keep` may change, a deleted one included, 1 or more. |
 | `keep_bytes` | The most bytes the files one `keep` adds or changes may have together, 1 or more. |
@@ -184,6 +186,7 @@ only what JSON demands.
 | `tree-in-use` | `finish`, `keep` | A session holds a lease on the tree, or for `keep` another order works on it. |
 | `tree-locked` | `finish` | Git holds a lock in the tree, or an operation is in progress. |
 | `tree-too-large` | `finish`, `keep` | The files of the tree are larger together than `tree_bytes`. |
+| `tree-paths-too-large` | `finish`, `keep` | The paths of the tree's entries are longer together than `tree_path_bytes`. |
 | `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
 | `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
@@ -246,6 +249,9 @@ It is `worktree finish --archive` with two differences:
 - It looks at the whole tree first and opens no file for it. It refuses
   - `tree-too-large`: the lengths of all files and links together are more than `tree_bytes`. Ignored files
     and build output count, although an archive leaves build output out.
+  - `tree-paths-too-large`: the paths of all entries, directories and empty files included and each from the
+    root of the tree, have more bytes together than `tree_path_bytes`. The service holds the paths of a tree
+    in memory. It looks into no further directory after that.
   - `tree-too-deep`: Git holds one file descriptor for each level of directories and leaves out, without
     an error, what it cannot open. The levels and 64 more have to fit into the limit of the process
     (`ulimit -n`), and the path of each directory into 4095 octets.

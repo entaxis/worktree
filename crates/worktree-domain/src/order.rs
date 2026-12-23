@@ -315,6 +315,8 @@ pub enum OrderRefusal {
     TreeNotFinished,
     /// The files of the tree are larger together than the settings allow.
     TreeTooLarge,
+    /// The paths of its entries are longer together than the settings of the service allow.
+    TreePathsTooLarge,
     /// The directories of the tree go deeper than Git looks.
     TreeTooDeep,
     /// A file of the tree that Git reads is a link, a pipe or anything else but a file.

@@ -5,7 +5,7 @@
 use crate::{archive_root, emit_success};
 use anyhow::Result;
 use b10x_worktree::work::{Author, WorkSettings};
-use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, WorktreeManager};
+use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, TreeBounds, WorktreeManager};
 use b10x_worktree_domain::{
     CLI_PROTOCOL_VERSION, GitRevision, ORDER_LINE_LIMIT, ORDER_PROTOCOL_VERSION, OrderAnswer,
     OrderMessage, OrderMessageVersion, OrderName, OrderRefusal, Refusal,
@@ -89,6 +89,7 @@ struct Settings {
     merge_drivers: BTreeSet<String>,
     git_seconds: NonZeroU64,
     tree_bytes: NonZeroU64,
+    tree_path_bytes: NonZeroU64,
     author_name: String,
     author_email: String,
     keep_files: NonZeroU64,
@@ -149,7 +150,10 @@ impl Settings {
         Ok(DeskSettings {
             base: GitRevision::new(self.base.clone())?,
             trees: self.trees,
-            tree_bytes: self.tree_bytes,
+            tree: TreeBounds {
+                bytes: self.tree_bytes,
+                path_bytes: self.tree_path_bytes,
+            },
             work: WorkSettings {
                 author: Author::new(self.author_name.clone(), self.author_email.clone())?,
                 keep_files: self.keep_files,

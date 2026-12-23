@@ -7,8 +7,8 @@
 
 use crate::{
     CREATION_RUNNING, Clock, FILE_NOT_REGULAR, FILTER_IN_TREE, FILTER_NOT_ALLOWED, FinishOptions,
-    GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort, TIME_LIMIT, TREE_TOO_DEEP,
-    TREE_TOO_LARGE, WorktreeManager, require_canonical_policy,
+    GIT_UNAVAILABLE, GIT_WITHOUT_ANSWER, GitPort, RegistryPort, TIME_LIMIT, TREE_PATHS_TOO_LARGE,
+    TREE_TOO_DEEP, TREE_TOO_LARGE, TreeBounds, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
     CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
@@ -16,7 +16,7 @@ use b10x_worktree_domain::{
     WorkspacePolicy, WorktreeRecord,
 };
 use std::collections::BTreeSet;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -64,8 +64,8 @@ pub struct DeskSettings {
     pub base: GitRevision,
     /// The most trees that stand at once.
     pub trees: NonZeroUsize,
-    /// The most bytes of a tree that is finished or kept.
-    pub tree_bytes: NonZeroU64,
+    /// How large a tree may be that is finished or kept.
+    pub tree: TreeBounds,
     /// The commits and the shown files.
     pub work: WorkSettings,
 }
@@ -77,7 +77,7 @@ pub struct OrderDesk<G, R, C> {
     repository: PathBuf,
     base: GitRevision,
     trees: NonZeroUsize,
-    largest: NonZeroU64,
+    largest: TreeBounds,
     work: WorkSettings,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
@@ -140,6 +140,7 @@ impl Stop {
             TIME_LIMIT => OrderRefusal::TimeLimit,
             GIT_WITHOUT_ANSWER | GIT_UNAVAILABLE => OrderRefusal::ServiceFailed,
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
+            TREE_PATHS_TOO_LARGE => OrderRefusal::TreePathsTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
             FILE_NOT_REGULAR => OrderRefusal::FileNotRegular,
             LINK_IN_TREE => OrderRefusal::LinkInTree,
@@ -189,7 +190,7 @@ where
             repository,
             base: settings.base,
             trees: settings.trees,
-            largest: settings.tree_bytes,
+            largest: settings.tree,
             work: settings.work,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
@@ -567,7 +568,7 @@ where
         let finished = self
             .manager
             .git
-            .require_finishable(&record.path, self.largest.get())
+            .require_finishable(&record.path, &self.largest)
             .and_then(|()| self.require_filters(&record.path))
             .and_then(|()| self.manager.finish_record_with(&record, options));
         match finished {
