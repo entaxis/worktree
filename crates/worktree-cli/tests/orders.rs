@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     if Path::new(&invoked).file_name() == Some("git".as_ref()) {
         return stand_in(&args.collect::<Vec<_>>());
     }
-    let tests: [(&str, fn()); 29] = [
+    let tests: [(&str, fn()); 30] = [
         ("a_program_orders_a_tree_looks_and_finishes_it", whole_way),
         ("the_same_id_with_other_content_is_refused", other_content),
         ("a_line_that_is_no_order_is_refused_by_name", no_orders),
@@ -54,6 +54,7 @@ fn main() -> ExitCode {
         ("a_half_made_tree_is_completed_or_made_anew", half_made),
         ("an_answer_the_kill_took_is_given", unsaved_answers),
         ("git_that_outlives_the_service_is_not_doubled", orphaned_git),
+        ("git_ends_with_the_service", git_ends_too),
         ("an_order_goes_on_when_its_caller_is_gone", caller_gone),
         (
             "a_caller_without_the_certificate_gets_nothing",
@@ -147,7 +148,9 @@ fn stand_in(args: &[OsString]) -> ExitCode {
         }
         "hold" | "orphan" if adds => {
             if what == "orphan" {
-                kill_the_service();
+                let service = service();
+                kill(std::os::unix::process::parent_id());
+                kill(service);
             }
             wait_for_the_test();
             return real(args);
@@ -173,12 +176,30 @@ fn real(args: &[OsString]) -> ExitCode {
 }
 
 fn kill_the_service() {
-    let service = std::os::unix::process::parent_id().to_string();
-    let killed = Command::new("kill")
-        .args(["-KILL", &service])
+    kill(service());
+}
+
+/// The service this Git runs for. On Linux a guard stands between the two, which is started with
+/// the id of the service.
+fn service() -> u32 {
+    let parent = std::os::unix::process::parent_id();
+    let words = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap_or_default();
+    let mut words = words.split(|octet| *octet == 0);
+    words
+        .find(|word| *word == b"order-git")
+        .and_then(|_| words.next())
+        .map_or(parent, |id| {
+            String::from_utf8_lossy(id).parse::<u32>().unwrap()
+        })
+}
+
+/// End `process`, which may have ended already.
+fn kill(process: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &process.to_string()])
+        .stderr(Stdio::null())
         .status()
         .unwrap();
-    assert!(killed.success());
 }
 
 /// What a kill can leave of a tree that `git <settings> -C <repository> worktree add [options]
@@ -1178,6 +1199,43 @@ fn caller_gone() {
     let made = second.answer(&world.make("a"));
     world.assert_one_tree("a", &made);
 }
+
+/// The gate stands open as long as Git or a process that it started holds the other side.
+#[cfg(target_os = "linux")]
+fn git_ends_too() {
+    let world = World::new();
+    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (verb, state) in [
+        ("add", "make"),
+        ("reset", "make"),
+        ("hash-object", "finish"),
+    ] {
+        let address = Some(gate.local_addr().unwrap());
+        let mut service = world.start(&format!("stall:{verb}"), address).unwrap();
+        let mut caller = world.call(&service);
+        let order = if state == "make" {
+            world.make(verb)
+        } else {
+            assert_eq!(caller.state(&world.make(verb)), "made");
+            std::fs::write(world.tree(verb).join("source"), "changed\n").unwrap();
+            finish(verb)
+        };
+        caller.send(&order).unwrap();
+        let (mut held, _) = gate.accept().unwrap();
+        held.set_read_timeout(Some(PATIENCE)).unwrap();
+        service.child.kill().unwrap();
+        service.child.wait().unwrap();
+        let left = held.read_to_end(&mut Vec::new());
+        assert!(left.is_ok(), "{verb}: a process is left: {left:?}");
+        drop(service);
+        let service = world.serve();
+        let done = world.call(&service).state(&order);
+        assert_eq!(done, if state == "make" { "made" } else { "finished" });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn git_ends_too() {}
 
 fn certificates() {
     let world = World::new();

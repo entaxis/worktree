@@ -4,6 +4,10 @@
 //! group of its own. A call at its limit is ended with everything that is left in its group, and
 //! refused as [`TIME_LIMIT`]. Everywhere else a call runs as long as it takes, in the group of its
 //! caller, so that a signal from a terminal reaches it.
+//!
+//! A process that is killed can end nothing itself. On Linux a Git call of the service therefore
+//! runs under a [`guard`], a process of this program that watches both and ends the group once the
+//! service is gone.
 
 use b10x_worktree::TIME_LIMIT;
 use b10x_worktree_domain::Refusal;
@@ -29,6 +33,85 @@ pub(crate) fn serve_orders(limit: Duration) -> Result<(), Refusal> {
 /// Whether this process serves orders.
 pub(crate) fn serves_orders() -> bool {
     LIMIT.get().is_some()
+}
+
+/// The first argument this program is started with to be the [`guard`] of a Git call.
+pub const GUARD: &str = "order-git";
+
+/// A `git` command. Where this process serves orders and the system lets a guard watch it, the
+/// command is that of the guard.
+pub(crate) fn git() -> Command {
+    if cfg!(target_os = "linux") && serves_orders() {
+        // The program that runs, also when another one has taken its place on disk.
+        let mut command = Command::new("/proc/self/exe");
+        command.args([GUARD, &std::process::id().to_string(), "git"]);
+        command
+    } else {
+        Command::new("git")
+    }
+}
+
+/// Run `command` for the process `service`, the parent of this one, and return its exit code.
+///
+/// When the service ends first, however it ends, this ends its own process group: itself, the
+/// command, and what the command started. It has to be the leader of that group. A program that
+/// calls [`ProcessGit::for_orders`](crate::ProcessGit::for_orders) calls this when it is started
+/// with [`GUARD`], the id of the service and the command as its arguments.
+#[cfg(target_os = "linux")]
+pub fn guard(service: u32, command: &[std::ffi::OsString]) -> Result<i32, Refusal> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::Errno;
+    use rustix::process::{
+        Pid, PidfdFlags, Signal, getpgrp, getpid, getppid, kill_process_group, pidfd_open,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let refused = |reason: &str| Refusal::new("git-guard-failed", reason);
+    let failed = |error: Errno| refused(&error.to_string());
+    let service = i32::try_from(service)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| refused("the service has no such process id"))?;
+    let serving = pidfd_open(service, PidfdFlags::empty()).map_err(failed)?;
+    // Somebody else may have the id by now, unless it still is the parent's.
+    if getppid() != Some(service) || getpgrp() != getpid() {
+        return Err(refused("the service did not start this process, or ended"));
+    }
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| refused("there is no command"))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|error| Refusal::new("git-unavailable", error.to_string()))?;
+    let watch = || {
+        let running = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?;
+        let mut ends = [&running, &serving].map(|end| PollFd::new(end, PollFlags::IN));
+        while let Err(error) = poll(&mut ends, None) {
+            if error != Errno::INTR {
+                return Err(error);
+            }
+        }
+        Ok(!ends[0].revents().is_empty())
+    };
+    if !matches!(watch(), Ok(true)) {
+        let _ = kill_process_group(getpgrp(), Signal::KILL);
+    }
+    let status = child
+        .wait()
+        .map_err(|error| Refusal::new("git-guard-failed", error.to_string()))?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+}
+
+/// Nothing here lets a process watch another that is not its child.
+#[cfg(not(target_os = "linux"))]
+pub fn guard(_service: u32, _command: &[std::ffi::OsString]) -> Result<i32, Refusal> {
+    Err(Refusal::new(
+        "git-guard-failed",
+        "there is no guard for a Git call on this system",
+    ))
 }
 
 /// Writes the standard input of a process.

@@ -58,6 +58,9 @@ enum Command {
     Reconcile(ReconcileArgs),
     /// Take typed orders of a program over TLS on a loopback address: make, look, finish.
     Serve(serve::ServeArgs),
+    /// Run one Git command of `serve`, and end it when the service ends.
+    #[command(name = b10x_worktree_git::GUARD, hide = true)]
+    OrderGit(serve::OrderGitArgs),
     /// Check configuration, registry and Git prerequisites.
     Doctor {
         /// Exit unsuccessfully if any check fails.
@@ -461,6 +464,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::PruneArchives(args) => prune_archives(args, cli.json),
         Command::Reconcile(args) => reconcile(args, cli.json),
         Command::Serve(args) => serve::serve(args, cli.json),
+        Command::OrderGit(args) => serve::order_git(args),
         Command::Doctor { check } => doctor(*check, cli.json),
         Command::Repo { command } => repo(command, cli.json),
         Command::Hook { command } => hook(command, cli.json),

@@ -9,7 +9,7 @@ use b10x_worktree_domain::{
     CLI_PROTOCOL_VERSION, GitRevision, ORDER_LINE_LIMIT, ORDER_PROTOCOL_VERSION, OrderAnswer,
     OrderMessage, OrderMessageVersion, OrderName, OrderRefusal, Refusal,
 };
-use b10x_worktree_git::ProcessGit;
+use b10x_worktree_git::{ProcessGit, guard};
 use b10x_worktree_state::{
     SqliteRegistry, config_path, load_config, registry_path, resolve_policy, state_home,
 };
@@ -27,6 +27,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -58,6 +59,21 @@ pub(crate) struct ServeArgs {
     /// Settings of the service: address, repository, limits and certificate files.
     #[arg(long)]
     settings: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OrderGitArgs {
+    /// Process id of the service.
+    service: u32,
+    /// The Git command and its arguments.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<OsString>,
+}
+
+/// Run one Git command of the service under its guard, and end with its exit code.
+pub(crate) fn order_git(args: &OrderGitArgs) -> Result<()> {
+    let code = guard(args.service, &args.command).map_err(anyhow::Error::new)?;
+    std::process::exit(code)
 }
 
 #[derive(Debug, Deserialize)]

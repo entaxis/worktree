@@ -30,6 +30,8 @@ mod process;
 mod seed;
 mod tree;
 
+pub use process::{GUARD, guard};
+
 use process::Input;
 use tree::{ManagedTree, git};
 

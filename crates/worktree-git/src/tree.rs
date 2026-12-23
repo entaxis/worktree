@@ -46,7 +46,7 @@ const PATH_FILE_LIMIT: u64 = 64 * 1024;
 /// In a process that serves orders it also takes no setting of Git from the environment, and gets
 /// nothing over any transport, not even content a partial clone left out ([`may_fetch`]).
 pub(crate) fn git() -> Command {
-    let mut command = Command::new("git");
+    let mut command = process::git();
     command.args(NO_HOOKS);
     if process::serves_orders() {
         for (name, _) in std::env::vars_os() {
