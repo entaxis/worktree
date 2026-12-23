@@ -662,12 +662,17 @@ impl WorkPort for ProcessGit {
                 format!("{name} leads to another ref"),
             ));
         }
-        let holds = Self::finished(git_in(repository).args([
+        let listed = Self::finished(git_in(repository).args([
             "for-each-ref",
-            "--format=%(objectname)",
+            "--format=%(refname) %(objectname)",
             &name,
         ]))?;
-        if holds.is_empty() {
+        // Git lists what stands below the name too.
+        let own = format!("{name} ");
+        let holds = listed
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| line.strip_prefix(own.as_bytes()));
+        let Some(holds) = holds else {
             // Only where no ref of the name stands, and never through one that came meanwhile.
             let nothing = "0".repeat(commit.as_str().len());
             let written = Self::finished(git_in(repository).args([
@@ -682,8 +687,8 @@ impl WorkPort for ProcessGit {
                 Err(refusal) if without_answer(&refusal) => Err(refusal),
                 Err(refusal) => Err(ref_lock(repository, &name)?.unwrap_or(refusal)),
             };
-        }
-        if object_id(&holds)? == *commit {
+        };
+        if object_id(holds)? == *commit {
             return Ok(true);
         }
         Err(Refusal::new(

@@ -423,8 +423,9 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
   process that is killed meanwhile leaves it, and the order is `ref-locked` as long as it stands. It does not
   say whose it is, so the service deletes none. Its standard error names the path. A person makes sure that no
   Git process works in the repository and deletes the file; the same order then ends with the commit it made.
-- No further try changes a ref of the id that holds another commit or leads to another ref, or a file in the
-  tree whose name Git does not take, such as `.GIT`. A person deletes such a ref, or renames the file.
+- No further try changes a ref of the id that holds another commit or leads to another ref, a ref below that
+  name, whatever it holds, or a file in the tree whose name Git does not take, such as `.GIT`. A person deletes
+  such a ref, or renames the file.
 - `commits` counts every ref below `refs/worktree-orders/`, conflicts included and whoever made it, and the
   `keep` and `join` being carried out. The service deletes none. An operator makes a place with
   `git update-ref -d refs/worktree-orders/<id>`.

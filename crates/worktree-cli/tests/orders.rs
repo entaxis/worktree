@@ -141,6 +141,7 @@ const CASES: &[(&str, fn())] = &[
     ("a_held_commit_has_a_ref_of_its_own", work::other_refs),
     ("a_lock_on_the_ref_of_a_commit_is_named", work::locked_ref),
     ("a_look_says_whether_a_step_is_decided", work::decided),
+    ("a_ref_below_the_name_holds_no_commit", work::refs_below),
     ("each_bound_holds_at_its_limit", work::bounds),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),

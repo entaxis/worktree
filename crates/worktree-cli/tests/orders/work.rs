@@ -672,6 +672,44 @@ pub(crate) fn locked_ref() {
     }
 }
 
+/// A ref below the name of an order is not the one that holds its commit, whatever it names.
+pub(crate) fn refs_below() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let files = [("source", "changed\n")];
+    changed_tree(&world, &mut caller, "t", &world.commit, &files);
+    let refs = |options: &[&str]| git(&world.repository, options);
+    for (id, same) in [("other", false), ("same", true)] {
+        let line = keep(id, "t");
+        // The commit is made and saved, and no ref holds it.
+        let lock = format!(".git/refs/worktree-orders/{id}.lock");
+        let lock = world.repository.join(lock);
+        write(&lock, "");
+        assert_eq!(caller.state(&line), "ref-locked");
+        std::fs::remove_file(&lock).unwrap();
+        let commit = commits(&world, id).remove(0);
+        let held = if same { &commit } else { &world.commit };
+        let below = format!("refs/worktree-orders/{id}/x");
+        refs(&["update-ref", &below, held]);
+        for _ in 0..2 {
+            let refused = refusal("keep", id, "commit-not-made");
+            assert_eq!(caller.answer(&line), refused);
+            assert_eq!(caller.state(&look(id)), "interrupted");
+            let format = "--format=%(refname) %(objectname)";
+            let name = format!("refs/worktree-orders/{id}");
+            let found = refs(&["for-each-ref", format, &name]);
+            assert_eq!(found, format!("{below} {held}"));
+        }
+        refs(&["update-ref", "-d", &below]);
+        let kept = caller.answer(&line);
+        assert_eq!(field(&kept, "state"), "kept", "{kept}");
+        assert_eq!(field(&kept, "commit"), commit);
+        let own = format!("refs/worktree-orders/{id}");
+        assert_eq!(refs(&["rev-parse", &own]), commit);
+    }
+}
+
 /// A step that was interrupted is decided once its commit is made. It ends with that commit then,
 /// and before with what the tree holds when it is sent again.
 pub(crate) fn decided() {
