@@ -137,6 +137,19 @@ fn alternate(objects: &Path) -> Result<PathBuf, Refusal> {
     path_from_git_bytes(&quoted)
 }
 
+/// Whether `name` is a ref that leads to another name. A listing of the refs leaves out one that
+/// leads to nothing, and not every Git keeps such a one when the ref is written.
+fn leads_to_another(repository: &Path, name: &str) -> Result<bool, Refusal> {
+    let mut command = git_in(repository);
+    command.args(["symbolic-ref", "--quiet", name]);
+    let ended = process::run(&mut command, Input::Nothing, process::everything)?.answered()?;
+    // Exit status 1 is Git's answer that it is no such ref, or none at all.
+    if ended.status.code() == Some(1) {
+        return Ok(false);
+    }
+    ended.success().map(|_| true)
+}
+
 /// The refusal of the ref `name` when a lock file of Git stands beside it. Whether the Git process
 /// that made the file still runs, and whose it was, the file does not say, so it stays.
 fn ref_lock(repository: &Path, name: &str) -> Result<Option<Refusal>, Refusal> {
@@ -638,13 +651,19 @@ impl WorkPort for ProcessGit {
             looked => looked?,
         };
         let name = format!("{HELD}{id}");
+        if leads_to_another(repository, &name)? {
+            return Err(Refusal::new(
+                "held-commit-differs",
+                format!("{name} leads to another ref"),
+            ));
+        }
         let holds = Self::finished(git_in(repository).args([
             "for-each-ref",
             "--format=%(objectname)",
             &name,
         ]))?;
         if holds.is_empty() {
-            // Only where no ref of the name stands, not even one that leads to another name.
+            // Only where no ref of the name stands, and never through one that came meanwhile.
             let nothing = "0".repeat(commit.as_str().len());
             let written = Self::finished(git_in(repository).args([
                 "update-ref",
