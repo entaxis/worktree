@@ -500,13 +500,14 @@ involved. Configuration and workspace-policy schemas also remain on version 1.
 ## Orders of a program
 
 `worktree serve --settings <file>` lets a program without a shell and without Git make a tree at a commit,
-look what became of it, and finish it. It listens on a loopback address alone, over TLS 1.3, and accepts
-only a client with the certificate made for this right. An order is one JSON object on one line, and its
-id is its key: the same order gets its first answer again, also after a kill of either side. The service
-is off until somebody starts it. It starts no hook and no content filter that its settings do not list or
-that lies in the tree, asks no remote, and gives each Git call a time limit. It makes no more trees than its
-settings allow and finishes none that is larger. [Typed orders](docs/orders.md) is the whole protocol
-(`orders/1`).
+look what became of it, and finish it. The program can have what changed in a tree kept as one commit, have
+that commit joined with the base branch, and have the join shown as one file; no branch moves. The service
+listens on a loopback address alone, over TLS 1.3, and accepts only a client with the certificate made for
+this right. An order is one JSON object on one line, and its id is its key: the same order gets its first
+answer again, also after a kill of either side. The service is off until somebody starts it. It starts no
+hook and no content filter or merge driver that its settings do not list, asks no remote, and gives each Git
+call a time limit. Its settings bound the trees, the commits and the size of each.
+[Typed orders](docs/orders.md) is the whole protocol (`orders/1`).
 
 ## Embed
 

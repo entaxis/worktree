@@ -352,6 +352,14 @@ without files and asks that before the first file is written. `GitPort::require_
 before anything of it is read. The desk finishes the tree of the registry's record, found by the id of the
 order, and never one that a path leads to.
 
+A `keep` and a `join` are steps with a row of their own (`orders/work.rs`). The desk saves what the commit is
+made from, lets `WorkPort` make the commit, saves its id, has a ref hold it, and marks the step as ended;
+each of these can be done again and gives the same commit. `ProcessGit` copies the files of a tree below its
+own directory, past no link (`beneath.rs`), and makes the commit from the copy with an index of its own, so it
+writes nothing in the tree. `join` and `show` run in the primary checkout with the attributes of the base's
+commit and touch no file there. The row of a `make` holds the parent of everything kept from its tree, which
+for a tree that takes a conflict is the base of that join.
+
 `process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
 process group. On Linux the group's leader is a guard, this program started once more (`order-git`): it
 watches the service and Git through process descriptors and ends the group when the service is gone first.

@@ -249,14 +249,17 @@ independent policy: every decision must come from the public façade.
   `target`, or whose `target/` Git does not ignore, is not seeded. Which units are the
   workspace's own is decided in `b10x-worktree-domain` (`seed.rs`) from the dep-info files
   alone: no Cargo is run and no manifest is read. Off by default.
-- `serve` takes three orders and no other: make, look, finish (`docs/orders.md`). It listens on a
-  loopback address alone and reads no octet of an order before the client showed the certificate of
-  this right. An order's text reaches Git only as a full hexadecimal commit id or as the closed
-  alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
+- `serve` takes six orders and no other: make, look, finish, keep, join, show (`docs/orders.md`). It
+  listens on a loopback address alone and reads no octet of an order before the client showed the
+  certificate of this right. An order's text reaches Git only as a full hexadecimal commit id or as the
+  closed alphabet of `OrderName`. An order is saved before the service acts on it, its first answer never
   changes, and `finish` is `finish --archive`, never forced. A new step between the saving and the
   answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is somebody
   else's work: Git starts no file of it, neither as a hook nor as a filter (`filter_command_defect`,
-  `filter_names_tree`), and hands it to no filter the settings do not list. Every Git call of the
+  `filter_names_tree`), and hands it to no filter or merge driver the settings do not list. `keep` writes
+  nothing in a tree, no order moves a branch, and an order that goes on ends with the commit it would have
+  made: whatever a commit is made from is saved with the order, but for the files of the tree. `join` and
+  `show` read attributes from the base's commit (`--attr-source`). Every Git call of the
   service comes from `tree::git` and runs through `process::run`: it has the time limit, no `GIT_*` of
   the environment, no transport, and a guard that ends it with the service. A file or directory
   an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a

@@ -12,13 +12,20 @@
   many trees may stand at once, the longest a Git call may take and the largest tree that is finished.
   Git gets no setting from the environment and, on Linux, ends with the service. `finish` asks no remote:
   a commit is held when a ref of the primary checkout holds it. Off by default.
-  `docs/orders.md` is the protocol, `orders/1`. The registry gets the table `typed_orders_1` at the first
-  start of the service; its version does not change.
+  `docs/orders.md` is the protocol, `orders/1`. The registry gets the tables `typed_orders_1` and
+  `typed_steps_1` at the first start of the service; its version does not change.
+- `worktree serve` keeps what changed in a tree as one commit (`keep`), joins the last kept commit with the
+  base branch as one commit on top of it or as a conflict a new tree can take (`join`), and writes what a
+  join changes into one file (`show`). A `make` starts a tree from a kept commit or from a conflict by the id
+  of that order (`from`). The commits are held below `refs/worktree-orders/`, and an order that goes on after
+  a kill ends with the same commit. The attributes of files are those of the base's commit. The settings name
+  the author, the merge drivers that may be set, and a bound for each of the three orders.
 - An archive that was written on an order has the format `worktree.archive/4`, with `remotes_asked`
   false. The formats 1 to 3 are written as before.
 - `GitPort` has `resume_detached`, `creation_running`, `is_on`, `require_filters` and
-  `require_finishable`, each with a default, and `b10x-worktree` has `OrderDesk` and `OrderPort` for an
-  embedder with a transport of its own. One that uses `ProcessGit::for_orders` on Linux also calls
+  `require_finishable`, each with a default, and `b10x-worktree` has `OrderDesk`, `OrderPort` and
+  `work::WorkPort` for an embedder with a transport of its own. One that uses `ProcessGit::for_orders` on
+  Linux also calls
   `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
 - `gc` refuses a tree as `tree-too-deep` when its directories go deeper than Git can look with the
   file descriptors and the length of a path it has.

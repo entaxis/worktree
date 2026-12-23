@@ -1,9 +1,11 @@
 # Typed orders of a program
 
 `worktree serve` lets a program that has neither a shell nor Git ask for a managed tree, ask what
-became of it, and finish it. It is off by default: nothing starts it but the command itself, and it
-needs a settings file. This page is the whole protocol, `orders/1`, as this service speaks it: another
-service can have other orders in the same frame, and an answer names its service.
+became of it, and finish it. The program can also have what changed in a tree kept as a commit, have that
+commit joined with the base branch, and have the join shown as a file. The service is off by default:
+nothing starts it but the command itself, and it needs a settings file. This page is the whole protocol,
+`orders/1`, as this service speaks it: another service can have other orders in the same frame, and an
+answer names its service.
 
 ## Settings
 
@@ -16,8 +18,16 @@ repository = "/srv/checkouts/example"
 base = "refs/remotes/origin/main"
 trees = 8
 filters = []
+merge_drivers = []
 git_seconds = 300
 tree_bytes = 2000000000
+author_name = "Order Service"
+author_email = "orders@example.com"
+keep_files = 2000
+keep_bytes = 20000000
+commits = 500
+show_file_bytes = 200000
+show_bytes = 1000000
 certificate = "/run/worktree/server.pem"
 key = "/run/worktree/server.key"
 client_ca = "/run/worktree/client-ca.pem"
@@ -31,8 +41,15 @@ client_name = "checkouts.example.internal"
 | `base` | The branch an ordered commit has to be on: the commit is its tip or an ancestor of it. |
 | `trees` | How many trees of orders may stand at once, 1 or more. A finished tree stands until it is removed. |
 | `filters` | The names of the content filters that may be set for the repository, `[]` for none. See [What runs on the machine](#what-runs-on-the-machine). |
+| `merge_drivers` | The names of the merge drivers that may be set for the repository, `[]` for none. See [Join](#join). |
 | `git_seconds` | The longest one Git call of the service may take, in seconds, 1 or more. |
-| `tree_bytes` | The largest tree `finish` takes, in bytes, 1 or more. See [Finish](#finish). |
+| `tree_bytes` | The largest tree `finish` and `keep` take, in bytes, 1 or more. See [Finish](#finish). |
+| `author_name`, `author_email` | The author and committer of every commit the service makes. Each starts and ends with a letter or a digit and holds no control character, `<` or `>`; any other is refused at the start as `author-not-allowed`. |
+| `keep_files` | The most files one `keep` may change, a deleted one included, 1 or more. |
+| `keep_bytes` | The most bytes the files one `keep` adds or changes may have together, 1 or more. |
+| `commits` | The most commits of `keep` and `join` the service holds, 1 or more. See [Kept commits](#kept-commits). |
+| `show_file_bytes` | The most bytes `show` writes for one file, 1 or more. |
+| `show_bytes` | The most bytes of the whole file `show` writes, 1 or more. |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
 | `client_name` | The DNS name the client's certificate has to carry, letter for letter; upper and lower case are the same. |
@@ -85,15 +102,21 @@ unfinished last line is no order.
 {"version":1,"order":"make","id":"change-17","purpose":"dependency-refresh","commit":"0123456789abcdef0123456789abcdef01234567"}
 {"version":1,"order":"look","id":"change-17"}
 {"version":1,"order":"finish","id":"change-17"}
+{"version":1,"order":"keep","id":"change-17-kept","tree":"change-17"}
+{"version":1,"order":"join","id":"change-17-joined","tree":"change-17"}
+{"version":1,"order":"show","id":"change-17-joined"}
+{"version":1,"order":"make","id":"change-18","purpose":"dependency-refresh","from":"change-17-kept"}
 ```
 
 | Field | In | Form |
 | --- | --- | --- |
 | `version` | all | The number `1`. |
-| `order` | all | `make`, `look` or `finish`. |
-| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It becomes the id of the tree. |
+| `order` | all | `make`, `look`, `finish`, `keep`, `join` or `show`. |
+| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep` or a `join`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. |
 | `purpose` | `make` | The same form as `id`. |
-| `commit` | `make` | The full commit id: 40 or 64 of `0`-`9` and `a`-`f`. |
+| `commit` | `make` | The commit of the base branch the tree starts at, by its full id: 40 or 64 of `0`-`9` and `a`-`f`. |
+| `from` | `make` | The id of the `keep` or of the `join` in conflict the tree starts from, in place of `commit`. A `make` has one of the two; with both or with none it is `order-not-readable`. |
+| `tree` | `keep`, `join` | The id of the tree, which is that of its `make`. |
 
 The fields may come in any order. A missing, unknown or repeated field is `order-not-readable`, and so is
 one that another order has or that is `null`.
@@ -105,17 +128,34 @@ one that another order has or that is `null`.
 {"version":1,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"0123456789abcdef0123456789abcdef01234567","head":"89abcdef0123456789abcdef0123456789abcdef","path":"/srv/trees/example/change-17"}
 {"version":1,"service":"worktree","ok":true,"order":"look","id":"change-18","state":"refused","commit":"0123456789abcdef0123456789abcdef01234567","refusal":"commit-not-on-base"}
 {"version":1,"service":"worktree","ok":false,"order":"make","id":"change-17","refusal":"id-has-other-content"}
+{"version":1,"service":"worktree","ok":true,"order":"keep","id":"change-17-kept","state":"kept","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"456789abcdef0123456789abcdef0123456789ab","ignored":2}
+{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
 The fields come in this order and without spaces: `version`, `service`, `ok`, `order`, `id`, and then with
-`ok` true `state`, `commit`, `head`, `path` and `refusal`, as far as the state has them, or with `ok` false
-`refusal` alone. `version` is an integer, `ok` a boolean, the others are strings. `service` is always
-`worktree`; an order does not carry it. `order` and `id` are absent where the line did not hold readable
-ones. A string escapes only what JSON demands.
+`ok` true `state`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length`, `sha256` and
+`refusal`, as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
+`length` are integers, `ok` is a boolean, the others are strings. `service` is always `worktree`; an order
+does not carry it. `order` and `id` are absent where the line did not hold readable ones. A string escapes
+only what JSON demands.
+
+| Field | Of a `keep` | Of a `join` |
+| --- | --- | --- |
+| `tree` | The id of the tree. | The id of the tree. |
+| `kept` | | The kept commit it took. |
+| `base` | The parent of the commit. | The commit of the base branch it was built on, and the parent of the result. |
+| `commit` | The kept commit. | The result; absent with `conflict`. |
+| `tip` | | With `look`: the commit the base branch is at now. The result still fits when it equals `base`. |
+| `ignored` | How many ignored files stayed out of the commit. | |
+| `path`, `length`, `sha256` | | With `show`: the file, its length in octets and its SHA-256. |
 
 | `state` | Answers | Meaning |
 | --- | --- | --- |
 | `made` | `make`, `look` | The tree stands at `path`, detached at `commit`. |
+| `kept` | `keep`, `look` | What changed in the tree is the commit `commit`. |
+| `joined` | `join`, `look` | The kept commit and the base are the one commit `commit`. |
+| `conflict` | `join`, `look` | The two change the same place. A `make` with `from` gets a tree that holds the marks. |
+| `shown` | `show` | The file at `path` holds what the join changes. |
 | `running` | all | An order for this id is being carried out. Look again. |
 | `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. |
 | `finished` | `finish`, `look` | The tree is finished. `head` is the commit it stood at. |
@@ -126,26 +166,43 @@ ones. A string escapes only what JSON demands.
 | --- | --- | --- |
 | `order-not-readable` | all | The line is not an order. |
 | `version-not-supported` | all | `version` is a number other than `1`. |
-| `order-unknown` | all | `order` names none of the three. |
-| `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. |
-| `id-has-other-content` | `make` | The id was used for another purpose or commit. |
-| `id-taken` | `make` | The id belongs to a tree of somebody else, or to an order for another repository. |
+| `order-unknown` | all | `order` names none of the six. |
+| `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. `id-not-allowed` stands for `from` and `tree` too. |
+| `id-has-other-content` | `make`, `keep`, `join` | The id was used for another order, or for the same one with another purpose, start or tree. |
+| `id-taken` | `make`, `keep`, `join` | The id belongs to a tree of somebody else, or to an order for another repository. |
+| `start-unknown` | `make` | `from` is the id of no ended `keep` and of no `join` in conflict. |
 | `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
-| `filter-not-allowed` | `make`, `finish` | A content filter is set that `filters` does not list, or not with a command of the form below. |
-| `filter-in-tree` | `make`, `finish` | The command of a listed content filter names a path in the tree. |
-| `time-limit` | `make`, `finish` | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
+| `filter-not-allowed` | all but `look` | A content filter is set that `filters` does not list, or not with a command of the form below. |
+| `filter-in-tree` | `make`, `finish`, `keep` | The command of a listed content filter names a path in the tree. |
+| `time-limit` | all | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
 | `tree-not-made` | `make` | Git did not make the tree. The same order tries again. |
-| `id-unknown` | `look`, `finish` | No order of this id was saved. |
-| `tree-not-ready` | `finish` | The `make` of this id has not ended, or was refused. |
-| `tree-in-use` | `finish` | A session holds a lease on the tree. |
+| `id-unknown` | `look`, `finish`, `show` | No order of this id was saved; for `finish` no `make`, for `show` no `join`. |
+| `tree-unknown` | `keep`, `join` | No `make` of the id in `tree` was saved. |
+| `tree-not-ready` | `finish`, `keep` | The `make` of this id has not ended, or was refused. |
+| `tree-in-use` | `finish`, `keep` | A session holds a lease on the tree, or for `keep` another order works on it. |
 | `tree-locked` | `finish` | Git holds a lock in the tree, or an operation is in progress. |
-| `tree-too-large` | `finish` | The files of the tree are larger together than `tree_bytes`. |
-| `tree-too-deep` | `finish` | The directories of the tree go deeper than Git can look. |
-| `file-not-regular` | `finish` | A file of the tree that Git reads by its name is a link, a pipe or something else. |
+| `tree-too-large` | `finish`, `keep` | The files of the tree are larger together than `tree_bytes`. |
+| `tree-too-deep` | `finish`, `keep` | The directories of the tree go deeper than Git can look. |
+| `file-not-regular` | `finish`, `keep` | A file of the tree that Git reads by its name is a link, a pipe or something else, or `keep` found a pipe, a socket or a device. |
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
-| `tree-gone` | `finish` | The tree was retired without an order. |
+| `tree-gone` | `finish`, `keep` | The tree was retired without an order. |
+| `tree-finished` | `keep` | The tree is finished. |
+| `link-in-tree` | `keep` | The tree holds a symbolic link that Git does not ignore. |
+| `repository-in-tree` | `keep` | The tree holds a repository or records a submodule, and Git does not ignore it. |
+| `nothing-to-keep` | `keep` | The tree holds what the parent of its commits holds. |
+| `keep-too-many-files` | `keep` | More files changed than `keep_files` allows. |
+| `keep-too-large` | `keep` | The changed files are larger together than `keep_bytes`. |
+| `nothing-kept` | `join` | No `keep` of the tree has ended. |
+| `merge-driver-not-allowed` | `join` | A merge driver is set that `merge_drivers` does not list, or not with a command of the form below. |
+| `too-many-commits` | `keep`, `join` | The service holds as many commits as `commits` allows. The same order tries again. |
+| `commit-not-made` | `keep`, `join` | Git did not make the commit. The same order tries again. |
+| `join-not-ready` | `show` | The `join` of this id has not ended. |
+| `join-in-conflict` | `show` | The `join` of this id ended in a conflict, which is no candidate. |
+| `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
+| `show-too-large` | `show` | The file is longer than `show_bytes`. |
+| `join-not-shown` | `show` | The file could not be written, or it would not be the one of the first answer. |
 | `service-failed` | all | The service could not read or write its state. The same order goes on. |
 
 Both lists are closed. A refusal carries no text besides its name.
@@ -153,7 +210,13 @@ Both lists are closed. A refusal carries no text besides its name.
 ## What a repeated order does
 
 - The id is the key of an order. `make` is saved before the service acts on it, with its purpose, its
-  commit and the repository.
+  commit and the repository. With `from` the commit is the one that order left, and stays it.
+- `keep` and `join` are saved before the service acts too: with the tree, the time and the parent of the
+  commit, and a `join` with the kept commit it takes. A `make`, a `keep` and a `join` never share an id.
+- Their first answers are `kept`, `joined` and `conflict`. After a refusal the order stays open, `look` says
+  `interrupted`, and the same order tries again. `start-unknown`, `tree-unknown` and `nothing-kept` come
+  before anything is saved, and leave the id free.
+- `show` saves its first answer with the `join` and is no order of its own.
 - The same `make` gets the first answer again, octet for octet, whatever became of the tree since. It
   gets `running` while the first one is being carried out.
 - `id-taken`, `commit-unknown` and `commit-not-on-base` are first answers too: they are saved, and
@@ -193,6 +256,95 @@ None of these refusals is saved. The same `finish` tries again.
 
 Whoever writes in a tree can make its `finish` refuse for good, for example with a named pipe or with
 more than `tree_bytes`. Such a tree keeps its place among the `trees` until a person clears it.
+
+## Keep
+
+`keep` makes one commit of everything in a tree that Git does not ignore, whoever changed it and whether or
+not it is in the index of the tree. The tree is only read: its files, its index, its `HEAD` and its branches
+stay as they are, also after a refusal.
+
+- Every `keep` of a tree makes a whole commit with the same parent, not one on top of the last: the commit
+  the tree started at. In a tree that started from a conflict it is the base of that `join`, so no commit
+  with marks is in the history of a kept one.
+- Author and committer come from the settings, the time is the one the order was saved at, and the message
+  holds the purpose of the tree, the id of the order and the id of the tree. A commit is not signed. The
+  same files therefore get the same commit id after a kill.
+- The files are copied into a directory of the service first, each opened below the root of the tree without
+  following a link. A listed content filter gets the copy.
+- A file is ignored when Git ignores it there and the commit the tree started at does not hold it. `ignored`
+  counts those files one by one, also in a directory that is ignored as a whole; an ignored link counts, and
+  what it leads to does not.
+- `link-in-tree` and `repository-in-tree` also stand for a link or a submodule that the base already holds:
+  such a repository keeps no change through this service.
+- `keep_files` and `keep_bytes` count what differs from the parent of the commit.
+- Marks of a conflict that are left in a file are kept as any other line.
+
+A live lease refuses, before the files are read and once more after that. Nothing stops a process without a
+lease from writing meanwhile. A lock of Git in the tree does not refuse: `keep` does not use what it locks.
+
+## Join
+
+`join` takes the last kept commit of a tree and the commit the base branch is at, and makes one commit of
+both whose only parent is that commit of the base. It writes no file of a tree and no branch. The last kept
+commit is the one whose `keep` ended last. When the base branch moves, `look` shows another `tip`, and a
+`join` with a new id is built on it.
+
+- With `conflict` the service keeps the files with the marks. A `make` with the id of that `join` in `from`
+  gets a tree with them, a `keep` in that tree has the base as its parent, and the next `join` goes on from
+  there. A conflict without marks, for example a file that one side deleted, has no trace in the files.
+- The attributes of files (`.gitattributes`) come from the commit of the base branch the join is built on,
+  for `join` and `show`. What a kept commit changes in them counts from the next join on, once it is on
+  the base branch. Those of the machine and of the repository itself (`info/attributes`) stay in force.
+- `merge.renormalize` is false, and a conflict has two sides, whatever the settings say.
+- A merge driver is refused as `merge-driver-not-allowed` unless `merge_drivers` lists its name: each
+  `merge.<name>.driver`, whether or not a file uses it, and the value of `merge.default`, also when it names a
+  driver of Git's own. The command of a listed one has the form of a filter's command. The service looks at
+  its start and at each `join`.
+- `join` and `show` need Git 2.41 or later.
+
+## Show
+
+`show` writes what a `join` changes into one file and answers with its path, its length and its SHA-256. The
+file is outside every tree, `worktree/orders/shown/<id>` in the state directory, with mode 600. The same
+`show` gives the same octets: a file that is gone or that somebody changed is written again, and one that Git
+would write in other octets by now is refused as `join-not-shown`. It has three parts:
+
+```text
+worktree-join/1
+join change-17-joined
+base 0123456789abcdef0123456789abcdef01234567
+commit cdef0123456789abcdef0123456789abcdef0123
+files 2
+text M 100644 100644 src/main.rs
+not-shown A 000000 100644 images/logo.png
+
+diff --git a/src/main.rs b/src/main.rs
+...
+```
+
+- The head, up to `files` with their number.
+- One line for each changed file: `text` or `not-shown`, Git's letter for the change (`A`, `D`, `M`, `T`),
+  the mode before, the mode after, and the path as Git quotes it. The change of a `not-shown` file is not in
+  the patch: Git takes its content for binary, or the attributes of the base say so.
+- An empty line and Git's patch, without renames, with whole object ids and three lines of context.
+  Neither a program for differences nor one that turns a file into text runs.
+
+`show_file_bytes` counts one file's part of the patch, `show_bytes` the whole file. Above one of them nothing
+is written. The service deletes no such file.
+
+## Kept commits
+
+The commit of each ended `keep` and `join` is held by a ref of the service in the repository,
+`refs/worktree-orders/<id>`, so that `git gc` does not take it. No order names a ref, and no answer does.
+
+- For `finish` and the archive they are refs of the primary checkout like any other. A tree that stands
+  unchanged at a kept commit is finished without an archive. `worktree gc` asks the remotes, so it keeps such a
+  tree until a remote holds the commit or somebody archives it. What was changed in the tree is archived as
+  ever, whether or not a `keep` holds it.
+- Whoever deletes a ref takes the commit with the next `git gc`: the answers still name it, and a finished
+  tree has no archive of it. Delete one once its commit is somewhere else or not needed any more.
+- `commits` counts these refs, conflicts included, and the `keep` and `join` being carried out. The service
+  deletes none. An operator makes a place with `git update-ref -d refs/worktree-orders/<id>`.
 
 ## What runs on the machine
 
@@ -241,10 +393,13 @@ On another system there is no guard, and whatever starts the service has to end 
 
 ## Durable state
 
-The orders are a table of the registry, `typed_orders_1`, which the service makes at its first start; no
-other command reads or writes it, and the registry's version does not change. A row holds the id, the
-repository, the purpose, the commit, the time it was saved, and then what is known: the tree's path once
-it is made, the lasting refusal, the time a `finish` was saved, and the commit the tree was finished at.
+The orders are two tables of the registry, `typed_orders_1` and `typed_steps_1`, which the service makes at
+its first start; no other command reads or writes them, and the registry's version does not change. A row of
+the first is a `make`. It holds the id, the repository, the purpose, the commit, the id in `from`, the parent
+of what is kept from the tree, the time it was saved, and then what is known: the tree's path once it is
+made, the lasting refusal, the time a `finish` was saved, and the commit the tree was finished at. A row of
+the second is a `keep` or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes,
+and then the commit it made, that this ended it, and the file that shows it.
 A tree made on an order is an ordinary record of the registry with the owner `typed-order` and the
 order's time as its creation time; only a record with both is the order's own.
 
@@ -257,6 +412,12 @@ order's time as its creation time; only a record with both is the order's own.
 | the record became active | a tree without a saved answer | saves the answer |
 | `finish` was saved | an active tree, perhaps with an archive | finishes; an archive that holds the tree's state is used again |
 | the tree became finished | a finished record without a saved answer | saves the answer |
+| `keep` or `join` was saved | perhaps a copy of the files, and objects no ref holds | makes the commit; of the same files it is the same one |
+| the commit was saved | a commit no ref holds | holds it, or makes it again when it is gone |
+| a ref holds the commit | a commit without a saved answer | saves the answer |
+| `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
+
+A copy a killed `keep` left is deleted at the next start of the service.
 
 A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
 locked, nor that it does not.
