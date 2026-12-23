@@ -37,8 +37,7 @@
   also calls `b10x_worktree_git::guard` when it is started with `b10x_worktree_git::GUARD`.
 - `gc` refuses a tree as `tree-too-deep` when its directories go deeper than Git can look with the
   file descriptors and the length of a path it has.
-- An archive reads a tree's files without following a link that takes the place of a directory
-  meanwhile, and a patch of any size is written without being held in memory.
+- An archive reads each file through one descriptor and writes a patch of any size to a file.
 - The index of a tree, or of a populated submodule in it, that records a submodule at an absolute path or
   at one with `..` or `.git` is refused as `submodule-path-invalid`.
 - A tree with populated submodules nested deeper than 16 is refused as `submodules-too-deep`.

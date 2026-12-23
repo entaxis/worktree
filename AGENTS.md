@@ -261,7 +261,9 @@ independent policy: every decision must come from the public façade.
   made: whatever a commit is made from is saved with the order, but for the files of the tree. `join` and
   `show` read attributes from the base's commit (`--attr-source`). Every Git call of the
   service comes from `tree::git` and runs through `process::run`: it has the time limit, no `GIT_*` of
-  the environment, no transport, and a guard that ends it with the service. A file or directory
+  the environment, no transport, and a guard that ends it with the service and says that Git ended. Code
+  that reads a "no" of Git out of an exit code or a refusal asks `Ended::answered` or `without_answer`
+  first. A file or directory
   an archive takes from a tree is opened below its root without following a link (`beneath.rs`), and a
   walk holds one directory open.
 - Apply operations for GC and reconciliation require exact reviewed worktree ids. Cleanup and

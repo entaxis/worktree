@@ -41,7 +41,7 @@ pub const TREE_PATHS_TOO_LARGE: &str = "tree-paths-too-large";
 pub const SUBMODULES_TOO_DEEP: &str = "submodules-too-deep";
 /// Refusal code of a tree of which as many archives are set aside as an order leaves standing.
 pub const ARCHIVES_SET_ASIDE: &str = "archives-set-aside";
-/// Refusal code of a tree with directories so deep that Git leaves them out.
+/// Refusal code of a tree with directories deeper than Git can look.
 pub const TREE_TOO_DEEP: &str = "tree-too-deep";
 /// Refusal code of a file that Git reads and that is a link, a pipe or anything else but a file.
 pub const FILE_NOT_REGULAR: &str = "file-not-regular";

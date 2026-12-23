@@ -181,8 +181,7 @@ impl Reach {
         path: usize::MAX,
     };
 
-    /// As far as Git looks, which holds one descriptor for each level of directories and gives
-    /// each directory by its path.
+    /// As far as Git looks. Git holds one file descriptor for each level of directories.
     pub(crate) fn of_git() -> Self {
         Self {
             descriptors: most_descriptors().unwrap_or(u64::MAX),
