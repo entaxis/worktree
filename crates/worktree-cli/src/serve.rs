@@ -788,7 +788,7 @@ mod ends {
         let socket = TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
         socket.shutdown(Shutdown::Both).unwrap();
         // The harness may have begun a line.
-        writeln!(std::io::stdout(), "\n{ENDING}").unwrap();
+        println!("\n{ENDING}");
         match end {
             "ordinary" => {
                 notes::end(None);
