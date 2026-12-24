@@ -41,6 +41,8 @@ const GATE: &str = "WORKTREE_TEST_GATE";
 const SWAPPED: &str = "WORKTREE_TEST_SWAPPED";
 /// The directory of a tree that is filled during an order, or the file that grows.
 const FILLED: &str = "WORKTREE_TEST_FILLED";
+/// A file the real Git takes for the settings of the machine. Without one it reads none.
+const MACHINE: &str = "WORKTREE_TEST_MACHINE_SETTINGS";
 
 const RIGHT: &str = "checkouts.orders.test";
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -104,6 +106,10 @@ const CASES: &[(&str, fn())] = &[
     ("no_hook_starts", no_hooks),
     ("a_filter_is_named_by_an_absolute_path", filters),
     ("a_filter_nobody_listed_is_refused", other_filters),
+    (
+        "a_filter_the_machine_sets_has_to_be_listed",
+        machine_filters,
+    ),
     (
         "a_finished_or_interrupted_tree_keeps_its_place",
         kept_places,
@@ -235,9 +241,12 @@ fn assert_of_the_service(args: &[OsString]) {
 }
 
 fn stand_in(args: &[OsString]) -> ExitCode {
+    // Only a service names a step. For the embedding program this is the real Git and no more.
+    let Ok(step) = std::env::var(STEP) else {
+        return real(args);
+    };
     assert_of_the_service(args);
     let adds = args.iter().any(|arg| arg == "add");
-    let step = std::env::var(STEP).unwrap_or_default();
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
     match what {
         "before" | "after" | "pause" => {
@@ -369,10 +378,7 @@ fn is_named(arg: &std::ffi::OsStr, start: &str) -> bool {
 /// Write one half of a patch, which no pipe holds, and look for the file it goes to before the
 /// other half comes.
 fn patch_in_two(args: &[OsString]) -> ExitCode {
-    let git = Command::new(std::env::var_os(REAL_GIT).unwrap())
-        .args(args)
-        .output()
-        .unwrap();
+    let git = real_command().args(args).output().unwrap();
     let (first, second) = git.stdout.split_at(git.stdout.len() / 2);
     let mut patch = std::io::stdout();
     patch.write_all(first).unwrap();
@@ -397,7 +403,7 @@ fn swap_and_hash(args: &[OsString]) -> ExitCode {
     let away = outside.with_file_name("away");
     std::fs::rename(&place, &away).unwrap();
     std::os::unix::fs::symlink(outside, &place).unwrap();
-    let mut git = Command::new(std::env::var_os(REAL_GIT).unwrap())
+    let mut git = real_command()
         .args(args)
         .stdin(Stdio::piped())
         .spawn()
@@ -432,11 +438,20 @@ fn list_kept(args: &[OsString], file: &Path) -> ExitCode {
     ended
 }
 
+/// The real Git. A service takes every `GIT_*` from the environment of its Git, so the settings of
+/// the machine the tests run on are kept from it here: it reads those a test wrote, or none.
+fn real_command() -> Command {
+    let mut git = Command::new(std::env::var_os(REAL_GIT).expect("the real git is named"));
+    if let Some(settings) = std::env::var_os(MACHINE) {
+        git.env("GIT_CONFIG_SYSTEM", settings);
+    } else {
+        git.env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    git
+}
+
 fn real(args: &[OsString]) -> ExitCode {
-    let status = Command::new(std::env::var_os(REAL_GIT).expect("the real git is named"))
-        .args(args)
-        .status()
-        .unwrap();
+    let status = real_command().args(args).status().unwrap();
     ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
 }
 
@@ -476,9 +491,8 @@ fn leave_half_made(args: &[OsString], state: &str) {
     let admin = repository
         .join(".git/worktrees")
         .join(path.file_name().unwrap());
-    let git = std::env::var_os(REAL_GIT).unwrap();
     let add = |content: bool| {
-        let mut command = Command::new(&git);
+        let mut command = real_command();
         command.args(&args[..=verb]).arg("--detach");
         if !content {
             command.arg("--no-checkout");
@@ -501,7 +515,7 @@ fn leave_half_made(args: &[OsString], state: &str) {
         "on-a-branch" => {
             add(true);
             std::fs::remove_file(admin.join("locked")).unwrap();
-            let mut command = Command::new(&git);
+            let mut command = real_command();
             command.arg("-C").arg(path).args(["switch", "-q", "-c"]);
             assert!(command.arg("of-somebody").status().unwrap().success());
             std::fs::write(path.join("source"), "of somebody\n").unwrap();
@@ -758,17 +772,23 @@ impl World {
     fn service(&self, step: &str) -> Command {
         let count = self.root.path().join("count");
         let _ = std::fs::remove_file(&count);
+        let settings = self.base().join("serve.toml");
+        let mut command = self.command(&["serve", "--settings", settings.to_str().unwrap()]);
+        self.stand_in(&mut command);
+        command.env(STEP, step).env(COUNT, count);
+        command
+    }
+
+    /// Let `command` find the stand-in where it looks for Git. What serves orders takes every
+    /// `GIT_*` from the environment of its Git, and the stand-in alone keeps the settings of the
+    /// machine from the real one.
+    fn stand_in(&self, command: &mut Command) {
         let path = std::env::var_os("PATH").unwrap();
         let directories =
             std::iter::once(self.base().join("double")).chain(std::env::split_paths(&path));
-        let settings = self.base().join("serve.toml");
-        let mut command = self.command(&["serve", "--settings", settings.to_str().unwrap()]);
         command
             .env("PATH", std::env::join_paths(directories).unwrap())
-            .env(REAL_GIT, real_git())
-            .env(STEP, step)
-            .env(COUNT, count);
-        command
+            .env(REAL_GIT, real_git());
     }
 
     /// The code and the message the service is refused with at its start.
@@ -2795,6 +2815,40 @@ fn other_filters() {
     let made = caller.answer(&world.make("b"));
     world.assert_one_tree("b", &made);
     assert_eq!(caller.state(&finish("a")), "finished");
+}
+
+/// Git LFS, installed for every account, sets its filter in the settings of the machine, with
+/// commands that name no path. Such a filter counts as one of the repository does.
+fn machine_filters() {
+    let world = World::new();
+    let machine = world.base().join("machine.gitconfig");
+    let installed = |program: &str| {
+        let lines = format!(
+            "[filter \"lfs\"]\n\tclean = {program} clean -- %f\n\tsmudge = {program} smudge -- %f\n\
+             \tprocess = {program} filter-process\n\trequired = true\n"
+        );
+        std::fs::write(&machine, lines).unwrap();
+    };
+    let service = || {
+        let mut command = world.service("");
+        command.env(MACHINE, &machine);
+        command
+    };
+    installed("git-lfs");
+    let (code, message) = refused_start(service());
+    assert_eq!(code, "filter-not-allowed");
+    assert!(message.contains("filter.lfs.clean"), "{message}");
+    assert!(message.contains("`lfs` is not in the list"), "{message}");
+
+    world.allow_filter("lfs");
+    let (code, message) = refused_start(service());
+    assert_eq!(code, "filter-not-allowed");
+    assert!(message.contains("git-lfs clean -- %f"), "{message}");
+
+    installed("/usr/bin/git-lfs");
+    let service = World::listening(service()).expect("the service listens");
+    let made = world.call(&service).answer(&world.make("a"));
+    world.assert_one_tree("a", &made);
 }
 
 /// A tree keeps its place among the `trees` until it is removed, and one that is being made or whose

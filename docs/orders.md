@@ -478,6 +478,9 @@ An ordered commit is somebody else's work, so the service lets Git start no file
     `/usr/bin/git-lfs clean -- %f`; `git-lfs` writes its own settings without one. No other word of it is a
     relative path with a `/`. Any other command is `filter-not-allowed` too.
   - The service looks for both at its start as well, and does not start when it finds one.
+  - Where Git LFS is installed, for every account of the machine or for that of the service, the service
+    starts once `filters` lists `lfs` and `filter.lfs.clean`, `.smudge` and `.process` each begin with the
+    absolute path of `git-lfs`.
   - A command with an absolute path into the tree is refused as `filter-in-tree`.
   - A word that is no path refuses nothing. When the command means a file by it, a commit can hold a file
     of that name.

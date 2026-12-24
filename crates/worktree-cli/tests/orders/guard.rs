@@ -157,8 +157,9 @@ impl Embedder {
         let fails = world.base().join("fails");
         std::fs::write(&fails, "none").unwrap();
         std::fs::write(calls(&fails), "").unwrap();
-        let mut child = world
-            .within(&std::env::current_exe().unwrap())
+        let mut command = world.within(&std::env::current_exe().unwrap());
+        world.stand_in(&mut command);
+        let mut child = command
             .arg(EMBEDDER)
             .arg(&world.repository)
             .env(FAILS, &fails)
