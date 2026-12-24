@@ -1933,45 +1933,49 @@ fn full_socket() -> (UnixStream, UnixStream) {
 }
 
 /// The thread that accepts panics when it cannot say where it listens. The service ends with the
-/// code of a panic, also when nobody reads its lines, and whoever reads finds the reason.
+/// code of a panic, also when nobody reads its lines, and whoever reads finds the reason. This case
+/// need not be red without the wait for the last lines: the unit test
+/// `every_end_waits_for_the_last_lines_but_not_for_long` holds that.
 fn last_lines() {
     let world = World::new();
-    for is_read in [true, false] {
-        let (errors, mut operator) = full_socket();
-        let full = std::fs::File::options().write(true).open("/dev/full");
-        let mut command = world.service("");
-        command.stdout(full.unwrap()).stderr(OwnedFd::from(errors));
-        let begun = Instant::now();
-        let mut service = Service {
-            child: command.spawn().unwrap(),
-            address: SocketAddr::from(([127, 0, 0, 1], 0)),
-        };
-        drop(command);
-        if is_read {
-            // The reader comes late, when the service is at its end or on the way there. With one
-            // that reads from the start the lines could be written before a process is gone that
-            // waits for nobody, and this would show nothing.
-            std::thread::sleep(Duration::from_secs(1));
-            operator.set_read_timeout(Some(PATIENCE)).unwrap();
-            let mut text = String::new();
-            operator.read_to_string(&mut text).unwrap();
-            // The service waits 5 seconds. A reader whose thread got no turn before may find less.
-            if begun.elapsed() < Duration::from_secs(5) {
-                let text = text.trim_start_matches('.');
-                assert!(text.starts_with("worktree serve: panicked at "), "{text}");
-                assert!(text.contains("failed printing to stdout"), "{text}");
-            }
+    let (errors, mut operator) = UnixStream::pair().unwrap();
+    operator.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (runs, is_running) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        runs.send(()).unwrap();
+        let mut text = String::new();
+        operator.read_to_string(&mut text).unwrap();
+        text
+    });
+    is_running.recv().unwrap();
+    ends_with_a_panic(&world, errors);
+    let text = reader.join().unwrap();
+    assert!(text.starts_with("worktree serve: panicked at "), "{text}");
+    assert!(text.contains("failed printing to stdout"), "{text}");
+
+    let (errors, _nobody_reads) = full_socket();
+    ends_with_a_panic(&world, errors);
+}
+
+/// Start a service that cannot say where it listens and writes its lines to `errors`, and see it end.
+fn ends_with_a_panic(world: &World, errors: UnixStream) {
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let mut command = world.service("");
+    command.stdout(full.unwrap()).stderr(OwnedFd::from(errors));
+    let mut service = Service {
+        child: command.spawn().unwrap(),
+        address: SocketAddr::from(([127, 0, 0, 1], 0)),
+    };
+    drop(command);
+    let until = Instant::now() + PATIENCE;
+    let status = loop {
+        if let Some(status) = service.child.try_wait().unwrap() {
+            break status;
         }
-        let until = Instant::now() + PATIENCE;
-        let status = loop {
-            if let Some(status) = service.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < until, "it does not end, read: {is_read}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(status.code(), Some(101));
-    }
+        assert!(Instant::now() < until, "it does not end");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(101));
 }
 
 /// Nobody reads what the service writes for its operator, and that holds up nobody. Whoever reads

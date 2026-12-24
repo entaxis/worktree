@@ -348,7 +348,7 @@ pub(crate) fn serve(args: &ServeArgs, json: bool) -> Result<()> {
     // Held until the process has ended: orders go on while it writes its last lines.
     std::mem::forget(only_service(&state).map_err(anyhow::Error::new)?);
     let desk = desk(&settings, &state)?;
-    notes::begin(notes::LAST_LINES)?;
+    notes::begin()?;
     let listener = TcpListener::bind(settings.listen)?;
     let listen = listener.local_addr()?;
     emit_success(
@@ -756,14 +756,17 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod ends {
     use super::*;
+    use std::io::{BufRead as _, BufReader};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command};
 
     /// Names the way in which a child of the next test ends.
     const END: &str = "WORKTREE_TEST_END";
-    /// Names the seconds it has for its last lines.
+    /// Names the seconds it has for its last lines, when they are not those of the service.
     const SECONDS: &str = "WORKTREE_TEST_END_SECONDS";
+    /// The line it writes on its standard output directly before what makes it end.
+    const ENDING: &str = "ending";
     /// More lines than wait to be written.
     const NOTED: usize = 300;
     /// Longer than any child here waits for its reader.
@@ -771,11 +774,21 @@ mod ends {
 
     /// End this process in the way `end` as the service does, with lines that are not written yet.
     fn end_as(end: &str) -> ! {
-        let seconds = std::env::var(SECONDS).unwrap().parse().unwrap();
-        notes::begin(Duration::from_secs(seconds)).unwrap();
+        let begun = if let Ok(seconds) = std::env::var(SECONDS) {
+            notes::begin_with(Duration::from_secs(seconds.parse().unwrap()))
+        } else {
+            notes::begin()
+        };
+        begun.unwrap();
         for line in 0..NOTED {
             note(format_args!("{line}"));
         }
+        // A listener whose socket was shut down accepts nothing any more.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        socket.shutdown(Shutdown::Both).unwrap();
+        // The harness may have begun a line.
+        writeln!(std::io::stdout(), "\n{ENDING}").unwrap();
         match end {
             "ordinary" => {
                 notes::end(None);
@@ -784,10 +797,6 @@ mod ends {
             "panic" => panic!("of the accepting thread"),
             _ => {}
         }
-        // A listener whose socket was shut down accepts nothing any more.
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let socket = TcpStream::from(OwnedFd::from(listener.try_clone().unwrap()));
-        socket.shutdown(Shutdown::Both).unwrap();
         let error = accept(&listener, |_| Ok(())).unwrap_err();
         crate::exit_with(&error, end == "json", CLI_PROTOCOL_VERSION)
     }
@@ -803,6 +812,20 @@ mod ends {
         }
         full.set_nonblocking(false).unwrap();
         (full, reader)
+    }
+
+    /// Whether the child that writes to the other end of `output` says that it ends now.
+    fn says_it_ends(output: &UnixStream) -> bool {
+        output.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut output = BufReader::new(output);
+        let mut line = String::new();
+        while output.read_line(&mut line).is_ok_and(|length| length > 0) {
+            if line.trim_end() == ENDING {
+                return true;
+            }
+            line.clear();
+        }
+        false
     }
 
     /// The code `child` ends with, when it does within `limit`.
@@ -838,24 +861,30 @@ mod ends {
         ] {
             for is_read in [false, true] {
                 let (errors, mut operator) = full_socket();
-                // Time enough for a reader whose thread gets no turn for a while.
-                let seconds = if is_read {
-                    60
-                } else {
-                    notes::LAST_LINES.as_secs()
-                };
-                let mut child = Command::new(std::env::current_exe().unwrap())
+                let (theirs, output) = UnixStream::pair().unwrap();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
                     .args([this, "--exact", "--nocapture"])
                     .env(END, end)
-                    .env(SECONDS, seconds.to_string())
-                    .stdout(Stdio::null())
-                    .stderr(OwnedFd::from(errors))
-                    .spawn()
-                    .unwrap();
+                    .stdout(OwnedFd::from(theirs))
+                    .stderr(OwnedFd::from(errors));
+                if is_read {
+                    // Time enough for a reader whose thread gets no turn for a while.
+                    command.env(SECONDS, "60");
+                }
+                let mut child = command.spawn().unwrap();
+                drop(command);
+                // However long its start takes, no time counts before this.
+                if !says_it_ends(&output) {
+                    wrong.push(format!("{end}, read {is_read}: it did not come to its end"));
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    continue;
+                }
                 let mut text = String::new();
                 if is_read {
                     // It waits for its reader, who comes late.
-                    let early = code_within(&mut child, Duration::from_secs(1));
+                    let early = code_within(&mut child, Duration::from_secs(3));
                     operator.set_read_timeout(Some(PATIENCE)).unwrap();
                     operator.read_to_string(&mut text).unwrap();
                     if early.is_some() {

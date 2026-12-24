@@ -106,7 +106,8 @@ authority signs stay apart.
   when that is done or after 5 seconds, whether or not somebody reads. A line that comes after the end has
   begun is neither written nor counted.
 - The lines that wait are lost when a signal ends the service, and when its process aborts: at a panic within a
-  panic, a failed allocation or a stack overflow.
+  panic, a failed allocation or a stack overflow. An abort writes to standard error itself first, so the process
+  can stay there as long as that is full and nobody reads.
 - However the service ended, an order it was working on goes on when it is sent again after the next start.
 
 ## Frame
