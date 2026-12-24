@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.25.0 — 2026-12-24
 
 - `worktree serve --settings <file>` takes typed orders of a program that has neither a shell nor Git:
   make a tree at a commit, look what became of it, finish it. It listens on a loopback address alone,
