@@ -6,7 +6,7 @@
 //! a repository it cannot read.
 
 use super::work::{advance, content, field, join, keep, show, write};
-use super::{World, finish, git, look, make, refused_start, state};
+use super::{PATIENCE, World, bound, finish, git, look, make, refused_start, state};
 use b10x_worktree::work::{Author, WorkSettings};
 use b10x_worktree::{
     DeskSettings, GitPort as _, OrderDesk, SystemClock, TreeBounds, WorktreeManager,
@@ -181,7 +181,8 @@ impl Embedder {
     fn answer(&mut self, order: &str) -> String {
         writeln!(self.orders, "{order}").unwrap();
         let mut answer = String::new();
-        self.answers.read_line(&mut answer).unwrap();
+        let what = "the answer of the embedding program";
+        bound::within(PATIENCE, what, || self.answers.read_line(&mut answer)).unwrap();
         assert!(!answer.is_empty(), "{order}");
         answer.trim_end().to_owned()
     }

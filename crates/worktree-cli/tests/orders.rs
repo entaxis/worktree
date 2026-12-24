@@ -6,6 +6,8 @@
 //! a test names, kills the service that called it.
 #![cfg(unix)]
 
+#[path = "orders/bound.rs"]
+mod bound;
 #[path = "orders/guard.rs"]
 mod guard;
 #[path = "orders/work.rs"]
@@ -45,6 +47,7 @@ const FILLED: &str = "WORKTREE_TEST_FILLED";
 const MACHINE: &str = "WORKTREE_TEST_MACHINE_SETTINGS";
 
 const RIGHT: &str = "checkouts.orders.test";
+/// How long a case waits for one thing: an answer, a line, a connection, the end of a process.
 const PATIENCE: Duration = Duration::from_secs(120);
 
 /// The cases, each with its name.
@@ -191,7 +194,7 @@ fn main() -> ExitCode {
             continue;
         }
         println!("orders: {name}");
-        match std::panic::catch_unwind(test) {
+        match bound::case(name, || std::panic::catch_unwind(test)) {
             Ok(()) => passed += 1,
             Err(_) => failed.push(name),
         }
@@ -595,8 +598,16 @@ struct World {
     caller: Identity,
 }
 
+/// What `command` writes until it ends, for which it has the time of one wait. `name` is what the
+/// program says it waited for when that time is over.
+fn output_of(command: &mut Command, name: &str) -> Output {
+    let what = format!("the end of {name}");
+    bound::within(PATIENCE, &what, || command.output()).unwrap()
+}
+
 fn git(path: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(path)
         .args([
@@ -611,9 +622,8 @@ fn git(path: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .unwrap();
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = output_of(&mut command, &format!("git {args:?}"));
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -755,7 +765,8 @@ impl World {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).arg("--json").output().unwrap()
+        let mut command = self.command(args);
+        output_of(command.arg("--json"), &format!("worktree {args:?}"))
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -808,10 +819,7 @@ impl World {
     /// Start the service `command` is; `None` when it ended before it listened.
     fn listening(mut command: Command) -> Option<Service> {
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let line = first_line(&mut child);
         let mut service = Service {
             child,
             address: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -947,7 +955,8 @@ struct Service {
 impl Service {
     /// Wait for the end a step of the stand-in brings.
     fn ended(mut self) {
-        self.child.wait().unwrap();
+        let what = "the end of a service that a step of its Git ends";
+        bound::within(PATIENCE, what, || self.child.wait()).unwrap();
     }
 
     /// Let the service, and every Git it starts, hold `most` descriptors.
@@ -977,19 +986,36 @@ fn refused_start(mut command: Command) -> (String, String) {
         child: child.spawn().unwrap(),
         address: SocketAddr::from(([127, 0, 0, 1], 0)),
     };
-    let mut line = String::new();
-    BufReader::new(service.child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let line = first_line(&mut service.child);
     assert_eq!(line, "", "the service does not listen");
     let mut written = String::new();
     let mut errors = service.child.stderr.take().unwrap();
-    errors.read_to_string(&mut written).unwrap();
+    let ended = bound::within(PATIENCE, "the end of a service that does not start", || {
+        errors.read_to_string(&mut written).unwrap();
+        service.child.wait().unwrap()
+    });
     let refused: Value =
         serde_json::from_str(&written).unwrap_or_else(|error| panic!("{error}: {written}"));
-    assert!(!service.child.wait().unwrap().success());
+    assert!(!ended.success());
     let text = |field: &str| refused[field].as_str().unwrap().to_owned();
     (text("code"), text("message"))
+}
+
+/// The first line `service` writes on its standard output; empty when it ends without one.
+fn first_line(service: &mut Child) -> String {
+    let mut output = BufReader::new(service.stdout.take().unwrap());
+    let mut line = String::new();
+    let what = "the line of a service that says where it listens, or its end";
+    bound::within(PATIENCE, what, || output.read_line(&mut line)).unwrap();
+    line
+}
+
+/// The Git that waits for the test at `gate`. What the test reads from it has a time limit.
+fn at_the_gate(gate: &TcpListener) -> TcpStream {
+    let what = "a Git that comes to the gate";
+    let (held, _) = bound::within(PATIENCE, what, || gate.accept()).unwrap();
+    held.set_read_timeout(Some(PATIENCE)).unwrap();
+    held
 }
 
 fn make(id: &str, purpose: &str, commit: &str) -> String {
@@ -1486,7 +1512,7 @@ fn orphaned_git() {
         .start("orphan", Some(gate.local_addr().unwrap()))
         .unwrap();
     assert_eq!(world.call(&first).ask(&world.make("a")), None);
-    let (mut orphan, _) = gate.accept().unwrap();
+    let mut orphan = at_the_gate(&gate);
     first.ended();
     let service = world.serve();
     let mut caller = world.call(&service);
@@ -1511,7 +1537,7 @@ fn caller_gone() {
         .unwrap();
     let mut first = world.call(&service);
     first.send(&world.make("a")).unwrap();
-    let (mut held, _) = gate.accept().unwrap();
+    let mut held = at_the_gate(&gate);
     drop(first);
     let mut second = world.call(&service);
     assert_eq!(second.state(&world.make("a")), "running");
@@ -1545,8 +1571,7 @@ fn git_ends_too() {
             finish(verb)
         };
         caller.send(&order).unwrap();
-        let (mut held, _) = gate.accept().unwrap();
-        held.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut held = at_the_gate(&gate);
         service.child.kill().unwrap();
         service.child.wait().unwrap();
         let left = held.read_to_end(&mut Vec::new());
@@ -1791,8 +1816,7 @@ fn time_limit() {
         };
         let id = if order == "make" { verb } else { "add" };
         assert_eq!(caller.answer(&line), refusal(order, id, "time-limit"));
-        let (mut held, _) = gate.accept().unwrap();
-        held.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut held = at_the_gate(&gate);
         held.read_to_end(&mut Vec::new())
             .expect("no process of the call is left");
         drop(gate);
@@ -1836,12 +1860,15 @@ fn no_descriptor() {
     service.limit_descriptors(free);
     // Linux reserves a descriptor before it waits, so the first caller may still be accepted.
     let waiting = [(); 2].map(|()| TcpStream::connect(service.address).unwrap());
-    let mut note = String::new();
-    while !note.contains("no connection can be accepted now") {
-        note.clear();
-        let read = notes.read_line(&mut note).unwrap();
-        assert!(read > 0, "the service ended");
-    }
+    let what = "the line of a service that says that it can accept no connection";
+    bound::within(PATIENCE, what, || {
+        let mut note = String::new();
+        while !note.contains("no connection can be accepted now") {
+            note.clear();
+            let read = notes.read_line(&mut note).unwrap();
+            assert!(read > 0, "the service ended");
+        }
+    });
     service.limit_descriptors(1024);
     drop(waiting);
     let mut caller = world.call(&service);
@@ -1890,6 +1917,7 @@ fn places() {
     }
 
     // The first connection gave way, before the time of its handshake was over.
+    first.set_read_timeout(Some(PATIENCE)).unwrap();
     assert_eq!(first.read(&mut [0; 1]).unwrap_or(0), 0);
     assert!(
         begun.elapsed() < Duration::from_secs(10),
@@ -1967,7 +1995,7 @@ fn last_lines() {
         operator.read_to_string(&mut text).unwrap();
         text
     });
-    is_running.recv().unwrap();
+    is_running.recv_timeout(PATIENCE).expect("the reader runs");
     ends_with_a_panic(&world, errors);
     let text = reader.join().unwrap();
     assert!(text.starts_with("worktree serve: panicked at "), "{text}");
@@ -2170,7 +2198,7 @@ fn one_directory() {
     let mut others = wide.map(|id| {
         let mut other = world.call(&service);
         other.send(&finish(id)).unwrap();
-        let (mut hashing, _) = gate.accept().unwrap();
+        let mut hashing = at_the_gate(&gate);
         hashing.read_exact(&mut [0; 4]).unwrap();
         (other, hashing)
     });
@@ -2585,7 +2613,7 @@ fn last_place() {
             .unwrap();
         let mut held = world.call(&service);
         held.send(&world.make(&format!("held-{call}"))).unwrap();
-        let (mut git, _) = gate.accept().unwrap();
+        let mut git = at_the_gate(&gate);
         git.read_exact(&mut [0; 4]).unwrap();
         let other = world.make(&format!("other-{call}"));
         let other = world.call(&service).state(&other);
@@ -2882,7 +2910,7 @@ fn kept_places() {
         .unwrap();
     let mut first = world.call(&service);
     first.send(&world.make("d")).unwrap();
-    let (held, _) = gate.accept().unwrap();
+    let held = at_the_gate(&gate);
     let mut second = world.call(&service);
     assert_eq!(second.state(&world.make("e")), "too-many-trees");
     drop(service);

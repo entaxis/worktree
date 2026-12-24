@@ -1,7 +1,8 @@
 //! A program keeps what changed in a tree, joins it with the base branch and has it shown.
 
 use super::{
-    Caller, World, finish, git, kill_at_every_call, look, make, refusal, refused_start, set_mode,
+    Caller, World, at_the_gate, finish, git, kill_at_every_call, look, make, refusal,
+    refused_start, set_mode,
 };
 use serde_json::Value;
 use std::io::Read as _;
@@ -987,7 +988,7 @@ pub(crate) fn refused_objects() {
     };
     let mut keep_while = |meanwhile: &dyn Fn()| {
         caller.send(&keep("k", "t")).unwrap();
-        let (mut git, _) = gate.accept().unwrap();
+        let mut git = at_the_gate(&gate);
         git.read_exact(&mut [0; 4]).unwrap();
         meanwhile();
         drop(git);
