@@ -11,6 +11,7 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install
@@ -18,3 +19,28 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: task check
+
+  cross:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin
+      - name: Build as the release does and check the architecture
+        shell: bash
+        env:
+          TARGET: aarch64-apple-darwin
+          CROSS_ARCH: arm64
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin worktree --target "$TARGET"
+          bin="target/$TARGET/release/worktree"
+          archs=$(lipo -archs "$bin")
+          if [ "$archs" != "$CROSS_ARCH" ]; then
+            echo "::error::the cross-built binary holds $archs, not $CROSS_ARCH" >&2
+            exit 1
+          fi
