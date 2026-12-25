@@ -615,13 +615,13 @@ fn converse(
     let _place = Place::take(callers, CALLERS)
         .ok_or_else(|| Error::other("as many callers are connected as may be"))?;
     let mut stream = StreamOwned::new(session, timed);
-    let mut received = Vec::new();
+    let mut received = Received::default();
     loop {
         stream.sock.until = Instant::now() + SILENCE_LIMIT;
         let (answer, last) = match next_line(&mut stream, &mut received)? {
             Line::Whole(line) => (answer(&line, desk), false),
             Line::TooLong => {
-                let version = OrderVersion::of_line(&received);
+                let version = OrderVersion::of_line(&received.octets);
                 (not_readable().in_version(version), true)
             }
             Line::End => return Ok(()),
@@ -648,24 +648,44 @@ enum Line {
     End,
 }
 
-fn next_line(stream: &mut impl Read, received: &mut Vec<u8>) -> std::io::Result<Line> {
+/// What the caller sent and was not answered to yet.
+#[derive(Default)]
+struct Received {
+    octets: Vec<u8>,
+    /// How many of them were searched for the end of the line, and do not hold it.
+    searched: usize,
+}
+
+impl Received {
+    /// Where the first line ends, once its end was received.
+    fn end_of_line(&mut self) -> Option<usize> {
+        let new = &self.octets[self.searched..];
+        let end = new.iter().position(|octet| *octet == b'\n');
+        let end = end.map(|end| self.searched + end);
+        self.searched = end.unwrap_or(self.octets.len());
+        end
+    }
+}
+
+fn next_line(stream: &mut impl Read, received: &mut Received) -> std::io::Result<Line> {
     loop {
-        let limit = OrderVersion::of_line(received).line_limit();
-        if let Some(end) = received.iter().position(|octet| *octet == b'\n') {
+        let limit = OrderVersion::of_line(&received.octets).line_limit();
+        if let Some(end) = received.end_of_line() {
             if end >= limit {
                 return Ok(Line::TooLong);
             }
-            let mut line: Vec<u8> = received.drain(..=end).collect();
+            let mut line: Vec<u8> = received.octets.drain(..=end).collect();
+            received.searched = 0;
             line.pop();
             return Ok(Line::Whole(line));
         }
-        if received.len() >= limit {
+        if received.octets.len() >= limit {
             return Ok(Line::TooLong);
         }
         let mut octets = [0; 1024];
         match stream.read(&mut octets) {
             Ok(0) => return Ok(Line::End),
-            Ok(read) => received.extend_from_slice(&octets[..read]),
+            Ok(read) => received.octets.extend_from_slice(&octets[..read]),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(Line::End),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
@@ -694,7 +714,7 @@ mod tests {
 
     fn lines(input: &[u8]) -> Vec<String> {
         let mut input = input;
-        let mut received = Vec::new();
+        let mut received = Received::default();
         let mut seen = Vec::new();
         loop {
             match next_line(&mut input, &mut received).unwrap() {
@@ -723,6 +743,25 @@ mod tests {
         // Each line has the length of its own version.
         let mixed = format!("{two}\n{}\n", &two[1..]);
         assert_eq!(lines(mixed.as_bytes()), [two.as_str(), "too long"]);
+    }
+
+    /// What was searched for the end of a line is not looked at again, however slowly it comes.
+    #[test]
+    fn the_end_of_a_line_is_searched_in_what_is_new() {
+        let mut received = Received::default();
+        received.octets.extend(b"one");
+        assert_eq!(received.end_of_line(), None);
+        // A line feed that comes nowhere but in a place that was searched shows a second look.
+        received.octets[1] = b'\n';
+        assert_eq!(received.end_of_line(), None);
+        received.octets.extend(b"two\nthree\n");
+        assert_eq!(received.end_of_line(), Some(6));
+        // The next line is searched from its start.
+        let mut rest: &[u8] = b"";
+        for line in [&b"o\netwo"[..], b"three"] {
+            let read = next_line(&mut rest, &mut received).unwrap();
+            assert!(matches!(read, Line::Whole(whole) if whole == line));
+        }
     }
 
     /// Each conversation here holds its place until the test lets it end.
