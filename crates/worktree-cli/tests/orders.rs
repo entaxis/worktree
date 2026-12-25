@@ -279,6 +279,10 @@ const CASES: &[(&str, fn())] = &[
     ("files_are_read_where_an_order_left_them", files::starts),
     ("a_list_of_files_is_held_to_its_form", files::forms),
     ("files_that_do_not_fit_are_left_out", files::bounds),
+    (
+        "files_have_room_for_400000_octets_by_default",
+        files::room_by_default,
+    ),
     ("files_are_read_again_after_a_kill", files::kills),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),

@@ -373,6 +373,25 @@ pub(crate) fn bounds() {
     assert_eq!(world.not_started("").0, "settings-invalid");
 }
 
+/// Without `files_bytes` in the settings a file with files has room for 400000 octets.
+pub(crate) fn room_by_default() {
+    let world = World::new();
+    world.change_setting("show_file_bytes = 10000", "show_file_bytes = 500000");
+    let head = text("t-files", &world.commit, &[("text", "fits", "")]).len();
+    let fits = "x".repeat(400_000 - head);
+    write(&world.repository.join("fits"), &fits);
+    write(&world.repository.join("over"), &format!("{fits}x"));
+    git(&world.repository, &["add", "."]);
+    let commit = advance(&world, "source", "changed\n");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    assert_eq!(caller.state(&make("t", "refresh", &commit)), "made");
+    let whole = [("text", "fits", fits.as_str())];
+    reads(&world, &mut caller, "t", &commit, &whole);
+    let none = [("too-large", "over", "")];
+    reads(&world, &mut caller, "t", &commit, &none);
+}
+
 pub(crate) fn kills() {
     let world = World::new();
     let commit = mixed(&world);
