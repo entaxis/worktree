@@ -5,7 +5,7 @@
 - `worktree serve` takes the order `land`: it makes one commit with the files and the parent of a `join` and the
   title and the body the order names, and moves the base branch to it, from that parent alone. Where the primary
   checkout has the branch checked out its files and its index move with it. A change of somebody or a file in the
-  way, a lock, an operation in progress or a branch that stands
+  way, a lock, an operation in progress, a `core.worktree` that leads the files elsewhere or a branch that stands
   elsewhere refuses the order, and then neither the branch nor a file has changed, also when an earlier try was
   killed. The service locks the index only when nothing refuses the order. The same order goes on after a kill and
   ends with the same commit. Off by default: the new setting `land = true` allows it for every program that holds

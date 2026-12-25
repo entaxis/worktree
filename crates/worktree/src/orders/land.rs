@@ -23,6 +23,8 @@ pub const BASE_MOVED: &str = "base-moved";
 pub const BASE_IN_OTHER_TREE: &str = "base-in-other-tree";
 /// Refusal code of a primary checkout in which Git holds a lock or an operation is in progress.
 pub const CHECKOUT_LOCKED: &str = "checkout-locked";
+/// Refusal code of a primary checkout whose files Git keeps at another place.
+pub const CHECKOUT_ELSEWHERE: &str = "checkout-elsewhere";
 /// Refusal code of a change or a file of somebody where the new files are to stand.
 pub const FILE_IN_THE_WAY: &str = "file-in-the-way";
 /// Refusal code of a file of the service beside the index that cannot be read or written.

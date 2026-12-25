@@ -269,6 +269,7 @@ last.
 | `base-moved` | `land` | The base branch is not at the commit the `join` was built on, and does not hold its change. A `join` with a new id is built on where it is now. |
 | `base-in-other-tree` | `land` | A linked tree has the base branch checked out, or rebases it. |
 | `checkout-locked` | `land` | Git holds a lock on the index or on `HEAD` of the primary checkout, or an operation is in progress there, or another `land` works there. |
+| `checkout-elsewhere` | `land` | The primary checkout has the base branch checked out, and its setting `core.worktree` leads its files to another place. |
 | `file-in-the-way` | `land` | Where the change is to be written, the primary checkout holds a change of somebody, staged or not, or a file no commit has, ignored or not. |
 | `base-not-moved` | `land` | Git did not write the files or did not move the branch. The same order tries again. |
 | `service-failed` | all | The service could not read or write its state, Git ended without an answer, or Git could not read the repository when it looked for a commit. The same order goes on. |
@@ -596,6 +597,8 @@ What happens to files depends on where the branch is checked out:
     directory, and a directory with a file in it that is not of the change. An empty directory is in nobody's way.
 
   Every other file stays as it is, changed or not.
+
+  Where `core.worktree` of the repository leads the files to another place, the order is `checkout-elsewhere`.
 
 `land` writes regular files alone: a change that writes a symbolic link is `link-in-tree`, one that touches a
 submodule `repository-in-tree`. Nothing is written through a link, so nothing leaves the checkout. Content filters

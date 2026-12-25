@@ -25,8 +25,8 @@ pub mod land;
 pub mod work;
 
 use land::{
-    BASE_IN_OTHER_TREE, BASE_MOVED, CHECKOUT_LOCKED, FILE_IN_THE_WAY, LANDING_FILES_FAILED,
-    LandPort,
+    BASE_IN_OTHER_TREE, BASE_MOVED, CHECKOUT_ELSEWHERE, CHECKOUT_LOCKED, FILE_IN_THE_WAY,
+    LANDING_FILES_FAILED, LandPort,
 };
 use work::{
     KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED, NOTHING_TO_KEEP,
@@ -183,6 +183,7 @@ impl Stop {
             BASE_MOVED => OrderRefusal::BaseMoved,
             BASE_IN_OTHER_TREE => OrderRefusal::BaseInOtherTree,
             CHECKOUT_LOCKED => OrderRefusal::CheckoutLocked,
+            CHECKOUT_ELSEWHERE => OrderRefusal::CheckoutElsewhere,
             FILE_IN_THE_WAY => OrderRefusal::FileInTheWay,
             _ => otherwise,
         };

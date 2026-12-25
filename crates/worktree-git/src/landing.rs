@@ -26,8 +26,8 @@ use crate::work::{
 };
 use crate::{ProcessGit, path_from_git_bytes};
 use b10x_worktree::land::{
-    BASE_IN_OTHER_TREE, BASE_MOVED, CHECKOUT_LOCKED, FILE_IN_THE_WAY, LAND_BASE_NOT_A_BRANCH,
-    LANDING_FILES_FAILED, LandPort, LandRequest,
+    BASE_IN_OTHER_TREE, BASE_MOVED, CHECKOUT_ELSEWHERE, CHECKOUT_LOCKED, FILE_IN_THE_WAY,
+    LAND_BASE_NOT_A_BRANCH, LANDING_FILES_FAILED, LandPort, LandRequest,
 };
 use b10x_worktree::without_answer;
 use b10x_worktree::work::{LINK_IN_TREE, NewCommit, REPOSITORY_IN_TREE};
@@ -429,7 +429,11 @@ impl<'a> Checkout<'a> {
         if let Some(refusal) = self.locked()? {
             return Err(refusal);
         }
-        self.is_checked_out()
+        let here = self.is_checked_out()?;
+        if here {
+            self.require_files_here()?;
+        }
+        Ok(here)
     }
 
     /// The refusal of a lock file of Git on the branch or on what is checked out.
@@ -439,6 +443,23 @@ impl<'a> Checkout<'a> {
             return Ok(Some(stands(&head)));
         }
         ref_lock(self.root(), self.request.branch)
+    }
+
+    /// Refuse settings of the repository with which Git keeps the files of the checkout at another
+    /// place than this one.
+    fn require_files_here(&self) -> Result<(), Refusal> {
+        let mut command = git_in(self.root());
+        command.args(["rev-parse", "--path-format=absolute", "--show-toplevel"]);
+        let line = ProcessGit::finished(&mut command)?;
+        let place = path_from_git_bytes(line.strip_suffix(b"\n").unwrap_or(&line))?;
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        if real(&place).is_some_and(|place| real(self.root()) == Some(place)) {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            CHECKOUT_ELSEWHERE,
+            format!("Git keeps the files at {}", place.display()),
+        ))
     }
 
     /// What each tree of the repository has checked out, the primary checkout first.

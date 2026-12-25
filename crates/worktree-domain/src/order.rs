@@ -628,6 +628,8 @@ pub enum OrderRefusal {
     BaseInOtherTree,
     /// Git holds a lock in the primary checkout, or an operation is in progress there.
     CheckoutLocked,
+    /// The settings of the repository lead the files of its primary checkout to another place.
+    CheckoutElsewhere,
     /// A change or a file of somebody stands where the change is to be written.
     FileInTheWay,
     /// Git did not write the files or did not move the branch.

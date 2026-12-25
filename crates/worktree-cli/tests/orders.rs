@@ -244,6 +244,10 @@ const CASES: &[(&str, fn())] = &[
         landing::long_path,
     ),
     (
+        "a_checkout_that_lies_elsewhere_is_refused",
+        landing::other_place,
+    ),
+    (
         "a_lock_that_stays_is_told_to_the_operator",
         landing::lock_that_stays,
     ),

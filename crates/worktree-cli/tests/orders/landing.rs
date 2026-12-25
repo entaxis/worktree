@@ -421,6 +421,36 @@ pub(crate) fn long_path() {
     }
 }
 
+/// Settings of the repository that lead its files to another place refuse the order.
+pub(crate) fn other_place() {
+    let world = world();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    change(&world, &mut caller, "t");
+    let outside = world.base().join("outside");
+    for (path, held) in [
+        ("source", "original\n"),
+        ("second", "second\n"),
+        (".gitignore", "ignored\n"),
+    ] {
+        write(&outside.join(path), held);
+    }
+    let own = files(&world);
+    for value in [outside.to_str().unwrap(), "../../../outside"] {
+        world.set("core.worktree", value);
+        let refused = two(&refusal("land", "t-land", "checkout-elsewhere"));
+        assert_eq!(caller.answer(&land_of("t")), refused, "{value}");
+        assert_eq!(tip(&world), world.commit);
+        assert_eq!(files(&world), own);
+        let held = std::fs::read_to_string(outside.join("source")).unwrap();
+        assert_eq!(held, "original\n");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 3);
+        assert_nothing_beside_the_index(&world);
+    }
+    git(&world.repository, &["config", "--unset", "core.worktree"]);
+    lands(&world, &mut caller, "t");
+}
+
 /// The service with Git doing `step`, and what it writes to the operator.
 fn logged(world: &World, step: &str, gate: SocketAddr) -> (Service, BufReader<ChildStderr>) {
     let mut command = world.service(step);
