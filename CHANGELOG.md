@@ -19,6 +19,10 @@
 - `show` of `worktree serve` has a second form: with `from` and `files` it writes up to 32 whole files into one, as
   they are at the commit a `make`, a `keep` or a `join` left. It follows no link, runs no filter and saves nothing.
   The new setting `files_bytes` bounds that file, 400000 where it is left out.
+- The file that `show` of `worktree serve` writes for a `join` is UTF-8, whatever the changed files hold, for both
+  versions of the protocol: a file whose part of the patch is no UTF-8 is `not-shown`, as a binary one is. The
+  settings `diff.indentHeuristic` and `core.bigFileThreshold` of the repository change nothing in it any more. A
+  `join` that 0.25.0 showed in other octets is `join-not-shown` once that file is gone; a new `join` is shown.
 - A finished tree no longer counts against the setting `trees` of `worktree serve`. Finished trees stay on the disk
   until the operator removes them with `worktree gc`.
 - The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, shows files

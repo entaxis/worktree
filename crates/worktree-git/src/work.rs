@@ -43,6 +43,8 @@ const SHOWN: &str = "shown";
 const SHOWN_FORM: &str = "worktree-join/1";
 /// What the part of a file starts with in a patch. No other line of a patch starts like this.
 const FILE_START: &[u8] = b"diff --git ";
+/// The most octets of a patch that are looked at together.
+const PIECE: u64 = 65_536;
 /// The Git directory of a tree, and of a repository in it.
 const GIT_ENTRY: &str = ".git";
 /// What a commit is made of is on the disk before an answer names the commit.
@@ -454,8 +456,10 @@ fn head_of_shown(
     request: &ShowRequest<'_>,
     changes: &[u8],
     counts: &[u8],
+    unreadable: &[bool],
 ) -> Result<String, Refusal> {
     use std::fmt::Write as _;
+    let mut parts = unreadable.iter();
     let (changes, counts) = (
         String::from_utf8_lossy(changes),
         String::from_utf8_lossy(counts),
@@ -481,18 +485,85 @@ fn head_of_shown(
         if counted != path {
             return Err(not_understood("Git listed the changed files in two orders"));
         }
-        let part = if lines == "-\t-" { "not-shown" } else { "text" };
+        // Git's patch has two parts for a file that takes the place of a link.
+        let own = if *status == "T" { 2 } else { 1 };
+        let own: Vec<_> = parts.by_ref().take(own).collect();
+        if own.is_empty() {
+            return Err(not_understood("Git's patch has fewer files than its list"));
+        }
+        let part = if own.contains(&&true) || lines == "-\t-" {
+            "not-shown"
+        } else {
+            "text"
+        };
         let _ = writeln!(head, "{part} {status} {old} {new} {path}");
+    }
+    if parts.next().is_some() {
+        return Err(not_understood("Git's patch has more files than its list"));
     }
     head.push('\n');
     Ok(head)
 }
 
-/// Write `head` and `patch` into `file`, unless a file's part or the whole is above its bound.
+/// For each file's part of `patch`, whether it is no UTF-8.
+fn unreadable_parts(patch: impl Read) -> IoResult<Vec<bool>> {
+    let mut patch = BufReader::new(patch);
+    let (mut parts, mut piece, mut starts) = (Vec::new(), Vec::new(), true);
+    while (&mut patch).take(PIECE).read_until(b'\n', &mut piece)? > 0 {
+        if starts && piece.starts_with(FILE_START) {
+            parts.push(false);
+        }
+        starts = piece.ends_with(b"\n");
+        match std::str::from_utf8(&piece) {
+            // A piece of a long line can end within a character.
+            Err(error) if error.error_len().is_none() => drop(piece.drain(..error.valid_up_to())),
+            checked => {
+                if let (Err(_), Some(part)) = (checked, parts.last_mut()) {
+                    *part = true;
+                }
+                piece.clear();
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// What is left of the lines of a part that is not shown.
+#[derive(Default)]
+struct Unshown {
+    /// The names of the file before and after, as far as they were read.
+    names: Vec<String>,
+}
+
+impl Unshown {
+    /// Leave of `line` what Git writes of a file it takes for binary: the lines before the names, one
+    /// line with both, and nothing of the change.
+    fn shorten(&mut self, line: &mut Vec<u8>) {
+        match self.names.len() {
+            0 if !line.starts_with(b"--- ") => {}
+            read @ (0 | 1) => {
+                // A name with a space has a tab behind it here.
+                let name = String::from_utf8_lossy(line.get(4..).unwrap_or_default());
+                let name = name.trim_end_matches('\n').trim_end_matches('\t');
+                self.names.push(name.to_owned());
+                line.clear();
+                if read == 1 {
+                    let names = self.names.join(" and ");
+                    line.extend(format!("Binary files {names} differ\n").into_bytes());
+                }
+            }
+            _ => line.clear(),
+        }
+    }
+}
+
+/// Write `head` and `patch` into `file`, unless a file's part or the whole is above its bound. Of the
+/// parts that `unreadable` names the change is left out.
 fn write_shown(
     file: NamedTempFile,
     head: &str,
     patch: impl Read,
+    unreadable: &[bool],
     most: (u64, u64),
 ) -> IoResult<Result<(NamedTempFile, String, u64), Refusal>> {
     let (file_bytes, bytes) = most;
@@ -501,6 +572,7 @@ fn write_shown(
     let mut hasher = Sha256::new();
     let (mut part, mut whole) = (0u64, 0u64);
     let mut line = head.as_bytes().to_vec();
+    let (mut parts, mut unshown, mut starts) = (unreadable.iter(), None, true);
     loop {
         whole = whole.saturating_add(line.len() as u64);
         if whole > bytes {
@@ -519,10 +591,15 @@ fn write_shown(
         if read == 0 {
             break;
         }
-        if line.starts_with(FILE_START) {
+        if starts && line.starts_with(FILE_START) {
             part = 0;
+            unshown = (parts.next() == Some(&true)).then(Unshown::default);
         }
-        part = part.saturating_add(read as u64);
+        starts = line.ends_with(b"\n");
+        if let Some(unshown) = &mut unshown {
+            unshown.shorten(&mut line);
+        }
+        part = part.saturating_add(line.len() as u64);
         if part > file_bytes {
             return Ok(Err(Refusal::new(
                 SHOW_FILE_TOO_LARGE,
@@ -732,6 +809,8 @@ impl WorkPort for ProcessGit {
                 .arg(format!("--attr-source={}", request.base.as_str()))
                 .args(["-c", "core.quotePath=true"])
                 .args(["-c", "diff.suppressBlankEmpty=false"])
+                .args(["-c", "diff.indentHeuristic=true"])
+                .args(["-c", "core.bigFileThreshold=512m"])
                 .args(["diff-tree", "-r", "--no-renames", "--no-ext-diff"])
                 .args(["--no-textconv", "--submodule=short"])
                 .args(options)
@@ -740,16 +819,18 @@ impl WorkPort for ProcessGit {
         };
         let changes = Self::finished(&mut look(&["--raw", "--no-abbrev"]))?;
         let counts = Self::finished(&mut look(&["--numstat"]))?;
-        let head = head_of_shown(request, &changes, &counts)?;
+        let whole = ["-p", "-U3", "--full-index"];
+        let unreadable =
+            process::run(&mut look(&whole), Input::Nothing, unreadable_parts)?.success()?;
+        let head = head_of_shown(request, &changes, &counts, &unreadable)?;
         // Git's own file, which only this account may read, takes its place once it is whole.
         let file = NamedTempFile::new_in(&directory).map_err(failed)?;
         let most = (request.file_bytes, request.bytes);
-        let (file, sha256, length) = process::run(
-            &mut look(&["-p", "-U3", "--full-index"]),
-            Input::Nothing,
-            move |patch| write_shown(file, &head, patch, most),
-        )?
-        .taken()?;
+        let (file, sha256, length) =
+            process::run(&mut look(&whole), Input::Nothing, move |patch| {
+                write_shown(file, &head, patch, &unreadable, most)
+            })?
+            .taken()?;
         let shown = ShownFile {
             path,
             length,
@@ -791,7 +872,8 @@ mod tests {
     fn shown(patch: &[u8], most: (u64, u64)) -> Result<String, String> {
         let root = tempfile::tempdir().unwrap();
         let file = NamedTempFile::new_in(root.path()).unwrap();
-        match write_shown(file, "head\n", patch, most).unwrap() {
+        let unreadable = unreadable_parts(patch).unwrap();
+        match write_shown(file, "head\n", patch, &unreadable, most).unwrap() {
             Ok((file, sha256, length)) => {
                 let written = std::fs::read(file.path()).unwrap();
                 assert_eq!(hash_reader(written.as_slice()).unwrap(), (sha256, length));
@@ -821,5 +903,37 @@ mod tests {
         assert_eq!(refused((second, whole - 1)), SHOW_TOO_LARGE);
         assert_eq!(refused((3, 4)), SHOW_TOO_LARGE, "the head counts");
         assert_eq!(shown(b"", (1, 5)), Ok("head\n".into()));
+    }
+
+    /// A line is read in pieces when it is long, and what stands in the middle of one is no start.
+    #[test]
+    fn a_part_that_is_no_utf_8_is_left_out() {
+        let start = "diff --git ";
+        let piece = usize::try_from(PIECE).unwrap();
+        // One octet before the first character lets the end of the piece fall into another.
+        let text = format!(
+            "{start}a/a b/a\n--- a/a\n+++ b/a\n+{}\n",
+            "\u{e9}".repeat(piece)
+        );
+        let mut patch = text.clone().into_bytes();
+        patch.extend(format!("{start}a/b b/b\n--- a/b\t\n+++ b/b\t\n+").into_bytes());
+        patch.extend(b"x".repeat(piece - 1));
+        patch.extend(format!("{start}\n").into_bytes());
+        patch.extend(b"+\xe9\n");
+        let last = format!("{start}a/c b/c\n--- a/c\n+++ b/c\n+c\n");
+        patch.extend(last.as_bytes());
+        assert_eq!(unreadable_parts(&*patch).unwrap(), [false, true, false]);
+        let binary = format!("{start}a/b b/b\nBinary files a/b and b/b differ\n");
+        let written = format!("head\n{text}{binary}{last}");
+        let most = (text.len() as u64, written.len() as u64);
+        assert_eq!(shown(&patch, most), Ok(written));
+        assert_eq!(
+            shown(&patch, (most.0 - 1, most.1)).unwrap_err(),
+            SHOW_FILE_TOO_LARGE
+        );
+        assert_eq!(
+            shown(&patch, (most.0, most.1 - 1)).unwrap_err(),
+            SHOW_TOO_LARGE
+        );
     }
 }

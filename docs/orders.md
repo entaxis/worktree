@@ -477,9 +477,9 @@ and a `join` with a new id is built on it.
 ## Show
 
 `show` writes what a `join` changes into one file and answers with its path, its length and its SHA-256. The
-file is outside every tree, `worktree/orders/shown/<id>` in the state directory, with mode 600. The same
-`show` gives the same octets: a file that is gone or that somebody changed is written again, and one that Git
-would write in other octets by now is refused as `join-not-shown`. It has three parts:
+file is outside every tree, `worktree/orders/shown/<id>` in the state directory, with mode 600. It is UTF-8.
+The same `show` gives the same octets: a file that is gone or that somebody changed is written again, and one
+that Git would write in other octets by now is refused as `join-not-shown`. It has three parts:
 
 ```text
 worktree-join/1
@@ -497,10 +497,11 @@ diff --git a/src/main.rs b/src/main.rs
 - The head, up to `files` with their number.
 - One line for each changed file: `text` or `not-shown`, Git's letter for the change (`A`, `D`, `M`, `T`),
   the mode before, the mode after, and the path as Git quotes it. Of a `not-shown` file the patch has the
-  header and Git's line `Binary files … differ`, and not the change: Git takes its content for binary, or the
-  attributes of the base say so.
+  header and Git's line `Binary files … differ`, and not the change: Git takes its content for binary, the
+  attributes of the base say so, or its part of the patch would be no UTF-8.
 - An empty line and Git's patch, without renames, with whole object ids and three lines of context.
-  Neither a program for differences nor one that turns a file into text runs.
+  Neither a program for differences nor one that turns a file into text runs. A driver that the settings of the
+  checkout define (`diff.<driver>.xfuncname`) can change the text behind `@@`.
 
 `show_file_bytes` counts one file's part of the patch, `show_bytes` the whole file. Above one of them there is
 no file. The service writes a temporary one beside it first, which goes with the order; one that a kill leaves

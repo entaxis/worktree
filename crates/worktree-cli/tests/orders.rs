@@ -132,6 +132,15 @@ const CASES: &[(&str, fn())] = &[
         work::from_a_join_kills,
     ),
     ("a_join_is_shown_as_one_file", work::shown),
+    ("a_join_is_shown_in_utf_8", work::shown_in_utf_8),
+    (
+        "a_long_file_that_is_no_utf_8_is_named",
+        work::long_and_no_utf_8,
+    ),
+    (
+        "a_join_is_shown_alike_whatever_the_settings",
+        work::shown_alike,
+    ),
     (
         "keep_goes_on_after_a_kill_at_every_git_call",
         work::keep_kills,

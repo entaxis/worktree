@@ -312,6 +312,120 @@ pub(crate) fn shown() {
     }
 }
 
+/// A file whose part of the patch is no UTF-8 is named and not shown, octet for octet as Git writes
+/// one that is binary.
+pub(crate) fn shown_in_utf_8() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let tree = changed_tree(&world, &mut caller, "t", &world.commit, &[]);
+    for (path, held) in [
+        ("latin", &b"caf\xe9\n"[..]),
+        ("na me", b"caf\xe9\n"),
+        ("source", b"original\ncaf\xe9\n"),
+        ("text", "caf\u{e9}\n".as_bytes()),
+    ] {
+        std::fs::write(tree.join(path), held).unwrap();
+    }
+    std::fs::remove_file(tree.join("second")).unwrap();
+    assert_eq!(caller.state(&keep("t-keep", "t")), "kept");
+    let commit = field(&caller.answer(&join("t-join", "t")), "commit");
+    let answer = caller.answer(&show("t-join"));
+    assert_eq!(field(&answer, "state"), "shown", "{answer}");
+    let shown = std::fs::read(field(&answer, "path")).unwrap();
+    let shown = String::from_utf8(shown).expect("the file is UTF-8");
+    let (head, patch) = shown.split_once("\n\n").unwrap();
+    let files: Vec<&str> = head.lines().skip(5).collect();
+    assert_eq!(
+        files,
+        [
+            "not-shown A 000000 100644 latin",
+            "not-shown A 000000 100644 na me",
+            "text D 100644 000000 second",
+            "not-shown M 100644 100644 source",
+            "text A 000000 100644 text",
+        ]
+    );
+    let binary = "latin -diff\n\"na me\" -diff\nsource -diff\n";
+    write(&world.repository.join(".git/info/attributes"), binary);
+    let args = [
+        "diff-tree",
+        "-r",
+        "-p",
+        "--full-index",
+        "--no-renames",
+        &world.commit,
+        &commit,
+    ];
+    assert_eq!(patch.trim_end(), git(&world.repository, &args));
+}
+
+/// Of a file that is named and not shown the bound on one file's part counts what is written.
+pub(crate) fn long_and_no_utf_8() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let tree = changed_tree(&world, &mut caller, "t", &world.commit, &[]);
+    let long = [&b"\xe9"[..], &b"x".repeat(20_000), b"\n"].concat();
+    std::fs::write(tree.join("long"), long).unwrap();
+    assert_eq!(caller.state(&keep("t-keep", "t")), "kept");
+    assert_eq!(caller.state(&join("t-join", "t")), "joined");
+    let answer = caller.answer(&show("t-join"));
+    assert_eq!(field(&answer, "state"), "shown", "{answer}");
+    let shown = std::fs::read_to_string(field(&answer, "path")).unwrap();
+    let (head, patch) = shown.split_once("\n\n").unwrap();
+    assert!(head.ends_with("\nnot-shown A 000000 100644 long"), "{head}");
+    assert!(
+        patch.ends_with("\nBinary files /dev/null and b/long differ\n"),
+        "{patch}"
+    );
+}
+
+/// The settings of the repository for its own differences leave the shown file as it is.
+pub(crate) fn shown_alike() {
+    let world = World::new();
+    let repository = &world.repository;
+    advance(&world, "blank", "one\n\ntwo\n");
+    let base = advance(&world, "blocks", "{\n    a\n}\n{\n    b\n}\n");
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let new = [
+        ("blank", "one\n\nthree\n"),
+        ("blocks", "{\n    a\n}\n{\n    c\n}\n{\n    b\n}\n"),
+        ("f\u{fc}r", "new\n"),
+        ("source", "changed\n"),
+    ];
+    changed_tree(&world, &mut caller, "t", &base, &new);
+    assert_eq!(caller.state(&keep("t-keep", "t")), "kept");
+    assert_eq!(caller.state(&join("t-join", "t")), "joined");
+    let answer = caller.answer(&show("t-join"));
+    let path = PathBuf::from(field(&answer, "path"));
+    let shown = std::fs::read_to_string(&path).unwrap();
+    let order = world.base().join("order");
+    write(&order, "source\nf*\n");
+    let mut through = Vec::new();
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.indentHeuristic", "false"),
+        ("diff.orderFile", order.to_str().unwrap()),
+        ("diff.suppressBlankEmpty", "true"),
+        ("core.quotePath", "false"),
+        ("core.bigFileThreshold", "1"),
+    ] {
+        world.set(key, value);
+        // The service writes the file again, and refuses to when its octets are others.
+        std::fs::remove_file(&path).unwrap();
+        if caller.answer(&show("t-join")) != answer {
+            through.push(key);
+        }
+        git(repository, &["config", "--unset", key]);
+        assert_eq!(caller.answer(&show("t-join")), answer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), shown);
+    }
+    assert_eq!(through, [] as [&str; 0]);
+}
+
 /// How many commits in the repository are of the order `id`.
 fn commits_of(world: &World, id: &str) -> usize {
     commits(world, id).len()
