@@ -1,10 +1,12 @@
 //! Moving the base branch to a commit, and the files of the primary checkout with it.
 //!
 //! The files come first and the branch last, as in a fast-forward merge of Git's own, so the branch
-//! never has to go back. From the first look at the checkout to the last step the service holds the
-//! lock Git itself takes on an index, the file `index.lock`, with a line in it that names the order:
-//! no Git command of somebody else changes the index, commits or switches meanwhile, and after a
-//! kill the same order knows its own lock again and what it may find.
+//! never has to go back. From the first look at the files to the last step the service holds the lock
+//! Git itself takes on an index, the file `index.lock`, with a line in it that names the order: no
+//! Git command of somebody else changes the index, commits or switches meanwhile, and after a kill
+//! the same order knows its own lock again and what it may find. What the refs and the two commits
+//! say is looked at before, so a refusal that needs no lock keeps nobody from working, and the refs
+//! are looked at again under it.
 //!
 //! Git writes the files, with an index of the service beside the one of the checkout. It looks at
 //! nothing Git ignores, so what stands in the way is looked for here first. When the files or the
@@ -221,15 +223,39 @@ fn with_files(order: &str) -> String {
 }
 
 impl IndexLock {
-    /// Take the lock for `request`, or the one an earlier try for it left.
-    fn take(git_dir: &Path, request: &LandRequest<'_>) -> Result<Self, Refusal> {
-        let mut lock = Self {
+    /// The lock of `request`, of which nothing is known yet: dropping it takes nothing away.
+    fn of(git_dir: &Path, request: &LandRequest<'_>) -> Self {
+        Self {
             git_dir: git_dir.to_path_buf(),
             order: format!("worktree land {}\n", request.id),
             beside: git_dir.join(format!("{WORK}.{}", request.id)),
-            // Until the lock is known to be this order's, dropping the value takes nothing away.
             written: true,
-        };
+        }
+    }
+
+    /// The lock an earlier try for `request` left, when it stands.
+    fn left(git_dir: &Path, request: &LandRequest<'_>) -> Result<Option<Self>, Refusal> {
+        let mut lock = Self::of(git_dir, request);
+        // One that a kill left can be the lock itself by another name.
+        if let Err(error) = std::fs::remove_file(&lock.beside)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(failed(&lock.beside, &error));
+        }
+        let mut held = String::new();
+        let read = open_file(&lock.path())
+            .and_then(|file| file.take(LOCK_LIMIT).read_to_string(&mut held));
+        let written = held == with_files(&lock.order);
+        if read.is_err() || !(written || held == lock.order) {
+            return Ok(None);
+        }
+        lock.written = written;
+        Ok(Some(lock))
+    }
+
+    /// Take the lock for `request`, of which no earlier try left one.
+    fn take(git_dir: &Path, request: &LandRequest<'_>) -> Result<Self, Refusal> {
+        let mut lock = Self::of(git_dir, request);
         let path = lock.path();
         let placed = lock.write(&lock.order).and_then(|()| {
             let placed = std::fs::hard_link(&lock.beside, &path);
@@ -239,26 +265,14 @@ impl IndexLock {
         match placed {
             Ok(()) => {
                 lock.written = false;
-                return Ok(lock);
+                Ok(lock)
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(failed(&path, &error)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(Refusal::new(
+                CHECKOUT_LOCKED,
+                format!("the file {} stands", path.display()),
+            )),
+            Err(error) => Err(failed(&path, &error)),
         }
-        let mut held = String::new();
-        let read = open_file(&path)
-            .and_then(|file| file.take(LOCK_LIMIT).read_to_string(&mut held))
-            .is_ok();
-        if read && held == lock.order {
-            lock.written = false;
-            return Ok(lock);
-        }
-        if read && held == with_files(&lock.order) {
-            return Ok(lock);
-        }
-        Err(Refusal::new(
-            CHECKOUT_LOCKED,
-            format!("the file {} stands", path.display()),
-        ))
     }
 
     fn path(&self) -> PathBuf {
@@ -266,12 +280,6 @@ impl IndexLock {
     }
 
     fn write(&self, line: &str) -> IoResult<()> {
-        // One that a kill left can be the lock itself by another name.
-        if let Err(error) = std::fs::remove_file(&self.beside)
-            && error.kind() != ErrorKind::NotFound
-        {
-            return Err(error);
-        }
         let mut file = File::create_new(&self.beside)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()
@@ -302,6 +310,16 @@ impl Drop for IndexLock {
             let _ = self.release();
         }
     }
+}
+
+/// Where the branch of an order is that can go on.
+enum Place {
+    /// It holds the commit already.
+    Moved,
+    /// The primary checkout has it checked out.
+    Here,
+    /// No checkout has it.
+    Nowhere,
 }
 
 /// One order's work in the primary checkout.
@@ -349,21 +367,21 @@ impl Landing<'_> {
         )
     }
 
-    fn carry(&self) -> Result<(), Refusal> {
-        let request = self.request;
-        let mut lock = IndexLock::take(&self.git_dir, request)?;
+    /// Whether the branch, which is at `at`, holds the commit. An earlier try moved it then, and
+    /// somebody may have gone on from there.
+    fn is_moved(&self, at: Option<&CommitId>) -> Result<bool, Refusal> {
+        at.map_or(Ok(false), |at| {
+            ProcessGit::commit_is_on(self.root(), self.request.to.as_str(), at.as_str())
+        })
+    }
+
+    /// Where the branch is. Refused where it cannot be moved from, whatever the files are.
+    fn place(&self) -> Result<Place, Refusal> {
         let at = self.tip()?;
-        // An earlier try moved it, and somebody may have gone on from there.
-        if let Some(at) = &at
-            && ProcessGit::commit_is_on(self.root(), request.to.as_str(), at.as_str())?
-        {
-            return lock.release();
+        if self.is_moved(at.as_ref())? {
+            return Ok(Place::Moved);
         }
-        if lock.written {
-            self.take_back(&changes(request)?)?;
-            lock.written = false;
-        }
-        if at.as_ref() != Some(request.from) {
+        if at.as_ref() != Some(self.request.from) {
             return Err(self.moved());
         }
         if ProcessGit::operation_in_progress(&self.git_dir)? {
@@ -375,9 +393,39 @@ impl Landing<'_> {
         if let Some(refusal) = self.locked()? {
             return Err(refusal);
         }
-        if !self.is_checked_out()? {
-            self.move_ref()?;
-            return lock.release();
+        Ok(if self.is_checked_out()? {
+            Place::Here
+        } else {
+            Place::Nowhere
+        })
+    }
+
+    fn carry(&self) -> Result<(), Refusal> {
+        let request = self.request;
+        let mut lock = if let Some(lock) = IndexLock::left(&self.git_dir, request)? {
+            lock
+        } else {
+            match self.place()? {
+                Place::Moved => return Ok(()),
+                Place::Here => drop(changes(request)?),
+                Place::Nowhere => {}
+            }
+            IndexLock::take(&self.git_dir, request)?
+        };
+        if lock.written {
+            if self.is_moved(self.tip()?.as_ref())? {
+                return lock.release();
+            }
+            self.take_back(&changes(request)?)?;
+            lock.written = false;
+        }
+        match self.place()? {
+            Place::Moved => return lock.release(),
+            Place::Here => {}
+            Place::Nowhere => {
+                self.move_ref()?;
+                return lock.release();
+            }
         }
         let changes = changes(request)?;
         self.require_unchanged(&changes)?;
@@ -839,6 +887,41 @@ mod tests {
         (done(root, &["rev-parse", "HEAD"]), second)
     }
 
+    /// A commit with anything else than files is refused by what the two commits hold alone.
+    #[test]
+    fn a_change_brings_files_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        let (first, second) = repository(root);
+        let author = b10x_worktree::work::Author::new("A".into(), "a@b".into()).unwrap();
+        let id = OrderName::new("one").unwrap();
+        let of = |commit: &str| {
+            let (from, to) = (CommitId::new(&*first), CommitId::new(commit));
+            changes(&LandRequest {
+                repository: root,
+                id: &id,
+                author: &author,
+                branch: "refs/heads/main",
+                from: &from.unwrap(),
+                to: &to.unwrap(),
+            })
+            .map(|changes| changes.len())
+            .map_err(|refusal| refusal.code)
+        };
+        assert_eq!(of(&second), Ok(2));
+        let content = done(root, &["rev-parse", "HEAD:folder/file"]);
+        for (mode, held, code) in [
+            ("120000", &content, LINK_IN_TREE),
+            ("160000", &first, REPOSITORY_IN_TREE),
+        ] {
+            let entry = format!("{mode},{held},other");
+            done(root, &["update-index", "--add", "--cacheinfo", &entry]);
+            let tree = done(root, &["write-tree"]);
+            let commit = done(root, &["commit-tree", "-p", &first, "-m", "x", &tree]);
+            assert_eq!(of(&commit), Err(code.to_owned()));
+        }
+    }
+
     /// What this relies on beside its own look: neither of the two calls that write files goes
     /// through a link.
     #[test]
@@ -957,7 +1040,9 @@ mod tests {
         };
         let (one, two) = (of(0), of(1));
         let take = |request| IndexLock::take(git_dir, request).map_err(|refusal| refusal.code);
+        let left = |request| IndexLock::left(git_dir, request).unwrap();
         let path = git_dir.join(INDEX_LOCK);
+        assert!(left(&one).is_none());
         drop(take(&one).unwrap());
         assert!(!path.exists());
 
@@ -971,7 +1056,8 @@ mod tests {
             std::mem::forget(lock);
             std::fs::hard_link(&path, &beside).unwrap();
             assert_eq!(take(&two).err().as_deref(), Some(CHECKOUT_LOCKED));
-            let again = take(&one).unwrap();
+            assert!(left(&two).is_none());
+            let again = left(&one).unwrap();
             assert_eq!(again.written, files);
             drop(again);
             assert_eq!(
@@ -980,10 +1066,11 @@ mod tests {
                 "what was written has to go back first"
             );
         }
-        take(&one).unwrap().release().unwrap();
+        left(&one).unwrap().release().unwrap();
         assert_eq!(std::fs::read_dir(git_dir).unwrap().count(), 0);
         for foreign in ["", "worktree land one"] {
             std::fs::write(&path, foreign).unwrap();
+            assert!(left(&one).is_none());
             assert!(take(&one).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
         }

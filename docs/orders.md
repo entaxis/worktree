@@ -611,9 +611,9 @@ the new commit has there, or the beginning of it. A file that somebody changed m
 is `file-in-the-way`. A file in the place of an old one of the commit is then left there, and `git status` shows
 it as a change.
 
-From before the first look until all agrees the service holds Git's lock on the index of the primary checkout, the
-file `index.lock` in the Git directory of the repository. A `git commit`, `git add` or `git switch` of a person
-ends meanwhile with `Unable to create '…/index.lock': File exists`. The file says whose it is:
+From before the first look at the files until all agrees the service holds Git's lock on the index of the primary
+checkout, the file `index.lock` in the Git directory of the repository. A `git commit`, `git add` or `git switch` of
+a person ends meanwhile with `Unable to create '…/index.lock': File exists`. The file says whose it is:
 
 ```text
 worktree land change-17-landed
@@ -623,6 +623,13 @@ files are being written
 The second line stands there once files may have been written. A program that writes in the checkout without Git is
 not kept away. One that writes a file in the short time between the look and the write can meet Git there: Git
 looks once more at a file it knows, and at one that is new to it unless it is ignored.
+
+What is known without the lock refuses the order before the service asks for it: the form of the order, `land` in
+the settings, the `join`, `base-moved`, `base-in-other-tree`, an operation in progress, and a change with a link or
+a submodule. So such an order keeps nobody from working, however often it is sent, and is refused by the same name
+while somebody else holds the lock. Where the branch is, the service looks again under the lock. `file-in-the-way`
+is known only under it: a program that sends such an order again and again is in the way of a person each time, and
+better waits until the file is gone.
 
 After a kill the same order goes on: it knows its own lock, takes back what the first try wrote, and starts
 again with the same commit, or finds the branch moved and only takes the lock away. If it is refused then, all

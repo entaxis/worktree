@@ -778,6 +778,116 @@ pub(crate) fn locks() {
     lands(&world, &mut caller, "t");
 }
 
+/// What is known without Git's lock on the index refuses an order before it asks for that lock, so
+/// one that is sent again and again keeps nobody from working. Somebody holds the lock here, and
+/// `checkout-locked` would say that the service asked for it.
+pub(crate) fn refused_without_the_lock() {
+    let world = world();
+    let repository = &world.repository;
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    change(&world, &mut caller, "t");
+    let made = caller.answer(&make("c", "refresh", &world.commit));
+    assert_eq!(field(&made, "state"), "made", "{made}");
+    write(&world.tree("c").join("source"), "changed\n");
+    assert_eq!(caller.state(&keep("c-keep", "c")), "kept");
+    let lock = index_lock(&world);
+    let refused_beside_a_lock = |caller: &mut Caller, orders: &[(String, &str, &str)]| {
+        write(&lock, "of somebody\n");
+        for (line, id, name) in orders {
+            refused(&world, caller, id, line, name);
+        }
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "of somebody\n");
+        std::fs::remove_file(&lock).unwrap();
+        assert_nothing_beside_the_index(&world);
+    };
+
+    let new = |join: &str, title: &str, body: Option<&str>| land("new", join, title, body);
+    refused_beside_a_lock(
+        &mut caller,
+        &[
+            (new("t-join", "a\nb", None), "new", "title-not-allowed"),
+            (new("t-join", TITLE, Some("")), "new", "body-not-allowed"),
+            (new("nobody", TITLE, None), "new", "join-unknown"),
+        ],
+    );
+
+    git(repository, &["switch", "--quiet", "-c", "side"]);
+    let other = world.base().join("other");
+    let path = other.to_str().unwrap();
+    git(repository, &["worktree", "add", "--quiet", path, "main"]);
+    let elsewhere = (land_of("t"), "t-land", "base-in-other-tree");
+    refused_beside_a_lock(&mut caller, &[elsewhere]);
+    git(repository, &["worktree", "remove", path]);
+    git(repository, &["switch", "--quiet", "main"]);
+
+    advance(&world, "source", "of main\n");
+    assert_eq!(caller.state(&join("c-join", "c")), "conflict");
+    joined(&world, &mut caller, "n", &[("another", "new\n")], &[]);
+    let open = "UPDATE typed_steps_1 SET ended=NULL WHERE id='n-join'";
+    assert_eq!(world.registry().execute(open, []).unwrap(), 1);
+    refused_beside_a_lock(
+        &mut caller,
+        &[
+            (new("n-join", TITLE, None), "new", "join-not-ready"),
+            (new("c-join", TITLE, None), "new", "join-in-conflict"),
+            (land_of("t"), "t-land", "base-moved"),
+        ],
+    );
+    drop(caller);
+    drop(service);
+    world.change_setting("land = true", "land = false");
+    let service = world.serve();
+    let off = (land_of("t"), "t-land", "land-not-allowed");
+    refused_beside_a_lock(&mut world.call(&service), &[off]);
+}
+
+/// The branch can change between the first look and the lock, so the service looks again under it.
+/// Until then a person works in the checkout as ever.
+pub(crate) fn changed_before_the_lock() {
+    for (somebody, name) in [
+        ("commits", "base-moved"),
+        ("takes the branch away", "base-in-other-tree"),
+    ] {
+        let world = world();
+        let repository = &world.repository;
+        change(&world, &mut world.call(&world.serve()), "t");
+        git(repository, &["switch", "--quiet", "-c", "side"]);
+        if somebody == "commits" {
+            git(repository, &["switch", "--quiet", "main"]);
+        }
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Each look asks once whether the branch holds the change, and has read the branch by then.
+        let service = world
+            .start("wait:-n", Some(gate.local_addr().unwrap()))
+            .unwrap();
+        let mut caller = world.call(&service);
+        caller.send(&land_of("t")).unwrap();
+        let (mut before, mut moved) = (String::new(), String::new());
+        for look in ["the first", "the one under the lock"] {
+            let mut held = at_the_gate(&gate);
+            let first = look == "the first";
+            assert_eq!(index_lock(&world).exists(), !first, "{somebody}, {look}");
+            if first && somebody == "commits" {
+                advance(&world, "of-main", "of main\n");
+            } else if !first && somebody == "takes the branch away" {
+                let other = world.base().join("other");
+                let path = other.to_str().unwrap();
+                git(repository, &["worktree", "add", "--quiet", path, "main"]);
+            }
+            (before, moved) = (files(&world), tip(&world));
+            held.shutdown(Shutdown::Write).unwrap();
+            held.read_to_end(&mut Vec::new()).unwrap();
+        }
+        let refused = two(&refusal("land", "t-land", name));
+        assert_eq!(caller.read().unwrap(), refused, "{somebody}");
+        assert_eq!(files(&world), before);
+        assert_eq!(tip(&world), moved);
+        assert_eq!(git(repository, &["status", "--porcelain"]), "");
+        assert_nothing_beside_the_index(&world);
+    }
+}
+
 /// What is written stays in the checkout, wherever a link in it leads.
 pub(crate) fn links() {
     let world = world();

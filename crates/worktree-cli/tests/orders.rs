@@ -175,6 +175,14 @@ const CASES: &[(&str, fn())] = &[
     ("a_base_in_another_tree_is_not_moved", land::other_tree),
     ("a_file_in_the_way_of_a_landing_stays", land::in_the_way),
     ("a_file_written_during_a_landing_stays", land::late_change),
+    (
+        "a_refusal_known_without_the_lock_does_not_ask_for_it",
+        land::refused_without_the_lock,
+    ),
+    (
+        "the_base_is_looked_at_again_under_the_lock",
+        land::changed_before_the_lock,
+    ),
     ("a_locked_checkout_is_not_changed", land::locks),
     ("a_landing_follows_no_link", land::links),
     ("a_landing_starts_only_a_listed_filter", land::programs),

@@ -368,8 +368,9 @@ tree that takes a conflict is the base of that join.
 A `land` has a row of its own (`orders/land.rs`), which holds the text and the two commits it takes from the
 join. The desk makes the commit, saves its id and lets `LandPort` move the base branch; the adapter does that in
 `landing.rs`. Where the primary checkout has the branch checked out, the files come first, then the index, then
-the ref, so the branch never goes back. The service holds Git's own `index.lock` all the while. The line in that file names the
-order and says whether files may have been written, so after a kill the same order knows its lock and takes back
+the ref, so the branch never goes back. What the refs say is looked at first, and again once the service holds
+Git's own `index.lock`, which it does from the first look at the files on. The line in that file names the order
+and says whether files may have been written, so after a kill the same order knows its lock and takes back
 what the first try wrote, by content, before it looks again. Git's `read-tree -m -u` writes the files with an index
 beside that of the checkout; what it would write over without a word, a file Git ignores, is looked for before.
 `Orders::lock` tells a Git that outlived the service, as for a creation.
