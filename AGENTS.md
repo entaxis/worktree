@@ -253,9 +253,12 @@ independent policy: every decision must come from the public façade.
   listens on a loopback address alone and reads no octet of an order before the client showed the
   certificate of this right. An order's text reaches Git only as a full hexadecimal commit id or as the
   closed alphabet of `OrderName`; the title and the body of a `land` reach it on standard input alone, as a
-  commit message. An order is saved before the service acts on it, its first answer never
-  changes, no refusal is saved, and `finish` is `finish --archive`, never forced. A new step between the
-  saving and the answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is
+  commit message. A `make`, a `finish`, a `keep` and a `join` are saved before the service acts on them. A `land`
+  is saved after the looks that can refuse it, which write and lock nothing in the repository, and before its commit
+  is made; before those looks the service takes back what a killed try of the same saved `land` left. `look` and a
+  `show` of files save nothing, and a `show` of a `join` saves its answer with the `join` once the file is written. A
+  saved first answer never changes, no refusal is saved, and `finish` is `finish --archive`, never forced. A new step
+  between the saving and the answer needs its kill case in `crates/worktree-cli/tests/orders.rs`. An ordered commit is
   somebody else's work: Git starts no file of it, neither as a hook nor as a filter (`filter_command_defect`,
   `filter_names_tree`), and hands it to no filter or merge driver the settings do not list. `keep` writes
   nothing in a tree, no order but `land` moves a branch, that one only where the settings say `land = true` and

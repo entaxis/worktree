@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.26.0 — 2026-12-25
 
 - `worktree serve` takes the order `land`: it makes one commit with the files and the parent of a `join` and the
   title and the body the order names, and moves the base branch to it, from that parent alone. Where the primary

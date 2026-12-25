@@ -775,16 +775,16 @@ status but the one with which Git says that the commit is not there.
 ## Durable state
 
 The orders are three tables of the registry, `typed_orders_1`, `typed_steps_1` and `typed_landings_1`, which the
-service makes at its first start; no other command reads or writes them, and the registry's version does not change. A row of
-the first is a `make`. It holds the id, the repository, the purpose, the commit, the id in `from`, the parent
-of what is kept from the tree, the time it was saved, and then what is known: the tree's path once it is
-made, the time a `finish` was saved, and the commit the tree was finished at. A row of the second is a `keep`
-or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes, and then the commit it
-made, that this ended it, and the file that shows it. A row of the third is a `land` with the `join`, its tree, the
-title, the body, the branch, the time, the parent, the commit whose files it takes, and then the commit it made
-and that the branch holds it.
-A tree made on an order is an ordinary record of the registry with the owner `typed-order` and the
-order's time as its creation time; only a record with both is the order's own.
+service makes at its start where one is missing; no other command reads or writes them, and the registry's version does
+not change. A row of the first is a `make`. It holds the id, the repository, the purpose, the commit, the id
+in `from`, the parent of what is kept from the tree, the time it was saved, and then what is known: the tree's
+path once it is made, the time a `finish` was saved, and the commit the tree was finished at. A row of the
+second is a `keep` or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes, and
+then the commit it made, that this ended it, and the file that shows it. A row of the third is a `land` with
+the `join`, its tree, the title, the body, the branch, the time, the parent, the commit whose files it takes,
+and then the commit it made and that the branch holds it. A tree made on an order is an ordinary record of the
+registry with the owner `typed-order` and the order's time as its creation time; only a record with both is
+the order's own.
 
 | A kill after | Leaves | The same order |
 | --- | --- | --- |
@@ -824,8 +824,8 @@ tree that somebody put on a branch or another commit meanwhile is refused as `tr
 
 ## The first version
 
-The service answers a line in the version the line names. `orders/1` is what version 0.25.0 released, and it stays
-as it was, octet for octet:
+The service answers a line in the version the line names. Version 0.25.0 released `orders/1`, and version 0.26.0
+adds `orders/2`. The first one stays as it was, octet for octet:
 
 - Its lines and answers have `"version":1`, and a line has at most 4096 octets.
 - A `make` starts from a `keep` or from a `join` in conflict. The id of a `joined` one is `start-unknown`.

@@ -340,13 +340,13 @@ for a removable linked worktree.
 ### Orders of a program
 
 `worktree serve` is a second adapter of the façade beside the command line. `OrderDesk` in
-`b10x-worktree` decides what an order may do; it saves the order through `OrderPort` before it acts and
-derives what a kill left from the saved order and the registry's record of the tree. The listener in the
-CLI crate reads lines, checks certificates and decides nothing; one thread of it writes the lines for the
-operator (`notes.rs`), so nothing else waits for their reader, and the end of the process waits for that
-thread for a bounded time (`notes::end`). A creation that was interrupted is taken up by
-`GitPort::resume_detached`, which checks the commit out again or clears a tree Git had not begun to fill. The
-tree is made when the registry's record becomes active; no state of Git stands for that.
+`b10x-worktree` decides what an order may do; it saves an order that makes, moves or finishes anything through
+`OrderPort` before it does so and derives what a kill left from the saved order and the registry's record of
+the tree. The listener in the CLI crate reads lines, checks certificates and decides nothing; one thread of it
+writes the lines for the operator (`notes.rs`), so nothing else waits for their reader, and the end of the
+process waits for that thread for a bounded time (`notes::end`). A creation that was interrupted is taken up
+by `GitPort::resume_detached`, which checks the commit out again or clears a tree Git had not begun to fill.
+The tree is made when the registry's record becomes active; no state of Git stands for that.
 
 `ProcessGit::for_orders` starts no hook, asks no remote and takes no setting from the environment.
 `GitPort::require_filters` refuses a filter the settings do not list, and one whose command lacks an
