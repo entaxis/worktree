@@ -14,13 +14,17 @@
 - A `make` of `worktree serve` takes the id of a `join` that ended as `joined` in `from`, so a program can check
   the joined commit in a tree before it lands. `OrderStart::From` in `b10x-worktree-domain` says whether it may,
   and `Order::Look` whether the answer says what has landed.
-- The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, says
-  `landed` in a `look` at a tree and at a `join`, and takes longer lines. `orders/1` stays as it was, and both
-  are served. The registry gets the table `typed_landings_1` at the next start of the service; its version does not
-  change.
-- `b10x-worktree` has `land::LandPort` for an embedder, `DeskSettings` has the field `land`, and `OrderPort` five
-  methods more. In `b10x-worktree-domain` `OrderVersion` takes the place of `ORDER_PROTOCOL_VERSION` and
-  `ORDER_LINE_LIMIT`, and `OrderMessage::check` returns the version with the order.
+- `show` of `worktree serve` has a second form: with `from` and `files` it writes up to 32 whole files into one, as
+  they are at the commit a `make`, a `keep` or a `join` left. It follows no link, runs no filter and saves nothing.
+  The new setting `files_bytes` bounds that file, 400000 where it is left out.
+- The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, shows files
+  of a commit, says `landed` in a `look` at a tree and at a `join`, and takes longer lines. `orders/1` stays as it
+  was, and both are served. The registry gets the table `typed_landings_1` at the next start of the service; its
+  version does not change.
+- `b10x-worktree` has `land::LandPort` for an embedder, `DeskSettings` has the field `land`, `WorkSettings` the field
+  `files_bytes`, `WorkPort` the method `write_files`, and `OrderPort` five methods more. In `b10x-worktree-domain`
+  `OrderVersion` takes the place of `ORDER_PROTOCOL_VERSION` and `ORDER_LINE_LIMIT`, and `OrderMessage::check` returns
+  the version with the order.
 
 ## 0.25.0 — 2026-12-24
 

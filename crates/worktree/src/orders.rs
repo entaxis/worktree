@@ -246,6 +246,7 @@ where
             Order::Keep(step) => (OrderKind::Keep, step.id.clone()),
             Order::Join(step) => (OrderKind::Join, step.id.clone()),
             Order::Show(id) => (OrderKind::Show, id.clone()),
+            Order::Files(files) => (OrderKind::Show, files.id.clone()),
             Order::Land(land) => (OrderKind::Land, land.id.clone()),
         };
         let answered = match order {
@@ -255,6 +256,7 @@ where
             Order::Keep(step) => self.keep(&step),
             Order::Join(step) => self.join(&step),
             Order::Show(id) => self.show(&id),
+            Order::Files(files) => self.show_files(&files),
             Order::Land(land) => self.land(&land),
         };
         answered.unwrap_or_else(|stop| match stop {
@@ -472,23 +474,26 @@ where
             .require_filters(&self.repository, Some(tree))
     }
 
-    fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
-        let git = &self.manager.git;
+    /// Refuse a commit the repository does not hold.
+    fn require_commit(&self, commit: &str) -> Result<(), Stop> {
         // A shorter id, a tag or a name would resolve to something else than itself.
-        match git.resolve_revision(&self.repository, commit) {
-            Ok(resolved) if resolved == commit => {}
-            Ok(_) => {
-                return Err(Stop::because(
-                    OrderRefusal::CommitUnknown,
-                    "commit-not-exact",
-                    "the id names no commit by its full id",
-                ));
-            }
+        match self.manager.git.resolve_revision(&self.repository, commit) {
+            Ok(resolved) if resolved == commit => Ok(()),
+            Ok(_) => Err(Stop::because(
+                OrderRefusal::CommitUnknown,
+                "commit-not-exact",
+                "the id names no commit by its full id",
+            )),
             Err(refusal) if refusal.code == "revision-not-found" => {
-                return Err(Stop::Refused(OrderRefusal::CommitUnknown, refusal));
+                Err(Stop::Refused(OrderRefusal::CommitUnknown, refusal))
             }
-            Err(refusal) => return Err(Stop::failed(refusal)),
+            Err(refusal) => Err(Stop::failed(refusal)),
         }
+    }
+
+    fn require_on_base(&self, commit: &str) -> Result<(), Stop> {
+        self.require_commit(commit)?;
+        let git = &self.manager.git;
         let base = git
             .resolve_revision(&self.repository, self.base.as_str())
             .map_err(Stop::failed)?;

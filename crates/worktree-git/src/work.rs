@@ -9,13 +9,14 @@
 use crate::beneath::{Beneath, Reach, Room, open_file, unreadable, walk};
 use crate::creation::{Orders, settings};
 use crate::digest::{hash_reader, hex};
+use crate::files;
 use crate::process::{self, Input, fed};
 use crate::tree::{ManagedTree, git};
 use crate::{ProcessGit, path_from_git_bytes};
 use b10x_worktree::work::{
-    KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, KeepRequest, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED,
-    NOTHING_TO_KEEP, NewCommit, REF_LOCKED, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE,
-    SHOW_TOO_LARGE, ShowRequest, WorkPort,
+    FilesRequest, KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, KeepRequest, LINK_IN_TREE,
+    MERGE_DRIVER_NOT_ALLOWED, NOTHING_TO_KEEP, NewCommit, REF_LOCKED, REPOSITORY_IN_TREE,
+    SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE, ShowRequest, WorkPort,
 };
 use b10x_worktree::{FILE_NOT_REGULAR, GitPort as _, TreeBounds, without_answer};
 use b10x_worktree_domain::{
@@ -760,6 +761,23 @@ impl WorkPort for ProcessGit {
         file.persist(&shown.path)
             .map_err(|error| failed(error.error))?;
         Ok(shown)
+    }
+
+    fn write_files(&self, request: &FilesRequest<'_>) -> Result<ShownFile, Refusal> {
+        let failed = |error: Error| Refusal::new("shown-file-not-written", error.to_string());
+        let directory = self.orders()?.locks.join(SHOWN);
+        let (whole, sha256) = files::whole(request)?;
+        private_directory(&directory).map_err(failed)?;
+        let mut file = NamedTempFile::new_in(&directory).map_err(failed)?;
+        file.write_all(whole.as_bytes()).map_err(failed)?;
+        file.as_file().sync_all().map_err(failed)?;
+        let path = directory.join(request.id.as_str());
+        file.persist(&path).map_err(|error| failed(error.error))?;
+        Ok(ShownFile {
+            path,
+            length: whole.len() as u64,
+            sha256,
+        })
     }
 }
 

@@ -3,10 +3,12 @@
 //! `docs/orders.md` is the protocol. An order names things only through [`OrderName`] and
 //! [`CommitId`], so nothing a caller wrote reaches a path or an argument of Git outside their
 //! alphabets. The title and the body of a `land` are text and no name: Git gets them as a message on
-//! its standard input.
+//! its standard input. A [`FilePath`] is compared with the names a commit holds, and is no path and
+//! no argument either.
 
 use crate::WorktreeId;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
@@ -79,6 +81,12 @@ const TITLE_LIMIT: usize = 200;
 /// The most octets the body of a `land` has.
 const BODY_LIMIT: usize = 8192;
 
+/// The most files one `show` names.
+const FILES_LIMIT: usize = 32;
+
+/// The longest path of one, in octets.
+const FILE_PATH_LIMIT: usize = 1024;
+
 /// The id or the purpose of an order: 1 to 64 lowercase letters, digits and hyphens, the first
 /// one no hyphen.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -133,6 +141,34 @@ impl CommitId {
     /// Borrow the validated text.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// The path of a file in a commit, from the root and letter by letter. It is no pattern.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FilePath(String);
+
+impl FilePath {
+    /// Accept `value` when it is of the form: 1 to 1024 octets without a control character, in parts
+    /// that are neither empty nor `.`, `..` or `.git`.
+    pub fn new(value: impl Into<String>) -> Option<Self> {
+        let value = value.into();
+        let allowed = value.len() <= FILE_PATH_LIMIT
+            && !value.contains(char::is_control)
+            && !value
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".." | ".git"));
+        allowed.then_some(Self(value))
+    }
+
+    /// Borrow the validated text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The names of the directories the file is in, and its own.
+    pub fn parts(&self) -> std::str::Split<'_, char> {
+        self.0.split('/')
     }
 }
 
@@ -193,11 +229,15 @@ pub struct OrderMessage {
     title: Option<String>,
     #[serde(default, deserialize_with = "written")]
     body: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    files: Option<Vec<String>>,
 }
 
-/// A field that a line may leave out and that is a string where it stands, never `null`.
-fn written<'de, D: Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(field).map(Some)
+/// A field that a line may leave out and that is of its kind where it stands, never `null`.
+fn written<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
 }
 
 /// The version alone, read from a line that is no order of a served version.
@@ -227,6 +267,8 @@ pub enum Order {
     Join(StepOrder),
     /// Write what the join of the id changes into a file.
     Show(OrderName),
+    /// Write files as they are in a commit into one file.
+    Files(FilesOrder),
     /// Move the base branch to the change of a join.
     Land(LandOrder),
 }
@@ -266,6 +308,30 @@ pub struct StepOrder {
     pub tree: OrderName,
 }
 
+/// A `show` of files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesOrder {
+    /// The caller's id, which names the file that is written. The order is not saved.
+    pub id: OrderName,
+    /// The id of the `make`, the `keep` or the `join` at whose commit the files are read.
+    pub from: OrderName,
+    /// The files, 1 to 32 and none twice.
+    pub files: Vec<FilePath>,
+}
+
+/// The paths of `values`, when each is of its form and their number is allowed.
+fn file_paths(values: Vec<String>) -> Option<Vec<FilePath>> {
+    if !(1..=FILES_LIMIT).contains(&values.len()) {
+        return None;
+    }
+    let paths: Vec<FilePath> = values
+        .into_iter()
+        .map(FilePath::new)
+        .collect::<Option<_>>()?;
+    let once: BTreeSet<&FilePath> = paths.iter().collect();
+    (once.len() == paths.len()).then_some(paths)
+}
+
 /// A `land`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandOrder {
@@ -298,7 +364,10 @@ impl OrderMessage {
     /// Check every value, or give the refusal's answer. With it comes the version the answer is of.
     pub fn check(self) -> (OrderVersion, Result<Order, Box<OrderAnswer>>) {
         let version = OrderVersion::of(self.version);
-        let newer = self.join.is_some() || self.title.is_some() || self.body.is_some();
+        let newer = self.join.is_some()
+            || self.title.is_some()
+            || self.body.is_some()
+            || self.files.is_some();
         if newer && version != Some(OrderVersion::Two) {
             return Self::unreadable(Some(OrderMessageVersion {
                 version: self.version,
@@ -339,8 +408,9 @@ impl OrderMessage {
         };
         let land = (self.join, self.title, self.body);
         if kind == OrderKind::Land {
-            return match (land, self.purpose, self.commit, self.from, self.tree) {
-                ((Some(join), Some(title), body), None, None, None, None) => {
+            let other = (self.purpose, self.commit, self.from, self.tree);
+            return match (land, other, self.files) {
+                ((Some(join), Some(title), body), (None, None, None, None), None) => {
                     let Some(join) = OrderName::new(join) else {
                         return refuse(OrderRefusal::IdNotAllowed);
                     };
@@ -362,6 +432,20 @@ impl OrderMessage {
         }
         if land != (None, None, None) {
             return refuse(OrderRefusal::OrderNotReadable);
+        }
+        if let Some(files) = self.files {
+            return match (kind, self.from, self.purpose, self.commit, self.tree) {
+                (OrderKind::Show, Some(from), None, None, None) => {
+                    let Some(from) = OrderName::new(from) else {
+                        return refuse(OrderRefusal::IdNotAllowed);
+                    };
+                    file_paths(files).map_or_else(
+                        || refuse(OrderRefusal::FilesNotAllowed),
+                        |files| Ok(Order::Files(FilesOrder { id, from, files })),
+                    )
+                }
+                _ => refuse(OrderRefusal::OrderNotReadable),
+            };
         }
         match (kind, self.purpose, self.commit, self.from, self.tree) {
             (OrderKind::Make, Some(purpose), commit, from, None)
@@ -534,6 +618,8 @@ pub enum OrderRefusal {
     TitleNotAllowed,
     /// The body is not of its form.
     BodyNotAllowed,
+    /// The list of files or a path in it is not of its form.
+    FilesNotAllowed,
     /// No `join` of the id in `join` was saved.
     JoinUnknown,
     /// The base branch is not at the commit the `join` was built on.
@@ -681,6 +767,18 @@ impl OrderAnswer {
             length: Some(shown.length),
             sha256: Some(shown.sha256.clone()),
             ..Self::of_step(OrderKind::Show, record, OrderState::Joined)
+        }
+    }
+
+    /// The answer that `shown` holds files of `commit`, for the order `id`.
+    pub fn of_files(id: &OrderName, commit: &CommitId, shown: &ShownFile) -> Self {
+        Self {
+            state: Some(OrderState::Shown),
+            commit: Some(commit.clone()),
+            path: Some(shown.path.clone()),
+            length: Some(shown.length),
+            sha256: Some(shown.sha256.clone()),
+            ..Self::plain(true, Some(OrderKind::Show), Some(id))
         }
     }
 
@@ -851,7 +949,7 @@ pub struct StepResult {
     pub ignored: Option<u64>,
 }
 
-/// A file that holds what a join changes.
+/// A file that holds what a join changes, or files of a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownFile {
     /// Where it stands.
@@ -1282,6 +1380,80 @@ mod tests {
             (
                 r#"{"version":2,"order":"look","id":"a","title":"b"}"#,
                 "order-not-readable",
+            ),
+        ] {
+            let answer = checked(line).unwrap_err();
+            assert!(
+                answer.contains(&format!(r#""refusal":"{refusal}""#)),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_names_a_file_below_the_root() {
+        for allowed in [
+            "a",
+            ".gitignore",
+            "a/..b/.git~",
+            "-",
+            "a b/*?[",
+            "ü",
+            &"a".repeat(1024),
+        ] {
+            assert!(FilePath::new(allowed).is_some(), "{allowed}");
+        }
+        for refused in [
+            "",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "a/.",
+            "..",
+            "../a",
+            "a/../b",
+            ".git",
+            "a/.git/b",
+            "a\nb",
+            "\0",
+            "\u{7f}",
+            "\u{9b}",
+            &"a".repeat(1025),
+        ] {
+            assert_eq!(FilePath::new(refused), None, "{refused:?}");
+        }
+        let line = r#"{"version":2,"order":"show","id":"a","from":"b","files":["c/d","e"]}"#;
+        let path = |value: &str| FilePath::new(value).unwrap();
+        let message: OrderMessage = serde_json::from_str(line).unwrap();
+        let expected = Order::Files(FilesOrder {
+            id: OrderName::new("a").unwrap(),
+            from: OrderName::new("b").unwrap(),
+            files: vec![path("c/d"), path("e")],
+        });
+        assert_eq!(message.check(), (OrderVersion::Two, Ok(expected)));
+        assert!(path("c/d").parts().eq(["c", "d"]));
+        for (line, refusal) in [
+            (
+                r#"{"version":2,"order":"show","id":"a","from":"b"}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":2,"order":"show","id":"a","files":["b"]}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":2,"order":"land","id":"a","join":"b","title":"c","files":["d"]}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":2,"order":"show","id":"a","from":"B","files":["c"]}"#,
+                "id-not-allowed",
+            ),
+            (
+                r#"{"version":2,"order":"show","id":"a","from":"b","files":["c","c"]}"#,
+                "files-not-allowed",
             ),
         ] {
             let answer = checked(line).unwrap_err();

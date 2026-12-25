@@ -2,14 +2,14 @@
 
 `worktree serve` lets a program that has neither a shell nor Git ask for a managed tree, ask what
 became of it, and finish it. The program can also have what changed in a tree kept as a commit, have that
-commit joined with the base branch, and have the join shown as a file. Where the settings allow it, the
-program can have the base branch moved to the change of a join. The service is off by default:
-nothing starts it but the command itself, and it needs a settings file. It runs on Linux from version 5.3
-and refuses to start anywhere else, as `system-not-supported`. It looks at the version the system names and
-at nothing else: a late one that lacks what the service needs ends the start as `git-without-answer`. This
-page is the whole protocol, `orders/2`, as this service speaks it: another service can have other orders in
-the same frame, and an answer names its service. The service also speaks `orders/1`, and [The first
-version](#the-first-version) says what differs there.
+commit joined with the base branch, and have the join shown as a file. It can have whole files of a commit written
+into one as well. Where the settings allow it, the program can have the base branch moved to the change of a join.
+The service is off by default: nothing starts it but the command itself, and it needs a settings file. It runs on
+Linux from version 5.3 and refuses to start anywhere else, as `system-not-supported`. It looks at the version the
+system names and at nothing else: a late one that lacks what the service needs ends the start as
+`git-without-answer`. This page is the whole protocol, `orders/2`, as this service speaks it: another service can
+have other orders in the same frame, and an answer names its service. The service also speaks `orders/1`, and [The
+first version](#the-first-version) says what differs there.
 
 ## Settings
 
@@ -33,6 +33,7 @@ keep_bytes = 20000000
 commits = 500
 show_file_bytes = 200000
 show_bytes = 1000000
+files_bytes = 400000
 land = false
 certificate = "/run/worktree/server.pem"
 key = "/run/worktree/server.key"
@@ -56,19 +57,19 @@ client_name = "checkouts.example.internal"
 | `keep_bytes` | The most bytes the files one `keep` adds or changes may have together, 1 or more. |
 | `commits` | The most commits of `keep` and `join` the service holds, 1 or more. See [Kept commits](#kept-commits). |
 | `show_file_bytes` | The most bytes `show` writes for one file, 1 or more. |
-| `show_bytes` | The most bytes of the whole file `show` writes, 1 or more. |
+| `show_bytes` | The most bytes of the whole file a `show` of a `join` writes, 1 or more. |
+| `files_bytes` | The same for a `show` of files, 1 or more. It may be left out, which is 400000. See [Files of a commit](#files-of-a-commit). |
 | `land` | Whether `land` may move the base branch. It may be left out, which is `false`. With `true` `base` has to be the full name of a branch of the repository, such as `refs/heads/main`; any other is refused at the start as `land-base-not-a-branch`. See [Land](#land). |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
 | `client_name` | The DNS name the client's certificate has to carry, letter for letter; upper and lower case are the same. |
 
-Every setting but `land` is required and an unknown one is refused. Once it listens, the service prints the
-address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
-the reason behind each refusal, with the names of files as they are, line feeds and control octets
-included. No order and no connection waits until somebody reads that: 256 lines wait to be written, one more
-is dropped, and the next line that is written comes after `worktree serve: lines dropped: <number>`. Where that
-line stands does not say where lines are missing. One service runs for a registry; a second one is refused as
-`orders-already-served`.
+Every setting but `files_bytes` and `land` is required and an unknown one is refused. Once it listens, the service
+prints the address, as one line or with `--json` as one JSON object. Its standard error names, for the operator, the
+reason behind each refusal, with the names of files as they are, line feeds and control octets included. No order
+and no connection waits until somebody reads that: 256 lines wait to be written, one more is dropped, and the next
+line that is written comes after `worktree serve: lines dropped: <number>`. Where that line stands does not say
+where lines are missing. One service runs for a registry; a second one is refused as `orders-already-served`.
 
 The key has to be a regular file that others may neither read nor write (`mode & 0o006` is 0). Any other
 is refused at the start without being read, with its path: as `key-exposed` with its mode, or as
@@ -132,6 +133,7 @@ unfinished last line is no order.
 {"version":2,"order":"keep","id":"change-17-kept","tree":"change-17"}
 {"version":2,"order":"join","id":"change-17-joined","tree":"change-17"}
 {"version":2,"order":"show","id":"change-17-joined"}
+{"version":2,"order":"show","id":"change-17-read","from":"change-17-joined","files":["src/main.rs","docs/old.md"]}
 {"version":2,"order":"make","id":"change-18","purpose":"dependency-refresh","from":"change-17-kept"}
 {"version":2,"order":"land","id":"change-17-landed","join":"change-17-joined","title":"Refresh the dependencies","body":"Read by two reviewers.\nChecks: run 4711."}
 ```
@@ -140,10 +142,12 @@ unfinished last line is no order.
 | --- | --- | --- |
 | `version` | all | The number `2`. |
 | `order` | all | `make`, `look`, `finish`, `keep`, `join`, `show` or `land`. |
-| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep`, a `join` or a `land`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. |
+| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep`, a `join` or a `land`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. With `files` it is one that none of them has, and names the file. |
 | `purpose` | `make` | The same form as `id`. |
 | `commit` | `make` | The commit of the base branch the tree starts at, by its full id: 40 or 64 of `0`-`9` and `a`-`f`. |
 | `from` | `make` | The id of the `keep` or of the `join` the tree starts from, in place of `commit`. See [What a tree starts from](#what-a-tree-starts-from). A `make` has one of the two; with both or with none it is `order-not-readable`. |
+| `from` | `show` | The id of the `make`, the `keep` or the `join` at whose commit files are read. It comes with `files` and never without. |
+| `files` | `show` | 1 to 32 paths of files, none twice. Each has 1 to 1024 octets and no control character, starts with no `/`, and has no part that is empty, `.`, `..` or `.git`. |
 | `tree` | `keep`, `join` | The id of the tree, which is that of its `make`. |
 | `join` | `land` | The id of the `join`. |
 | `title` | `land` | The first line of the commit's message: 1 to 200 octets, something else than white space among them, no control character and neither U+2028 nor U+2029. |
@@ -164,6 +168,7 @@ one that another order has or that is `null`.
 {"version":2,"service":"worktree","ok":true,"order":"land","id":"change-17-landed","state":"landed","join":"change-17-joined","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"23456789abcdef0123456789abcdef0123456789","branch":"refs/heads/main"}
 {"version":2,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"23456789abcdef0123456789abcdef0123456789","landed":"23456789abcdef0123456789abcdef0123456789"}
 {"version":2,"service":"worktree","ok":false,"order":"land","id":"change-20-landed","refusal":"base-moved"}
+{"version":2,"service":"worktree","ok":true,"order":"show","id":"change-17-read","state":"shown","commit":"cdef0123456789abcdef0123456789abcdef0123","path":"/srv/state/worktree/orders/shown/change-17-read","length":1234,"sha256":"6789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345"}
 {"version":2,"service":"worktree","ok":true,"order":"look","id":"change-19-kept","state":"interrupted","decided":true,"tree":"change-19","base":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
@@ -193,6 +198,8 @@ commit of the `join`. The branch holds a commit when it is there or went on afte
 more, and `look` has no `landed` then. The answer to the `land` itself stays its first one. A change that came to the
 branch in any other commit, for example squashed or rebased, is not seen.
 
+A `show` of files has `commit`, the one that was read, and `path`, `length` and `sha256` as with a `join`.
+
 A `look` at a tree has `landed` too: the same of a `join` of this tree, and of several that landed the one that ended
 last.
 
@@ -202,7 +209,7 @@ last.
 | `kept` | `keep`, `look` | What changed in the tree is the commit `commit`. |
 | `joined` | `join`, `look` | The kept commit and the base are the one commit `commit`. |
 | `conflict` | `join`, `look` | The two change the same place. A `make` with `from` gets a tree that holds the marks. |
-| `shown` | `show` | The file at `path` holds what the join changes. |
+| `shown` | `show` | The file at `path` holds what the join changes, or the files the order names. |
 | `landed` | `land`, `look` | The base branch `branch` holds the change of the `join` with `commit`. Where the order moved it, it moved from `base`, and the files of the primary checkout with it where that has the branch checked out. |
 | `running` | all | An order for this id is being carried out. Look again. |
 | `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. `decided` says from where a `keep`, a `join` or a `land` does. |
@@ -216,13 +223,14 @@ last.
 | `order-unknown` | all | `order` names none of the seven. |
 | `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. `id-not-allowed` stands for `from`, `tree` and `join` too. |
 | `title-not-allowed`, `body-not-allowed` | `land` | The field is not of its form. |
-| `id-has-other-content` | `make`, `keep`, `join`, `land` | The id was used for another order, or for the same one with another purpose, start, tree, `join` or text. |
+| `files-not-allowed` | `show` | The list or a path in it is not of its form. |
+| `id-has-other-content` | `make`, `keep`, `join`, `land`, `show` | The id was used for another order, or for the same one with another purpose, start, tree, `join` or text. For a `show` of files: the id is that of a saved order. |
 | `id-taken` | `make`, `keep`, `join`, `land` | The id belongs to a tree of somebody else, or to an order for another repository. |
-| `start-unknown` | `make` | `from` is the id of no ended `keep` and of no ended `join`. |
-| `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
+| `start-unknown` | `make`, `show` | `from` is the id of no ended `keep` and of no ended `join`, and for `show` of no ended `make` either. |
+| `commit-unknown` | `make`, `show` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
-| `filter-not-allowed` | all but `look` | A content filter is set that `filters` does not list, or not with a command of the form below. |
+| `filter-not-allowed` | all but `look` and a `show` of files | A content filter is set that `filters` does not list, or not with a command of the form below. |
 | `filter-in-tree` | `make`, `finish`, `keep`, `land` | The command of a listed content filter names a path in the tree, for `land` in the primary checkout. |
 | `time-limit` | all | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
 | `tree-not-made` | `make` | Git did not make the tree. The same order tries again. |
@@ -254,7 +262,7 @@ last.
 | `join-not-ready` | `show`, `land` | The `join` has not ended. |
 | `join-in-conflict` | `show`, `land` | The `join` ended in a conflict, which is no candidate. |
 | `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
-| `show-too-large` | `show` | The file is longer than `show_bytes`. |
+| `show-too-large` | `show` | The file is longer than `show_bytes`, or the head of the one with files longer than `files_bytes`. |
 | `join-not-shown` | `show` | The file could not be written, or it would not be the one of the first answer. |
 | `land-not-allowed` | `land` | The settings do not say `land = true`. |
 | `join-unknown` | `land` | No `join` of the id in `join` was saved. |
@@ -319,7 +327,7 @@ the base branch or not:
   first. With `decided` `true` it sends a new id when it wants the tree as it is now. A saved commit that is
   gone from the repository is made again from the files as they are, so `decided` does not promise the older
   files.
-- `show` saves its first answer with the `join` and is no order of its own.
+- `show` saves its first answer with the `join` and is no order of its own. A `show` of files saves nothing.
 - The same `make` gets the first answer again, octet for octet, whatever became of the tree since. It
   gets `running` while the first one is being carried out.
 - The answers `made`, `finished`, `kept`, `joined`, `conflict`, `shown` and `landed` are kept, and no refusal is. After
@@ -495,6 +503,57 @@ diff --git a/src/main.rs b/src/main.rs
 `show_file_bytes` counts one file's part of the patch, `show_bytes` the whole file. Above one of them there is
 no file. The service writes a temporary one beside it first, which goes with the order; one that a kill leaves
 stays in `shown`. The service deletes no shown file either.
+
+### Files of a commit
+
+With `from` and `files` a `show` writes whole files as they are in one commit into one file, and answers with that
+commit. So the order reads any file of the repository the service serves, at the commits its orders left, and not
+only what a `join` changes. Every caller the service accepts can send it.
+
+The commit is the one the order in `from` left: of a `make` the one its tree started at, of a `keep` and a `join`
+the one it made, of a `join` in conflict the one with the marks. The tree does not count: what was changed in it
+since is not read, and it may be finished or gone. The id of a `land`, and an order that has not ended, is
+`start-unknown`.
+
+The file is `worktree/orders/shown/<id>` in the state directory, with mode 600, put in place whole. It is UTF-8:
+
+```text
+worktree-files/1
+files change-17-read
+commit cdef0123456789abcdef0123456789abcdef0123
+count 2
+text 3 src/main.rs
+gone 0 docs/old.md
+
+fn main() {
+    println!("changed");
+}
+```
+
+- The head, up to `count` with the number of paths.
+- One line for each path, in the order of `files`: a word, a number, and the path as the order has it.
+- An empty line, and then the contents of the `text` files in the same order, each with one more line feed at its end.
+  The number is how many lines that takes, which is the line feeds of the content and one. In the example the file
+  ends without a line feed, so it has two of them and three lines.
+
+| Word | Meaning |
+| --- | --- |
+| `text` | The whole content, as Git stores it: no filter runs, and no line end or encoding changes. |
+| `gone` | The commit has no regular file of this name. A link, a directory and a submodule are none. |
+| `not-text` | The content is no UTF-8, or holds a zero octet. |
+| `too-large` | The content is longer than `show_file_bytes`, or it does not fit into `files_bytes` any more. |
+
+- None of the words refuses the order. The number of the last three is 0.
+- `files_bytes` counts the whole file with its head. The paths are looked at in their order: one that does not fit is
+  `too-large`, and the next one is tried. Where not even the head fits, with `too-large` for each file the commit
+  has, the order is `show-too-large`.
+- A path is compared with the names in the commit octet for octet, upper and lower case included. It is no pattern,
+  and no link is followed, neither to a file nor on the way to one. No path of the order reaches Git or the file
+  system.
+- The order is not saved, so `look` does not know it, and its id stays free for another one. The same order reads
+  the same commit again and writes the same octets, as long as the two settings stay what they are. Another list
+  under the same id takes the place of the file.
+- The service deletes no such file.
 
 ## Land
 
@@ -740,6 +799,7 @@ as it was, octet for octet:
 - Its lines and answers have `"version":1`, and a line has at most 4096 octets.
 - A `make` starts from a `keep` or from a `join` in conflict. The id of a `joined` one is `start-unknown`.
 - It has no `land`: that is `order-unknown`, and a line with `join`, `title` or `body` is `order-not-readable`.
+- A `show` is of a `join` alone. A line with `files` is `order-not-readable`.
 - An answer has no `landed`, `join` or `branch`, and no `look` asks Git what has landed. A `look` at the id of a
   `land` is `id-unknown`.
 

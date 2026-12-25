@@ -9,8 +9,9 @@ use super::land::LandPort;
 use super::{Held, OrderDesk, OrderPort, Stop};
 use crate::{Clock, GitPort, RegistryPort, TreeBounds};
 use b10x_worktree_domain::{
-    CommitId, Lifecycle, OrderAnswer, OrderKind, OrderName, OrderRecord, OrderRefusal, OrderStart,
-    OrderState, Refusal, ShownFile, StepKind, StepOrder, StepRecord, StepResult, WorktreeRecord,
+    CommitId, FilePath, FilesOrder, Lifecycle, OrderAnswer, OrderKind, OrderName, OrderRecord,
+    OrderRefusal, OrderStart, OrderState, Refusal, ShownFile, StepKind, StepOrder, StepRecord,
+    StepResult, WorktreeRecord,
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -90,8 +91,11 @@ pub struct WorkSettings {
     pub commits: NonZeroUsize,
     /// The most bytes a shown join may have for one file.
     pub show_file_bytes: NonZeroU64,
-    /// The most bytes a shown join may have.
+    /// The most bytes a shown join may have. One file that is shown whole has no more than
+    /// `show_file_bytes` either.
     pub show_bytes: NonZeroU64,
+    /// The most bytes the file may have that shows files whole.
+    pub files_bytes: NonZeroU64,
 }
 
 /// A commit to be made. The same one gets the same id at any time.
@@ -147,6 +151,23 @@ pub struct ShowRequest<'a> {
     pub bytes: u64,
 }
 
+/// Files of a commit to be written into one.
+#[derive(Debug)]
+pub struct FilesRequest<'a> {
+    /// The primary checkout of the repository.
+    pub repository: &'a Path,
+    /// The id of the order, which names the file.
+    pub id: &'a OrderName,
+    /// The commit.
+    pub commit: &'a CommitId,
+    /// The files, in the order the file has them.
+    pub files: &'a [FilePath],
+    /// The most bytes one of them may have.
+    pub file_bytes: u64,
+    /// The most bytes of the whole.
+    pub bytes: u64,
+}
+
 /// The Git calls for the changes of a tree. No call writes in a tree, in its index or in a ref
 /// that is not the service's own.
 pub trait WorkPort: Send + Sync {
@@ -179,6 +200,10 @@ pub trait WorkPort: Send + Sync {
     fn held_commits(&self, repository: &Path) -> Result<BTreeSet<String>, Refusal>;
     /// Write what a join changes into its file. The same join gives the same file.
     fn write_show(&self, request: &ShowRequest<'_>) -> Result<ShownFile, Refusal>;
+    /// Write files as Git stores them into one. No link is followed, no filter runs, and a file that
+    /// is not there, is no text or is too large is named without its content. The same request gives
+    /// the same file.
+    fn write_files(&self, request: &FilesRequest<'_>) -> Result<ShownFile, Refusal>;
 }
 
 pub(super) fn used_otherwise() -> Stop {
@@ -606,6 +631,59 @@ where
                 .map_err(Stop::failed)?;
         }
         Ok(OrderAnswer::of_shown(&step, &shown))
+    }
+
+    /// The commit the ended `make`, `keep` or `join` of `id` left. That of a conflict has the marks.
+    fn left(&self, id: &OrderName) -> Result<CommitId, Stop> {
+        let registry = &self.manager.registry;
+        let made = registry
+            .find_order(id)
+            .map_err(Stop::failed)?
+            .filter(|made| made.repository_root == self.repository && made.path.is_some());
+        let left = match made {
+            Some(made) => Some(made.commit),
+            None => self
+                .saved_step(id)?
+                .filter(|step| step.ended)
+                .and_then(|step| step.result)
+                .map(|result| result.commit),
+        };
+        left.ok_or_else(|| {
+            Stop::because(
+                OrderRefusal::StartUnknown,
+                "start-left-no-commit",
+                "no `make`, `keep` or `join` of the id in `from` has ended",
+            )
+        })
+    }
+
+    /// Write files at the commit an order left. Nothing is saved: the commit stays what it is, so the
+    /// same order writes the same file at any time.
+    pub(super) fn show_files(&self, order: &FilesOrder) -> Result<OrderAnswer, Stop> {
+        let registry = &self.manager.registry;
+        let (tree, step, landing) = (
+            registry.find_order(&order.id).map_err(Stop::failed)?,
+            registry.find_step(&order.id).map_err(Stop::failed)?,
+            registry.find_landing(&order.id).map_err(Stop::failed)?,
+        );
+        if tree.is_some() || step.is_some() || landing.is_some() {
+            return Err(used_otherwise());
+        }
+        let commit = self.left(&order.from)?;
+        self.require_commit(commit.as_str())?;
+        let shown = self
+            .manager
+            .git
+            .write_files(&FilesRequest {
+                repository: &self.repository,
+                id: &order.id,
+                commit: &commit,
+                files: &order.files,
+                file_bytes: self.work.show_file_bytes.get(),
+                bytes: self.work.files_bytes.get(),
+            })
+            .map_err(|reason| Stop::named(reason, OrderRefusal::JoinNotShown))?;
+        Ok(OrderAnswer::of_files(&order.id, &commit, &shown))
     }
 }
 

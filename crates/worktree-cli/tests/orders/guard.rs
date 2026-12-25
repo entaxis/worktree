@@ -124,6 +124,7 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
             commits: many,
             show_file_bytes: whole(10_000),
             show_bytes: whole(100_000),
+            files_bytes: whole(100_000),
         },
     };
     let desk = OrderDesk::new(manager, policy, repository, settings, |id, name, reason| {

@@ -501,15 +501,14 @@ involved. Configuration and workspace-policy schemas also remain on version 1.
 
 `worktree serve --settings <file>` lets a program without a shell and without Git make a tree at a commit,
 look what became of it, and finish it. The program can have what changed in a tree kept as one commit, have
-that commit joined with the base branch, and have the join shown as one file. No branch moves, unless the
-settings allow the order `land`: it brings the change of a join to the base branch, from the commit the join was
-built on alone, and the files of the primary checkout with it. The service
+that commit joined with the base branch, and have the join, or whole files of a commit, shown as one file. No
+branch moves, unless the settings allow the order `land`: it brings the change of a join to the base branch,
+from the commit the join was built on alone, and the files of the primary checkout with it. The service
 listens on a loopback address alone, over TLS 1.3, and accepts only a client with the certificate made for
 this right. An order is one JSON object on one line, and its id is its key: the same order gets its first
-answer again, also after a kill of either side. The service is off until somebody starts it. It starts no
-hook and no content filter or merge driver that its settings do not list, asks no remote, and gives each Git
-call a time limit. Its settings bound the trees, the commits and the size of each. It runs on Linux from
-version 5.3.
+answer again, also after a kill of either side. The service is off until somebody starts it. It starts no hook
+and no content filter or merge driver that its settings do not list, asks no remote, and gives each Git call a
+time limit. Its settings bound the trees, the commits and the size of each. It runs on Linux from version 5.3.
 [Typed orders](docs/orders.md) is the whole protocol (`orders/2`; `orders/1` stays served).
 
 ## Embed

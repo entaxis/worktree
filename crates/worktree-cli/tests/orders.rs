@@ -8,6 +8,8 @@
 
 #[path = "orders/bound.rs"]
 mod bound;
+#[path = "orders/files.rs"]
+mod files;
 #[path = "orders/guard.rs"]
 mod guard;
 #[path = "orders/land.rs"]
@@ -194,6 +196,11 @@ const CASES: &[(&str, fn())] = &[
         "git_that_still_writes_a_landing_is_not_doubled",
         land::still_writing,
     ),
+    ("a_program_reads_files_of_a_commit", files::whole_way),
+    ("files_are_read_where_an_order_left_them", files::starts),
+    ("a_list_of_files_is_held_to_its_form", files::forms),
+    ("files_that_do_not_fit_are_left_out", files::bounds),
+    ("files_are_read_again_after_a_kill", files::kills),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
     ("paths_that_come_later_have_the_same_bound", later_paths),

@@ -24,6 +24,7 @@ mod beneath;
 mod cache;
 mod creation;
 mod digest;
+mod files;
 mod hidden;
 mod inspection;
 mod landing;

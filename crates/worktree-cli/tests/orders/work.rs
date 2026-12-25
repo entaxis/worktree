@@ -24,7 +24,7 @@ pub(crate) fn show(id: &str) -> String {
     format!(r#"{{"version":1,"order":"show","id":"{id}"}}"#)
 }
 
-fn make_from(id: &str, from: &str) -> String {
+pub(crate) fn make_from(id: &str, from: &str) -> String {
     format!(r#"{{"version":1,"order":"make","id":"{id}","purpose":"refresh","from":"{from}"}}"#)
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn content(world: &World, commit: &str, path: &str) -> String {
     git(&world.repository, &["show", &format!("{commit}:{path}")])
 }
 
-fn sha256(path: &Path) -> String {
+pub(crate) fn sha256(path: &Path) -> String {
     let output = Command::new("sha256sum").arg(path).output().unwrap();
     let line = String::from_utf8(output.stdout).unwrap();
     line.split(' ').next().unwrap().to_owned()
@@ -94,7 +94,12 @@ fn changed_tree(
 }
 
 /// Make a tree, change it, keep it and join it. All of it is named after `id`.
-fn joined(world: &World, caller: &mut Caller, id: &str, files: &[(&str, &str)]) -> String {
+pub(crate) fn joined(
+    world: &World,
+    caller: &mut Caller,
+    id: &str,
+    files: &[(&str, &str)],
+) -> String {
     changed_tree(world, caller, id, &world.commit, files);
     let kept = caller.answer(&keep(&format!("{id}-keep"), id));
     assert_eq!(field(&kept, "state"), "kept", "{kept}");

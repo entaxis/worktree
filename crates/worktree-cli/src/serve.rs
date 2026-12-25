@@ -103,12 +103,19 @@ struct Settings {
     commits: NonZeroUsize,
     show_file_bytes: NonZeroU64,
     show_bytes: NonZeroU64,
+    #[serde(default = "files_bytes")]
+    files_bytes: NonZeroU64,
     #[serde(default)]
     land: bool,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
     client_name: String,
+}
+
+/// What `files_bytes` is in a settings file without it.
+fn files_bytes() -> NonZeroU64 {
+    const { NonZeroU64::new(400_000).unwrap() }
 }
 
 #[derive(Serialize)]
@@ -169,6 +176,7 @@ impl Settings {
                 commits: self.commits,
                 show_file_bytes: self.show_file_bytes,
                 show_bytes: self.show_bytes,
+                files_bytes: self.files_bytes,
             },
             land: self.land,
         })

@@ -374,6 +374,9 @@ what the first try wrote, by content, before it looks again. Git's `read-tree -m
 beside that of the checkout; what it would write over without a word, a file Git ignores, is looked for before.
 `Orders::lock` tells a Git that outlived the service, as for a creation.
 
+A `show` of files has no row: the commit its `from` left stays what it is. The adapter reads the trees of that commit
+by their ids and looks for each name in them itself (`files.rs`), so no path of a caller becomes an argument of Git.
+
 `OrderVersion` is the version a line names. Both versions work on the same orders: `OrderMessage::check` reads a line
 by its version and `OrderAnswer::in_version` writes the answer in it, so the desk knows of none.
 
