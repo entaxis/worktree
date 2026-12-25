@@ -542,7 +542,7 @@ pub enum OrderRefusal {
     CommitUnknown,
     /// The commit is not on the base branch.
     CommitNotOnBase,
-    /// As many trees stand as the settings allow.
+    /// As many trees are not finished as the settings allow.
     TooManyTrees,
     /// A filter of the repository would run a file of the tree.
     FilterInTree,

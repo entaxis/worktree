@@ -508,7 +508,8 @@ listens on a loopback address alone, over TLS 1.3, and accepts only a client wit
 this right. An order is one JSON object on one line, and its id is its key: the same order gets its first
 answer again, also after a kill of either side. The service is off until somebody starts it. It starts no hook
 and no content filter or merge driver that its settings do not list, asks no remote, and gives each Git call a
-time limit. Its settings bound the trees, the commits and the size of each. It runs on Linux from version 5.3.
+time limit. Its settings bound the unfinished trees, the commits and the size of each. It runs on Linux from
+version 5.3.
 [Typed orders](docs/orders.md) is the whole protocol (`orders/2`; `orders/1` stays served).
 
 ## Embed

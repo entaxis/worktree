@@ -46,7 +46,7 @@ client_name = "checkouts.example.internal"
 | `listen` | A loopback address and a port; `0` takes a free one. Any other address is refused at the start as `listen-address-not-loopback`. |
 | `repository` | The primary checkout the trees belong to. An activated profile has to contain it. |
 | `base` | The branch an ordered commit has to be on: the commit is its tip or an ancestor of it. |
-| `trees` | How many trees of orders may stand at once, 1 or more. A finished tree stands until it is removed. |
+| `trees` | How many trees of orders may be unfinished at once, 1 or more. A finished tree does not count, and it stays on the disk until `worktree gc` removes it. See [Finish](#finish). |
 | `filters` | The names of the content filters that may be set for the repository, `[]` for none. See [What runs on the machine](#what-runs-on-the-machine). |
 | `merge_drivers` | The names of the merge drivers that may be set for the repository, `[]` for none. See [Join](#join). |
 | `git_seconds` | The longest one Git call of the service may take, in seconds, 1 or more. |
@@ -229,7 +229,7 @@ last.
 | `start-unknown` | `make`, `show` | `from` is the id of no ended `keep` and of no ended `join`, and for `show` of no ended `make` either. |
 | `commit-unknown` | `make`, `show` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
-| `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
+| `too-many-trees` | `make` | As many trees are not finished as `trees` allows. The same order tries again. |
 | `filter-not-allowed` | all but `look` and a `show` of files | A content filter is set that `filters` does not list, or not with a command of the form below. |
 | `filter-in-tree` | `make`, `finish`, `keep`, `land` | The command of a listed content filter names a path in the tree, for `land` in the primary checkout. |
 | `time-limit` | all | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
@@ -346,7 +346,9 @@ the base branch or not:
 
 `finish` refuses a live lease and a Git lock, writes an archive of whatever only the tree holds, changes
 and ignored files included, and marks the tree finished. It deletes nothing. The tree is removed by
-`worktree gc`, which an operator applies.
+`worktree gc`, which an operator applies. A finished tree does not count among the `trees`, so nothing in the
+service bounds how many finished trees stand and how much of the disk they take: an operator runs `worktree gc` from
+time to time.
 
 It is `worktree finish --archive` with two differences:
 
@@ -406,7 +408,7 @@ end. One look at the tree reads files with at most `tree_bytes` together; each c
 by meanwhile too. Above either the order is refused as `tree-too-large`.
 
 Whoever writes in a tree can make its `finish` refuse for good, for example with a named pipe or with
-more than `tree_bytes`. Such a tree keeps its place among the `trees` until a person clears it.
+more than `tree_bytes`. Such a tree is not finished and keeps its place among the `trees` until a person clears it.
 
 ## Keep
 
@@ -803,5 +805,6 @@ as it was, octet for octet:
 - An answer has no `landed`, `join` or `branch`, and no `look` asks Git what has landed. A `look` at the id of a
   `land` is `id-unknown`.
 
-Everything else on this page holds for both, and both work on the same orders: a tree made in one version is finished
-in the other. An id that a `land` has is `id-has-other-content` for an order of the first version too.
+Everything else on this page holds for both, what counts among the `trees` included, and both work on the same
+orders: a tree made in one version is finished in the other. An id that a `land` has is `id-has-other-content` for
+an order of the first version too.

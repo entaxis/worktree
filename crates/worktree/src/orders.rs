@@ -82,7 +82,7 @@ const SET_ASIDE_LIMIT: usize = 3;
 pub struct DeskSettings {
     /// The branch the trees start from and a `join` is built on.
     pub base: GitRevision,
-    /// The most trees that stand at once.
+    /// The most trees that are not finished at once.
     pub trees: NonZeroUsize,
     /// How large a tree may be that is finished or kept.
     pub tree: TreeBounds,
@@ -309,7 +309,7 @@ where
             .filter(|record| {
                 record.owner == ORDER_OWNER
                     && record.repository_root == self.repository
-                    && record.lifecycle != Lifecycle::Removed
+                    && !matches!(record.lifecycle, Lifecycle::Finished | Lifecycle::Removed)
             })
             .map(|record| record.id.to_string())
             .collect();
@@ -318,7 +318,7 @@ where
             return Err(Stop::because(
                 OrderRefusal::TooManyTrees,
                 "order-trees-at-limit",
-                "as many trees of orders stand as the settings allow",
+                "as many trees of orders are not finished as the settings allow",
             ));
         }
         placed.insert(id.clone());

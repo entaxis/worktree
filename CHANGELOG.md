@@ -17,6 +17,8 @@
 - `show` of `worktree serve` has a second form: with `from` and `files` it writes up to 32 whole files into one, as
   they are at the commit a `make`, a `keep` or a `join` left. It follows no link, runs no filter and saves nothing.
   The new setting `files_bytes` bounds that file, 400000 where it is left out.
+- A finished tree no longer counts against the setting `trees` of `worktree serve`. It stays on the disk until
+  `worktree gc` removes it, and the service bounds neither the number nor the size of finished trees.
 - The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, shows files
   of a commit, says `landed` in a `look` at a tree and at a `join`, and takes longer lines. `orders/1` stays as it
   was, and both are served. The registry gets the table `typed_landings_1` at the next start of the service; its

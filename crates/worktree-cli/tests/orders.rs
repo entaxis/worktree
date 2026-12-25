@@ -117,10 +117,7 @@ const CASES: &[(&str, fn())] = &[
         "a_filter_the_machine_sets_has_to_be_listed",
         machine_filters,
     ),
-    (
-        "a_finished_or_interrupted_tree_keeps_its_place",
-        kept_places,
-    ),
+    ("an_unfinished_tree_keeps_its_place", kept_places),
     ("the_settings_are_checked_at_the_start", settings),
     ("a_program_keeps_and_joins_a_change", work::whole_way),
     (
@@ -2950,7 +2947,7 @@ fn machine_filters() {
     world.assert_one_tree("a", &made);
 }
 
-/// A tree keeps its place among the `trees` until it is removed, and one that is being made or whose
+/// A tree has its place among the `trees` until it is finished, and one that is being made or whose
 /// creation was interrupted has one.
 fn kept_places() {
     let world = World::new();
@@ -2965,11 +2962,16 @@ fn kept_places() {
     world.has_no_record("c");
     assert_eq!(caller.answer(&world.make("a")), made);
     assert_eq!(caller.state(&finish("a")), "finished");
-    assert_eq!(caller.answer(&world.make("c")), refused, "it still stands");
-    let repository = world.repository.to_str().unwrap();
-    world.ok(&["gc", "--repo", repository, "--apply", "--id", "a"]);
     let made = caller.answer(&world.make("c"));
     world.assert_one_tree("c", &made);
+    // The finished one stands on, and gives its place once.
+    assert!(world.tree("a").join("source").exists());
+    assert_eq!(caller.state(&look("a")), "finished");
+    assert_eq!(caller.state(&world.make("d")), "too-many-trees");
+    let repository = world.repository.to_str().unwrap();
+    world.ok(&["gc", "--repo", repository, "--apply", "--id", "a"]);
+    assert!(!world.tree("a").exists());
+    assert_eq!(caller.state(&world.make("d")), "too-many-trees");
     drop(caller);
     drop(service);
 
