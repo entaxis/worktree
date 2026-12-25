@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 mod inspection;
 mod orders;
 pub use inspection::InspectionPort;
-pub use orders::{DeskSettings, OrderDesk, OrderPort, work};
+pub use orders::{DeskSettings, OrderDesk, OrderPort, land, work};
 
 /// Refusal code of a creation a Git process of an earlier call still carries out.
 pub const CREATION_RUNNING: &str = "creation-running";

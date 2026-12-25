@@ -116,6 +116,7 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
         base: GitRevision::new("refs/remotes/origin/main").unwrap(),
         trees: many,
         tree,
+        land: false,
         work: WorkSettings {
             author,
             keep_files: whole(1000),
@@ -139,7 +140,7 @@ pub(crate) fn embedder(repository: &Path) -> ExitCode {
             continue;
         }
         let order: OrderMessage = serde_json::from_str(&line).unwrap();
-        let answer = desk.answer(order.check().unwrap());
+        let answer = desk.answer(order.check().1.unwrap());
         println!("{}", serde_json::to_string(&answer).unwrap());
     }
     ExitCode::SUCCESS

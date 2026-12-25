@@ -8,8 +8,8 @@ use anyhow::Result;
 use b10x_worktree::work::{Author, WorkSettings};
 use b10x_worktree::{DeskSettings, OrderDesk, SystemClock, TreeBounds, WorktreeManager};
 use b10x_worktree_domain::{
-    CLI_PROTOCOL_VERSION, GitRevision, ORDER_LINE_LIMIT, ORDER_PROTOCOL_VERSION, OrderAnswer,
-    OrderMessage, OrderMessageVersion, OrderName, OrderRefusal, Refusal,
+    CLI_PROTOCOL_VERSION, GitRevision, OrderAnswer, OrderMessage, OrderName, OrderRefusal,
+    OrderVersion, Refusal,
 };
 use b10x_worktree_git::{OrderPrograms, ProcessGit, guard};
 use b10x_worktree_state::{
@@ -103,6 +103,8 @@ struct Settings {
     commits: NonZeroUsize,
     show_file_bytes: NonZeroU64,
     show_bytes: NonZeroU64,
+    #[serde(default)]
+    land: bool,
     certificate: PathBuf,
     key: PathBuf,
     client_ca: PathBuf,
@@ -168,6 +170,7 @@ impl Settings {
                 show_file_bytes: self.show_file_bytes,
                 show_bytes: self.show_bytes,
             },
+            land: self.land,
         })
     }
 
@@ -609,7 +612,10 @@ fn converse(
         stream.sock.until = Instant::now() + SILENCE_LIMIT;
         let (answer, last) = match next_line(&mut stream, &mut received)? {
             Line::Whole(line) => (answer(&line, desk), false),
-            Line::TooLong => (not_readable(), true),
+            Line::TooLong => {
+                let version = OrderVersion::of_line(&received);
+                (not_readable().in_version(version), true)
+            }
             Line::End => return Ok(()),
         };
         stream.sock.until = Instant::now() + SILENCE_LIMIT;
@@ -636,15 +642,16 @@ enum Line {
 
 fn next_line(stream: &mut impl Read, received: &mut Vec<u8>) -> std::io::Result<Line> {
     loop {
+        let limit = OrderVersion::of_line(received).line_limit();
         if let Some(end) = received.iter().position(|octet| *octet == b'\n') {
-            if end >= ORDER_LINE_LIMIT {
+            if end >= limit {
                 return Ok(Line::TooLong);
             }
             let mut line: Vec<u8> = received.drain(..=end).collect();
             line.pop();
             return Ok(Line::Whole(line));
         }
-        if received.len() >= ORDER_LINE_LIMIT {
+        if received.len() >= limit {
             return Ok(Line::TooLong);
         }
         let mut octets = [0; 1024];
@@ -663,18 +670,13 @@ fn not_readable() -> OrderAnswer {
 }
 
 fn answer(line: &[u8], desk: &Desk) -> OrderAnswer {
-    match serde_json::from_slice::<OrderMessage>(line) {
-        Ok(message) => message
-            .check()
-            .map_or_else(|refused| *refused, |order| desk.answer(order)),
-        // A line of another version may hold fields this one does not know.
-        Err(_) => match serde_json::from_slice::<OrderMessageVersion>(line) {
-            Ok(other) if other.version != ORDER_PROTOCOL_VERSION => {
-                OrderAnswer::refused(None, None, OrderRefusal::VersionNotSupported)
-            }
-            _ => not_readable(),
-        },
-    }
+    let (version, order) = match serde_json::from_slice::<OrderMessage>(line) {
+        Ok(message) => message.check(),
+        Err(_) => OrderMessage::unreadable(serde_json::from_slice(line).ok()),
+    };
+    order
+        .map_or_else(|refused| *refused, |order| desk.answer(order))
+        .in_version(version)
 }
 
 #[cfg(test)]
@@ -701,10 +703,18 @@ mod tests {
     #[test]
     fn a_line_ends_with_a_line_feed_and_an_unfinished_one_is_no_order() {
         assert_eq!(lines(b"one\n\ntwo\nthr"), ["one", "", "two"]);
-        let longest = "x".repeat(ORDER_LINE_LIMIT - 1);
+        let longest = "x".repeat(OrderVersion::One.line_limit() - 1);
         assert_eq!(lines(format!("{longest}\n").as_bytes()), [longest.as_str()]);
         assert_eq!(lines(format!("{longest}x\n").as_bytes()), ["too long"]);
         assert_eq!(lines("y".repeat(9000).as_bytes()), ["too long"]);
+        let start = r#"{"version":2,"#;
+        let longest = "x".repeat(OrderVersion::Two.line_limit() - 1 - start.len());
+        let two = format!("{start}{longest}");
+        assert_eq!(lines(format!("{two}\n").as_bytes()), [two.as_str()]);
+        assert_eq!(lines(format!("{two}x\n").as_bytes()), ["too long"]);
+        // Each line has the length of its own version.
+        let mixed = format!("{two}\n{}\n", &two[1..]);
+        assert_eq!(lines(mixed.as_bytes()), [two.as_str(), "too long"]);
     }
 
     /// Each conversation here holds its place until the test lets it end.

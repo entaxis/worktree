@@ -26,6 +26,7 @@ mod creation;
 mod digest;
 mod hidden;
 mod inspection;
+mod landing;
 mod process;
 #[cfg(unix)]
 mod seed;
@@ -1168,9 +1169,9 @@ impl ProcessGit {
         Ok(false)
     }
 
-    fn has_operational_lock(tree: &ManagedTree) -> Result<bool, Refusal> {
-        let (git_dir, common_dir) = (tree.git_dir(), tree.common_dir());
-
+    /// Whether an operation of Git that takes several steps is under way in the checkout whose own
+    /// Git directory is `git_dir`.
+    fn operation_in_progress(git_dir: &Path) -> Result<bool, Refusal> {
         // Git can report a perfectly clean index while a sequencer operation is paused. These
         // per-worktree markers are therefore as removal-blocking as an actual lock file: deleting
         // the linked tree would also delete the only state needed to continue or abort it.
@@ -1196,7 +1197,14 @@ impl ProcessGit {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
 
+    fn has_operational_lock(tree: &ManagedTree) -> Result<bool, Refusal> {
+        let (git_dir, common_dir) = (tree.git_dir(), tree.common_dir());
+        if Self::operation_in_progress(git_dir)? {
+            return Ok(true);
+        }
         for relative in [
             "index.lock",
             "HEAD.lock",

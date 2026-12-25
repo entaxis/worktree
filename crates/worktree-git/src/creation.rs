@@ -41,8 +41,9 @@ pub(crate) struct Orders {
     pub(crate) programs: OrderPrograms,
 }
 
-/// The lock of one tree's creation, held while the value or a Git process that got it lives.
-struct CreationLock {
+/// The lock of one tree's creation or of one order's move of the base branch, held while the value or
+/// a Git process that got it lives.
+pub(crate) struct CreationLock {
     file: File,
     path: PathBuf,
 }
@@ -68,7 +69,7 @@ impl CreationLock {
     }
 
     /// Run `command` to its end. It holds the lock as its standard input.
-    fn run(&self, command: &mut Command) -> Result<(), Refusal> {
+    pub(crate) fn run(&self, command: &mut Command) -> Result<(), Refusal> {
         let held = self
             .file
             .try_clone()
@@ -79,8 +80,8 @@ impl CreationLock {
             .map(|_| ())
     }
 
-    /// Remove the lock file of a tree that is made. A file that stays is only a file.
-    fn retire(self) {
+    /// Remove the lock file of what is done. A file that stays is only a file.
+    pub(crate) fn retire(self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -340,11 +341,11 @@ impl ProcessGit {
 }
 
 impl Orders {
-    fn lock(&self, id: &WorktreeId) -> Result<CreationLock, Refusal> {
+    pub(crate) fn lock(&self, id: &WorktreeId) -> Result<CreationLock, Refusal> {
         CreationLock::try_take(&self.locks, id)?.ok_or_else(|| {
             Refusal::new(
                 CREATION_RUNNING,
-                format!("a Git process of an earlier call still creates {id}"),
+                format!("a Git process of an earlier call still works on {id}"),
             )
         })
     }
@@ -383,9 +384,9 @@ impl Orders {
     }
 
     fn only_filters(&self, repository: &Path, tree: Option<&Path>) -> Result<(), Refusal> {
-        // A tree that stands can have settings of its own.
+        // A linked tree that stands can have settings of its own.
         let standing = match tree {
-            Some(path) if ProcessGit::path_exists(path)? => {
+            Some(path) if path != repository && ProcessGit::path_exists(path)? => {
                 Some(ManagedTree::prove(repository, path)?)
             }
             _ => None,

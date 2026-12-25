@@ -2,12 +2,14 @@
 
 `worktree serve` lets a program that has neither a shell nor Git ask for a managed tree, ask what
 became of it, and finish it. The program can also have what changed in a tree kept as a commit, have that
-commit joined with the base branch, and have the join shown as a file. The service is off by default:
+commit joined with the base branch, and have the join shown as a file. Where the settings allow it, the
+program can have the base branch moved to the change of a join. The service is off by default:
 nothing starts it but the command itself, and it needs a settings file. It runs on Linux from version 5.3
 and refuses to start anywhere else, as `system-not-supported`. It looks at the version the system names and
 at nothing else: a late one that lacks what the service needs ends the start as `git-without-answer`. This
-page is the whole protocol, `orders/1`, as this service speaks it: another service can have other orders in
-the same frame, and an answer names its service.
+page is the whole protocol, `orders/2`, as this service speaks it: another service can have other orders in
+the same frame, and an answer names its service. The service also speaks `orders/1`, and [The first
+version](#the-first-version) says what differs there.
 
 ## Settings
 
@@ -31,6 +33,7 @@ keep_bytes = 20000000
 commits = 500
 show_file_bytes = 200000
 show_bytes = 1000000
+land = false
 certificate = "/run/worktree/server.pem"
 key = "/run/worktree/server.key"
 client_ca = "/run/worktree/client-ca.pem"
@@ -54,11 +57,12 @@ client_name = "checkouts.example.internal"
 | `commits` | The most commits of `keep` and `join` the service holds, 1 or more. See [Kept commits](#kept-commits). |
 | `show_file_bytes` | The most bytes `show` writes for one file, 1 or more. |
 | `show_bytes` | The most bytes of the whole file `show` writes, 1 or more. |
+| `land` | Whether `land` may move the base branch. It may be left out, which is `false`. With `true` `base` has to be the full name of a branch of the repository, such as `refs/heads/main`; any other is refused at the start as `land-base-not-a-branch`. See [Land](#land). |
 | `certificate`, `key` | The service's own certificate chain and its key, PEM. |
 | `client_ca` | The certificates that sign the certificate of this right, PEM. |
 | `client_name` | The DNS name the client's certificate has to carry, letter for letter; upper and lower case are the same. |
 
-Every setting is required and an unknown one is refused. Once it listens, the service prints the
+Every setting but `land` is required and an unknown one is refused. Once it listens, the service prints the
 address, as one line or with `--json` as one JSON object. Its standard error names, for the operator,
 the reason behind each refusal, with the names of files as they are, line feeds and control octets
 included. No order and no connection waits until somebody reads that: 256 lines wait to be written, one more
@@ -112,8 +116,9 @@ authority signs stay apart.
 
 ## Frame
 
-One order is one JSON object on one line that ends with a line feed (`0x0A`), at most 4096 octets with
-it, in UTF-8. One answer is one such line. Answers come in the order of the orders of a connection; the
+One order is one JSON object on one line that ends with a line feed (`0x0A`), in UTF-8. A line that starts
+with exactly the 13 octets `{"version":2,` has at most 65536 octets with its line feed, any other at most
+4096. One answer is one such line. Answers come in the order of the orders of a connection; the
 service reads the next order when it has answered the one before. A longer line is answered with
 `order-not-readable` and ends the connection; a caller that goes on sending may meet the end first. An
 unfinished last line is no order.
@@ -121,24 +126,28 @@ unfinished last line is no order.
 ### Orders
 
 ```json
-{"version":1,"order":"make","id":"change-17","purpose":"dependency-refresh","commit":"0123456789abcdef0123456789abcdef01234567"}
-{"version":1,"order":"look","id":"change-17"}
-{"version":1,"order":"finish","id":"change-17"}
-{"version":1,"order":"keep","id":"change-17-kept","tree":"change-17"}
-{"version":1,"order":"join","id":"change-17-joined","tree":"change-17"}
-{"version":1,"order":"show","id":"change-17-joined"}
-{"version":1,"order":"make","id":"change-18","purpose":"dependency-refresh","from":"change-17-kept"}
+{"version":2,"order":"make","id":"change-17","purpose":"dependency-refresh","commit":"0123456789abcdef0123456789abcdef01234567"}
+{"version":2,"order":"look","id":"change-17"}
+{"version":2,"order":"finish","id":"change-17"}
+{"version":2,"order":"keep","id":"change-17-kept","tree":"change-17"}
+{"version":2,"order":"join","id":"change-17-joined","tree":"change-17"}
+{"version":2,"order":"show","id":"change-17-joined"}
+{"version":2,"order":"make","id":"change-18","purpose":"dependency-refresh","from":"change-17-kept"}
+{"version":2,"order":"land","id":"change-17-landed","join":"change-17-joined","title":"Refresh the dependencies","body":"Read by two reviewers.\nChecks: run 4711."}
 ```
 
 | Field | In | Form |
 | --- | --- | --- |
-| `version` | all | The number `1`. |
-| `order` | all | `make`, `look`, `finish`, `keep`, `join` or `show`. |
-| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep` or a `join`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. |
+| `version` | all | The number `2`. |
+| `order` | all | `make`, `look`, `finish`, `keep`, `join`, `show` or `land`. |
+| `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep`, a `join` or a `land`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. |
 | `purpose` | `make` | The same form as `id`. |
 | `commit` | `make` | The commit of the base branch the tree starts at, by its full id: 40 or 64 of `0`-`9` and `a`-`f`. |
 | `from` | `make` | The id of the `keep` or of the `join` in conflict the tree starts from, in place of `commit`. A `make` has one of the two; with both or with none it is `order-not-readable`. |
 | `tree` | `keep`, `join` | The id of the tree, which is that of its `make`. |
+| `join` | `land` | The id of the `join`. |
+| `title` | `land` | The first line of the commit's message: 1 to 200 octets, something else than white space among them, no control character and neither U+2028 nor U+2029. |
+| `body` | `land` | What the message says below the title: 1 to 8192 octets, no control character but the line feed. It may be left out. |
 
 The fields may come in any order. A missing, unknown or repeated field is `order-not-readable`, and so is
 one that another order has or that is `null`.
@@ -146,32 +155,42 @@ one that another order has or that is `null`.
 ### Answers
 
 ```json
-{"version":1,"service":"worktree","ok":true,"order":"make","id":"change-17","state":"made","commit":"0123456789abcdef0123456789abcdef01234567","path":"/srv/trees/example/change-17"}
-{"version":1,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"0123456789abcdef0123456789abcdef01234567","head":"89abcdef0123456789abcdef0123456789abcdef","path":"/srv/trees/example/change-17"}
-{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-18","state":"interrupted","commit":"0123456789abcdef0123456789abcdef01234567"}
-{"version":1,"service":"worktree","ok":false,"order":"make","id":"change-17","refusal":"id-has-other-content"}
-{"version":1,"service":"worktree","ok":true,"order":"keep","id":"change-17-kept","state":"kept","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"456789abcdef0123456789abcdef0123456789ab","ignored":2}
-{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"0123456789abcdef0123456789abcdef01234567"}
-{"version":1,"service":"worktree","ok":true,"order":"look","id":"change-19-kept","state":"interrupted","decided":true,"tree":"change-19","base":"0123456789abcdef0123456789abcdef01234567"}
+{"version":2,"service":"worktree","ok":true,"order":"make","id":"change-17","state":"made","commit":"0123456789abcdef0123456789abcdef01234567","path":"/srv/trees/example/change-17"}
+{"version":2,"service":"worktree","ok":true,"order":"finish","id":"change-17","state":"finished","commit":"0123456789abcdef0123456789abcdef01234567","head":"89abcdef0123456789abcdef0123456789abcdef","path":"/srv/trees/example/change-17"}
+{"version":2,"service":"worktree","ok":true,"order":"look","id":"change-18","state":"interrupted","commit":"0123456789abcdef0123456789abcdef01234567"}
+{"version":2,"service":"worktree","ok":false,"order":"make","id":"change-17","refusal":"id-has-other-content"}
+{"version":2,"service":"worktree","ok":true,"order":"keep","id":"change-17-kept","state":"kept","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"456789abcdef0123456789abcdef0123456789ab","ignored":2}
+{"version":2,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"0123456789abcdef0123456789abcdef01234567"}
+{"version":2,"service":"worktree","ok":true,"order":"land","id":"change-17-landed","state":"landed","join":"change-17-joined","tree":"change-17","base":"0123456789abcdef0123456789abcdef01234567","commit":"23456789abcdef0123456789abcdef0123456789","branch":"refs/heads/main"}
+{"version":2,"service":"worktree","ok":true,"order":"look","id":"change-17-joined","state":"joined","tree":"change-17","kept":"456789abcdef0123456789abcdef0123456789ab","base":"0123456789abcdef0123456789abcdef01234567","commit":"cdef0123456789abcdef0123456789abcdef0123","tip":"23456789abcdef0123456789abcdef0123456789","landed":"23456789abcdef0123456789abcdef0123456789"}
+{"version":2,"service":"worktree","ok":false,"order":"land","id":"change-20-landed","refusal":"base-moved"}
+{"version":2,"service":"worktree","ok":true,"order":"look","id":"change-19-kept","state":"interrupted","decided":true,"tree":"change-19","base":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
 The fields come in this order and without spaces: `version`, `service`, `ok`, `order`, `id`, and then with
-`ok` true `state`, `decided`, `tree`, `kept`, `base`, `commit`, `tip`, `ignored`, `head`, `path`, `length` and
-`sha256`, as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
+`ok` true `state`, `decided`, `join`, `tree`, `kept`, `base`, `commit`, `branch`, `tip`, `landed`, `ignored`,
+`head`, `path`, `length` and `sha256`, as far as the state has them, or with `ok` false `refusal` alone. `version`, `ignored` and
 `length` are integers, `ok` and `decided` are booleans, the others are strings. `service` is always
 `worktree`; an order does not carry it. `order` and `id` are absent where the line did not hold readable ones.
 A string escapes only what JSON demands.
 
-| Field | Of a `keep` | Of a `join` |
-| --- | --- | --- |
-| `decided` | With `interrupted`: whether its commit is made and saved. | The same. |
-| `tree` | The id of the tree. | The id of the tree. |
-| `kept` | | The kept commit it took. |
-| `base` | The parent of the commit. | The commit of the base branch it was built on, and the parent of the result. |
-| `commit` | The kept commit. | The result; absent with `conflict`. |
-| `tip` | | With `look`: the commit the base branch is at now. The result still fits when it equals `base`. |
-| `ignored` | How many ignored files stayed out of the commit. | |
-| `path`, `length`, `sha256` | | With `show`: the file, its length in octets and its SHA-256. |
+| Field | Of a `keep` | Of a `join` | Of a `land` |
+| --- | --- | --- | --- |
+| `decided` | With `interrupted`: whether its commit is made and saved. | The same. | The same. |
+| `join` | | | The id of the `join`. |
+| `tree` | The id of the tree. | The id of the tree. | The id of the tree of the `join`. |
+| `kept` | | The kept commit it took. | |
+| `base` | The parent of the commit. | The commit of the base branch it was built on, and the parent of the result. | The parent of the commit, which is that of the `join`. |
+| `commit` | The kept commit. | The result; absent with `conflict`. | With `landed`: the commit with which the base branch holds the change. |
+| `branch` | | | With `landed`: the full name of the base branch. |
+| `tip` | | With `look`: the commit the base branch is at now. The result still fits when it equals `base`. | |
+| `landed` | | With `look`: the commit with which the base branch holds its change now, brought there by a `land`. Absent when it holds none. | |
+| `ignored` | How many ignored files stayed out of the commit. | | |
+| `path`, `length`, `sha256` | | With `show`: the file, its length in octets and its SHA-256. | |
+
+A `look` at a tree has `landed` too: the same of a `join` of this tree, and of several the one whose `land` was
+saved last. The branch holds a commit when it is there or went on after it. One that went back holds it no more, and
+`look` has no `landed` then. The answer to the `land` itself stays its first one.
 
 | `state` | Answers | Meaning |
 | --- | --- | --- |
@@ -180,25 +199,27 @@ A string escapes only what JSON demands.
 | `joined` | `join`, `look` | The kept commit and the base are the one commit `commit`. |
 | `conflict` | `join`, `look` | The two change the same place. A `make` with `from` gets a tree that holds the marks. |
 | `shown` | `show` | The file at `path` holds what the join changes. |
+| `landed` | `land`, `look` | The base branch `branch` holds the change of the `join` with `commit`. Where the order moved it, it moved from `base`, and the files of the primary checkout with it where that has the branch checked out. |
 | `running` | all | An order for this id is being carried out. Look again. |
-| `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. `decided` says from where a `keep` or a `join` does. |
+| `interrupted` | `look` | The last order was saved and did not end, and nothing works on it. Send it again; it goes on. `decided` says from where a `keep`, a `join` or a `land` does. |
 | `finished` | `finish`, `look` | The tree is finished. `head` is the commit it stood at. |
 | `removed` | `look` | The tree was finished or retired and is gone. |
 
 | `refusal` | Answers | Meaning |
 | --- | --- | --- |
 | `order-not-readable` | all | The line is not an order. |
-| `version-not-supported` | all | `version` is a number other than `1`. |
-| `order-unknown` | all | `order` names none of the six. |
-| `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. `id-not-allowed` stands for `from` and `tree` too. |
-| `id-has-other-content` | `make`, `keep`, `join` | The id was used for another order, or for the same one with another purpose, start or tree. |
-| `id-taken` | `make`, `keep`, `join` | The id belongs to a tree of somebody else, or to an order for another repository. |
+| `version-not-supported` | all | `version` is a number other than `1` and `2`. The answer is one of `orders/1`. |
+| `order-unknown` | all | `order` names none of the seven. |
+| `id-not-allowed`, `purpose-not-allowed`, `commit-not-allowed` | all | The field is not of its form. `id-not-allowed` stands for `from`, `tree` and `join` too. |
+| `title-not-allowed`, `body-not-allowed` | `land` | The field is not of its form. |
+| `id-has-other-content` | `make`, `keep`, `join`, `land` | The id was used for another order, or for the same one with another purpose, start, tree, `join` or text. |
+| `id-taken` | `make`, `keep`, `join`, `land` | The id belongs to a tree of somebody else, or to an order for another repository. |
 | `start-unknown` | `make` | `from` is the id of no ended `keep` and of no `join` in conflict. |
 | `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
 | `filter-not-allowed` | all but `look` | A content filter is set that `filters` does not list, or not with a command of the form below. |
-| `filter-in-tree` | `make`, `finish`, `keep` | The command of a listed content filter names a path in the tree. |
+| `filter-in-tree` | `make`, `finish`, `keep`, `land` | The command of a listed content filter names a path in the tree, for `land` in the primary checkout. |
 | `time-limit` | all | A Git call took longer than `git_seconds` and was ended. The same order goes on. |
 | `tree-not-made` | `make` | Git did not make the tree. The same order tries again. |
 | `id-unknown` | `look`, `finish`, `show` | No order of this id was saved; for `finish` no `make`, for `show` no `join`. |
@@ -216,21 +237,28 @@ A string escapes only what JSON demands.
 | `tree-not-finished` | `finish` | The tree could not be proven recoverable. Nothing of it was removed. |
 | `tree-gone` | `finish`, `keep` | The tree was retired without an order. |
 | `tree-finished` | `keep` | The tree is finished. |
-| `link-in-tree` | `keep` | The tree holds a symbolic link that Git does not ignore. |
-| `repository-in-tree` | `keep` | The tree holds a repository or records a submodule, and Git does not ignore it. |
+| `link-in-tree` | `keep`, `land` | The tree holds a symbolic link that Git does not ignore; for `land` the change writes one. |
+| `repository-in-tree` | `keep`, `land` | The tree holds a repository or records a submodule, and Git does not ignore it; for `land` the change touches one. |
 | `nothing-to-keep` | `keep` | The tree holds what the parent of its commits holds. |
 | `keep-too-many-files` | `keep` | More files changed than `keep_files` allows. |
 | `keep-too-large` | `keep` | The changed files are larger together than `keep_bytes`. |
 | `nothing-kept` | `join` | No `keep` of the tree has ended. |
 | `merge-driver-not-allowed` | `join` | A merge driver is set that `merge_drivers` does not list, or not with a command of the form below. |
 | `too-many-commits` | `keep`, `join` | The service holds as many commits as `commits` allows. The same order tries again. |
-| `commit-not-made` | `keep`, `join` | Git did not make the commit, or did not hold it. The same order tries again; [Kept commits](#kept-commits) says what no further try changes. |
-| `ref-locked` | `keep`, `join` | The commit is made, and the file `refs/worktree-orders/<id>.lock` in the Git directory of the repository keeps its ref from being written. The same order tries again. See [Kept commits](#kept-commits). |
-| `join-not-ready` | `show` | The `join` of this id has not ended. |
-| `join-in-conflict` | `show` | The `join` of this id ended in a conflict, which is no candidate. |
+| `commit-not-made` | `keep`, `join`, `land` | Git did not make the commit, or did not hold it. The same order tries again; [Kept commits](#kept-commits) says what no further try changes. |
+| `ref-locked` | `keep`, `join`, `land` | The commit is made, and the file `refs/worktree-orders/<id>.lock` in the Git directory of the repository keeps its ref from being written, or for `land` the one beside the base branch. The same order tries again. See [Kept commits](#kept-commits). |
+| `join-not-ready` | `show`, `land` | The `join` has not ended. |
+| `join-in-conflict` | `show`, `land` | The `join` ended in a conflict, which is no candidate. |
 | `show-file-too-large` | `show` | What changed in one file is longer than `show_file_bytes`. |
 | `show-too-large` | `show` | The file is longer than `show_bytes`. |
 | `join-not-shown` | `show` | The file could not be written, or it would not be the one of the first answer. |
+| `land-not-allowed` | `land` | The settings do not say `land = true`. |
+| `join-unknown` | `land` | No `join` of the id in `join` was saved. |
+| `base-moved` | `land` | The base branch is not at the commit the `join` was built on, and does not hold its change. A `join` with a new id is built on where it is now. |
+| `base-in-other-tree` | `land` | A linked tree has the base branch checked out, or rebases it. |
+| `checkout-locked` | `land` | Git holds a lock on the index or on `HEAD` of the primary checkout, or an operation is in progress there, or another `land` works there. |
+| `file-in-the-way` | `land` | Where the change is to be written, the primary checkout holds a change of somebody, staged or not, or a file no commit has, ignored or not. |
+| `base-not-moved` | `land` | Git did not write the files or did not move the branch. The same order tries again. |
 | `service-failed` | all | The service could not read or write its state, Git ended without an answer, or Git could not read the repository when it looked for a commit. The same order goes on. |
 
 Both lists are closed. A refusal carries no text besides its name.
@@ -243,17 +271,26 @@ Both lists are closed. A refusal carries no text besides its name.
   commit, and a `join` with the kept commit it takes. A `make`, a `keep` and a `join` never share an id.
 - Their first answers are `kept`, `joined` and `conflict`. After a refusal the order stays open, `look` says
   `interrupted`, and the same order tries again. `start-unknown`, `tree-unknown` and `nothing-kept` come
-  before anything is saved, and leave the id free.
-- A refusal is not the end of a saved order, and it has changed no branch. A refused `make` can leave a tree
+  before anything is saved, and leave the id free. So do `land-not-allowed`, `join-unknown`, `join-not-ready`
+  and `join-in-conflict`.
+- `land` is saved before the service acts, with the `join`, the title, the body, the time, the base branch and
+  the two commits it takes from the `join`. Its id is one nobody used, like that of every order. Its first
+  answer is `landed`.
+- A refused `land` stays open like any other saved order: it moves the branch later when it is sent again and
+  nothing stands against it any more. After `base-moved` that happens when the branch is at `base` again, so a
+  caller that joins anew does not send the old one again.
+- A refusal is not the end of a saved order, and it has changed no branch and no file of the primary checkout;
+  [Land](#land) names the one case in which files still have to go back. A refused `make` can leave a tree
   that is half made, and a refused `finish` an archive, with the one before it set aside; the same order goes
   on from there. `look` says `made` after a refused `finish`. Where the service could not write that the
   `finish` was refused, the answer is `service-failed` and `look` says `interrupted`.
 - A refused `keep`, `join` or `show` has changed no file of a tree either. After `time-limit`,
   `service-failed`, `commit-not-made` and `ref-locked` the repository can hold objects that no ref holds.
-- An `interrupted` answer for a `keep` or a `join` has `decided`. With `true` the commit of the order is made
+- An `interrupted` answer for a `keep`, a `join` or a `land` has `decided`. With `true` the commit of the order is made
   and saved, and the same order ends with that commit, whatever the tree holds by now. With `false` a `keep`
   that is sent again reads the tree as it is then, and a `join` joins the same two commits again, so its
-  caller has nothing to choose. The answer names no commit in either case. A `look` that is sent while the same
+  caller has nothing to choose. Nor has that of a `land`, whose commit is the same in both cases. The answer
+  names no commit in either case. A `look` that is sent while the same
   order is on its way can say `false`.
 - A caller that sends a refused or unanswered `keep` again and may have changed the tree since asks `look`
   first. With `decided` `true` it sends a new id when it wants the tree as it is now. A saved commit that is
@@ -262,10 +299,10 @@ Both lists are closed. A refusal carries no text besides its name.
 - `show` saves its first answer with the `join` and is no order of its own.
 - The same `make` gets the first answer again, octet for octet, whatever became of the tree since. It
   gets `running` while the first one is being carried out.
-- The answers `made`, `finished`, `kept`, `joined`, `conflict` and `shown` are kept, and no refusal is. After
+- The answers `made`, `finished`, `kept`, `joined`, `conflict`, `shown` and `landed` are kept, and no refusal is. After
   a refusal of a `make` that was saved, `commit-unknown`, `commit-not-on-base` and `id-taken` included, the
   order stays open, `look` says `interrupted`, and the same order tries again.
-- An id that was saved for another repository is not saved again: every `make` with it is `id-taken`, and
+- An id that was saved for another repository is not saved again: every `make` and `land` with it is `id-taken`, and
   `look` and `finish` say `id-unknown`.
 - An id is never free again: no order and no command deletes a saved one.
 - `finish` is saved before the service acts, and its `finished` is a first answer. A refused `finish`
@@ -436,6 +473,112 @@ diff --git a/src/main.rs b/src/main.rs
 no file. The service writes a temporary one beside it first, which goes with the order; one that a kill leaves
 stays in `shown`. The service deletes no shown file either.
 
+## Land
+
+`land` brings the change of a `join` to the base branch. The service checks nothing of what the change does:
+whoever sends the order had that checked and read before. The order is refused as `land-not-allowed` unless the
+settings say `land = true`, and then nothing is looked at. The service knows one right alone, so with that setting
+every caller it accepts can land what it kept and joined.
+
+It makes a new commit with the files and the only parent of the join's commit. The commit of the `join` stays
+what it was, held by its ref. A new one is made because its text can name who read the change, which nobody
+knows before the `join` has ended.
+
+- The message is the title, and with a body an empty line and the body, each as the order has them. Git reads it
+  as it is: it drops no line that starts with `#` and adds none.
+- Author and committer come from the settings, the time is the one the order was saved at. A commit is not
+  signed. The same order therefore ends with the same commit id after a kill.
+- The branch moves from the join's `base` to the commit and from nowhere else, compared at the moment of the
+  move. Where it stands elsewhere the order is `base-moved` and changes nothing. No other branch moves, nothing
+  is forced, and no remote is asked or gets anything.
+- Where the branch holds the change already, by another `land` of the same `join`, the order is `landed` with that
+  commit and moves nothing.
+- The branch is `base` of the settings as it was when the order was saved. With another one in the settings by
+  now the order is `base-moved`, and what a kill left of it stays until the settings name that branch again.
+- `land` looks at no tree. It works as well when the tree of the `join` is finished, gone or on lease.
+- No session holds a lease on the primary checkout: `worktree` gives leases on managed trees alone. So no lease
+  stops a `land`. What a person works on there is seen by its changes and by Git's locks.
+
+What happens to files depends on where the branch is checked out:
+
+- Nowhere: the branch moves alone. The locks of the primary checkout count there too.
+- In a linked tree, or in one that rebases it: `base-in-other-tree`.
+- In the primary checkout: its files and its index move with the branch, as with
+  `git merge --ff-only --no-overwrite-ignore`. The service looks first and refuses as `file-in-the-way`
+  - a file of the change that differs from the old commit in the checkout or in the index, one that is missing
+    or left out by a sparse checkout, and one marked with `assume-unchanged` or `skip-worktree`,
+  - anything that stands where the change adds a file, also a file that Git ignores, a link in the place of a
+    directory, and a directory with a file in it that is not of the change. An empty directory is in nobody's way.
+
+  Every other file stays as it is, changed or not.
+
+`land` writes regular files alone: a change that writes a symbolic link is `link-in-tree`, one that touches a
+submodule `repository-in-tree`. Nothing is written through a link, so nothing leaves the checkout. Content filters
+are looked at as for a `make`, and one with a command in the primary checkout is `filter-in-tree`. No hook runs,
+`post-merge`, `post-checkout` and `reference-transaction` included. The attributes come from the new commit.
+
+### While it runs
+
+The files come first, then the index, then the branch, and each only when the one before is done. When one of them
+fails the service takes the files back, and the order is refused with the branch and the files as they were.
+It takes back what it wrote and nothing else, and knows that by the content: a file of the change that holds what
+the new commit has there, or the beginning of it. A file that somebody changed meanwhile stays as it is, and the order
+is `file-in-the-way`. A file in the place of an old one of the commit is then left there, and `git status` shows
+it as a change.
+
+From before the first look until all agrees the service holds Git's lock on the index of the primary checkout, the
+file `index.lock` in the Git directory of the repository. A `git commit`, `git add` or `git switch` of a person
+ends meanwhile with `Unable to create '…/index.lock': File exists`. The file says whose it is:
+
+```text
+worktree land change-17-landed
+files are being written
+```
+
+The second line stands there once files may have been written. A program that writes in the checkout without Git is
+not kept away. One that writes a file in the short time between the look and the write can meet Git there: Git
+looks once more at a file it knows, and at one that is new to it unless it is ignored.
+
+After a kill the same order goes on: it knows its own lock, takes back what the first try wrote, and starts
+again with the same commit, or finds the branch moved and only takes the lock away. If it is refused then, all
+is as it was before the first try. Where taking files back fails, for example on a full disk, the lock stays and
+the same order tries again.
+
+### When the service does not come back
+
+A service that was killed during a `land` and is not started again leaves the primary checkout in one of these
+states. `git log` never shows half a change, because the branch moves last.
+
+| The branch is at | A person sees | Meaning |
+| --- | --- | --- |
+| the old commit | `index.lock` with one line | No file was changed. |
+| the old commit | `index.lock` with two lines; `git status` may list files of the change as modified, deleted or untracked, or list all of them as staged | The files are on their way to the new commit. |
+| the new commit | `index.lock`, and nothing of the change in `git status` | All is done but the lock. |
+
+Until the lock is gone, Git refuses every command that writes the index. The best repair is the service itself:
+start it and send the same order again. `look` with its id says `interrupted` until then.
+
+By hand, with no service and no Git process at work in the repository:
+
+1. Read `index.lock`. When its first line does not name a `land`, it is not of this service.
+2. When the branch is at the new commit, delete `index.lock` and whatever beside it has a name that starts with
+   `worktree-land`. It is done.
+3. Otherwise delete the same, and look at `git status`. What it lists is the change of the order and whatever
+   somebody had changed before. `git show --stat <commit>` with the commit of the `join` names the files of the
+   change. The service began only when these files were as in the old commit, so
+   `git restore --source=HEAD --staged --worktree -- <file>` brings such a file back, and a new one is deleted.
+   Every other file is somebody's.
+
+The same order may be sent after that as well: it finds a checkout like any other.
+
+A Git process that is killed while it moves the branch can leave the file `<branch>.lock` beside the branch or
+`HEAD.lock` in the Git directory. The service deletes neither, because they do not say whose they are. The order is
+`ref-locked` or `checkout-locked` as long as one stands, with its path in the standard error of the service. A
+person makes sure that no Git process works in the repository and deletes the file.
+
+A kill of the service is covered, a loss of power is not: the commit, the index and the branch are written through to
+the disk, the files of the checkout are not.
+
 ## Kept commits
 
 The commit of each ended `keep` and `join` is held by a ref of the service in the repository,
@@ -459,6 +602,8 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
 - `commits` counts every ref below `refs/worktree-orders/`, conflicts included and whoever made it, and the
   `keep` and `join` being carried out. The service deletes none. An operator makes a place with
   `git update-ref -d refs/worktree-orders/<id>`.
+- The commit of a `land` gets no such ref and does not count: the base branch holds it. Between the commit and the
+  move nothing does. A `git gc` that takes it then costs nothing, because the same order makes the same commit again.
 
 ## What runs on the machine
 
@@ -515,13 +660,15 @@ status but the one with which Git says that the commit is not there.
 
 ## Durable state
 
-The orders are two tables of the registry, `typed_orders_1` and `typed_steps_1`, which the service makes at
-its first start; no other command reads or writes them, and the registry's version does not change. A row of
+The orders are three tables of the registry, `typed_orders_1`, `typed_steps_1` and `typed_landings_1`, which the
+service makes at its first start; no other command reads or writes them, and the registry's version does not change. A row of
 the first is a `make`. It holds the id, the repository, the purpose, the commit, the id in `from`, the parent
 of what is kept from the tree, the time it was saved, and then what is known: the tree's path once it is
 made, the time a `finish` was saved, and the commit the tree was finished at. A row of the second is a `keep`
 or a `join` with the tree, the purpose, the time, the parent, the kept commit it takes, and then the commit it
-made, that this ended it, and the file that shows it.
+made, that this ended it, and the file that shows it. A row of the third is a `land` with the `join`, its tree, the
+title, the body, the branch, the time, the parent, the commit whose files it takes, and then the commit it made
+and that the branch holds it.
 A tree made on an order is an ordinary record of the registry with the owner `typed-order` and the
 order's time as its creation time; only a record with both is the order's own.
 
@@ -538,6 +685,10 @@ order's time as its creation time; only a record with both is the order's own.
 | the commit was saved | a commit no ref holds, perhaps with a lock on its ref | holds it once no lock is left, or makes it again when it is gone |
 | a ref holds the commit | a commit without a saved answer | saves the answer |
 | `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
+| `land` was saved | perhaps a commit no ref holds | makes the commit, which is the same one |
+| the commit of a `land` was saved | perhaps `index.lock`, no file changed | makes it again if it is gone, and moves files and branch |
+| `land` began with the files | `index.lock` with its second line, some or all files and perhaps the index of the new commit | takes them back, looks again, and moves files and branch |
+| `land` moved the branch | branch, index and files at the new commit, perhaps `index.lock` | takes the lock away and saves the answer |
 
 What a killed `keep` or `finish` left in `worktree/orders/keeping/` and `worktree/orders/keep-files/` is
 deleted at the next start of the service.
@@ -545,7 +696,8 @@ deleted at the next start of the service.
 A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
 locked, nor that it does not.
 
-A Git process can outlive the service for a moment. Each one that makes a tree therefore holds a lock on
+A Git process can outlive the service for a moment. Each one that makes a tree, and each that writes the files of a
+`land` or moves its branch, therefore holds a lock on
 `worktree/orders/<id>.lock` in the state directory, as its standard input, for as long as it runs. Until it
 ends the order is `running`, and no second Git starts for it.
 
@@ -555,3 +707,15 @@ tree anew, because nobody was told of the first one.
 A checkout is made and completed with the `git reset --hard` that `git worktree add` runs itself. Nobody
 was told the path before. A file Git does not track there stays, a change to one it tracks does not, and a
 tree that somebody put on a branch or another commit meanwhile is refused as `tree-not-made`.
+
+## The first version
+
+The service answers a line in the version the line names. `orders/1` is what version 0.25.0 released, and it stays
+as it was, octet for octet:
+
+- Its lines and answers have `"version":1`, and a line has at most 4096 octets.
+- It has no `land`: that is `order-unknown`, and a line with `join`, `title` or `body` is `order-not-readable`.
+- An answer has no `landed`, `join` or `branch`. A `look` at the id of a `land` is `id-unknown`.
+
+Everything else on this page holds for both, and both work on the same orders: a tree made in one version is finished
+in the other. An id that a `land` has is `id-has-other-content` for an order of the first version too.

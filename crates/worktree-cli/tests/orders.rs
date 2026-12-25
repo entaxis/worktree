@@ -10,6 +10,8 @@
 mod bound;
 #[path = "orders/guard.rs"]
 mod guard;
+#[path = "orders/land.rs"]
+mod land;
 #[path = "orders/work.rs"]
 mod work;
 
@@ -153,6 +155,35 @@ const CASES: &[(&str, fn())] = &[
     ("a_look_says_whether_a_step_is_decided", work::decided),
     ("a_ref_below_the_name_holds_no_commit", work::refs_below),
     ("each_bound_holds_at_its_limit", work::bounds),
+    ("a_program_lands_a_join", land::whole_way),
+    ("land_is_off_by_default", land::off_by_default),
+    ("a_title_and_a_body_are_held_to_their_form", land::forms),
+    ("the_first_version_stays_as_it_was", land::versions),
+    ("a_landing_is_of_one_join_and_one_text", land::ids),
+    (
+        "land_moves_the_base_from_its_parent_alone",
+        land::moved_base,
+    ),
+    (
+        "a_base_checked_out_nowhere_moves_alone",
+        land::not_checked_out,
+    ),
+    ("a_base_in_another_tree_is_not_moved", land::other_tree),
+    ("a_file_in_the_way_of_a_landing_stays", land::in_the_way),
+    ("a_file_written_during_a_landing_stays", land::late_change),
+    ("a_locked_checkout_is_not_changed", land::locks),
+    ("a_landing_follows_no_link", land::links),
+    ("a_landing_starts_only_a_listed_filter", land::programs),
+    ("land_goes_on_after_a_kill_at_every_git_call", land::kills),
+    ("a_half_written_landing_goes_on", land::half_written),
+    (
+        "a_change_after_a_killed_landing_stays",
+        land::changed_after_a_kill,
+    ),
+    (
+        "git_that_still_writes_a_landing_is_not_doubled",
+        land::still_writing,
+    ),
     ("an_older_linux_is_refused_at_the_start", older_linux),
     ("the_paths_of_a_tree_have_a_bound_together", tree_paths),
     ("paths_that_come_later_have_the_same_bound", later_paths),
@@ -252,27 +283,7 @@ fn stand_in(args: &[OsString]) -> ExitCode {
     let adds = args.iter().any(|arg| arg == "add");
     let (what, when) = step.split_once(':').unwrap_or((step.as_str(), ""));
     match what {
-        "before" | "after" | "pause" => {
-            let path = std::env::var_os(COUNT).expect("the count is named");
-            let mut count = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .unwrap();
-            count.write_all(b".").unwrap();
-            let now = std::fs::metadata(&path).unwrap().len();
-            if now != when.parse::<u64>().unwrap() {
-                return real(args);
-            }
-            if what == "pause" {
-                wait_for_the_test();
-                return real(args);
-            }
-            if what == "after" {
-                let _ = real(args);
-            }
-            kill_the_service();
-        }
+        "before" | "after" | "pause" => return counted(args, what, when.parse().unwrap()),
         "swap" if args.iter().any(|arg| arg == "hash-object") => return swap_and_hash(args),
         "keeps" => {
             if let Some(file) = args.iter().find_map(|arg| {
@@ -306,6 +317,14 @@ fn stand_in(args: &[OsString]) -> ExitCode {
         }
         "half" if adds => {
             leave_half_made(args, when);
+            kill_the_service();
+        }
+        "dies" if args.iter().any(|arg| arg == when) => kill_the_service(),
+        "half-written"
+            if ["read-tree", "-n"].map(|word| args.iter().any(|arg| arg == word))
+                == [true, false] =>
+        {
+            leave_half_written(args);
             kill_the_service();
         }
         "fill" => {
@@ -345,6 +364,30 @@ fn stand_in(args: &[OsString]) -> ExitCode {
         }
         _ => return real(args),
     }
+    ExitCode::SUCCESS
+}
+
+/// The Git call that is number `at` since the test began: the service dies `before` or `after` it, or
+/// the call waits for the test in a `pause`.
+fn counted(args: &[OsString], what: &str, at: u64) -> ExitCode {
+    let path = std::env::var_os(COUNT).expect("the count is named");
+    let mut count = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    count.write_all(b".").unwrap();
+    if std::fs::metadata(&path).unwrap().len() != at {
+        return real(args);
+    }
+    if what == "pause" {
+        wait_for_the_test();
+        return real(args);
+    }
+    if what == "after" {
+        let _ = real(args);
+    }
+    kill_the_service();
     ExitCode::SUCCESS
 }
 
@@ -543,6 +586,16 @@ fn leave_half_made(args: &[OsString], state: &str) {
         }
         other => panic!("no such state: {other}"),
     }
+}
+
+/// What a kill can leave of a landing whose files `git <settings> -C <repository> read-tree ...`
+/// was writing: one file in part and one not at all.
+fn leave_half_written(args: &[OsString]) {
+    let _ = real(args);
+    let at = args.iter().position(|arg| arg == "-C").unwrap();
+    let repository = Path::new(&args[at + 1]);
+    std::fs::write(repository.join("source"), "cha").unwrap();
+    std::fs::remove_dir_all(repository.join("deep")).unwrap();
 }
 
 // ---- certificates ----
@@ -1215,7 +1268,8 @@ fn no_orders() {
             r#"{"version":1,"order":"finish","id":"a","commit":null}"#,
             "order-not-readable",
         ),
-        (r#"{"version":2,"do":"look"}"#, "version-not-supported"),
+        (r#"{"version":2,"do":"look"}"#, "order-not-readable"),
+        (r#"{"version":3,"do":"look"}"#, "version-not-supported"),
         (
             r#"{"version":1,"order":"remove","id":"a"}"#,
             "order-unknown",

@@ -5,6 +5,7 @@
 //! by a ref of the service, and only then answered, so an order that goes on after a kill ends
 //! with the commit it would have ended with.
 
+use super::land::LandPort;
 use super::{Held, OrderDesk, OrderPort, Stop};
 use crate::{Clock, GitPort, RegistryPort, TreeBounds};
 use b10x_worktree_domain::{
@@ -180,7 +181,7 @@ pub trait WorkPort: Send + Sync {
     fn write_show(&self, request: &ShowRequest<'_>) -> Result<ShownFile, Refusal>;
 }
 
-fn used_otherwise() -> Stop {
+pub(super) fn used_otherwise() -> Stop {
     Stop::because(
         OrderRefusal::IdHasOtherContent,
         "order-content-differs",
@@ -190,7 +191,7 @@ fn used_otherwise() -> Stop {
 
 impl<G, R, C> OrderDesk<G, R, C>
 where
-    G: GitPort + WorkPort,
+    G: GitPort + WorkPort + LandPort,
     R: RegistryPort + OrderPort,
     C: Clock,
 {
@@ -260,11 +261,11 @@ where
     /// What `order` is saved with: all that its commit is made from but the files of a tree.
     fn new_step(&self, order: &StepOrder, kind: StepKind) -> Result<StepRecord, Stop> {
         let registry = &self.manager.registry;
-        if registry
-            .find_order(&order.id)
-            .map_err(Stop::failed)?
-            .is_some()
-        {
+        let (tree, landing) = (
+            registry.find_order(&order.id),
+            registry.find_landing(&order.id),
+        );
+        if tree.map_err(Stop::failed)?.is_some() || landing.map_err(Stop::failed)?.is_some() {
             return Err(used_otherwise());
         }
         let made = self.tree_order(&order.tree)?;
@@ -530,23 +531,32 @@ where
             .unwrap_or_else(|| OrderAnswer::of_step(OrderKind::Look, &step, state));
         Ok(match step.kind {
             StepKind::Keep => answer,
-            StepKind::Join => answer.with_tip(self.base_tip()?),
+            StepKind::Join => {
+                let tip = self.base_tip()?;
+                let landed = self.landed(&step.id, Some(&tip))?;
+                answer.with_tip(tip).with_landed(landed)
+            }
         })
     }
 
-    pub(super) fn show(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
-        let _turn = self.turn(id)?;
+    /// The `join` of `id` and the one commit it made. Without a `join` of the id it is refused as
+    /// `unknown`.
+    pub(super) fn joined(
+        &self,
+        id: &OrderName,
+        unknown: OrderRefusal,
+    ) -> Result<(StepRecord, CommitId), Stop> {
         let step = self
             .saved_step(id)?
             .filter(|step| step.kind == StepKind::Join)
             .ok_or_else(|| {
                 Stop::because(
-                    OrderRefusal::IdUnknown,
+                    unknown,
                     "join-unknown",
                     "no `join` of this id was saved for the repository",
                 )
             })?;
-        let Some(result) = step.result.as_ref().filter(|_| step.ended) else {
+        let Some(result) = step.result.clone().filter(|_| step.ended) else {
             return Err(Stop::because(
                 OrderRefusal::JoinNotReady,
                 "join-not-ended",
@@ -560,6 +570,12 @@ where
                 "the `join` ended in a conflict, which is no candidate",
             ));
         }
+        Ok((step, result.commit))
+    }
+
+    pub(super) fn show(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+        let _turn = self.turn(id)?;
+        let (step, commit) = self.joined(id, OrderRefusal::IdUnknown)?;
         let git = &self.manager.git;
         let shown = git
             .require_filters(&self.repository, None)
@@ -568,7 +584,7 @@ where
                     repository: &self.repository,
                     id,
                     base: &step.base,
-                    commit: &result.commit,
+                    commit: &commit,
                     first: step.shown.as_ref(),
                     file_bytes: self.work.show_file_bytes.get(),
                     bytes: self.work.show_bytes.get(),

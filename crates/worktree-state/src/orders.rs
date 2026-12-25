@@ -3,7 +3,8 @@
 use crate::{SqliteRegistry, changed, database_error, path_text};
 use b10x_worktree::OrderPort;
 use b10x_worktree_domain::{
-    CommitId, OrderName, OrderRecord, Refusal, ShownFile, StepKind, StepRecord, StepResult,
+    CommitId, LandRecord, OrderName, OrderRecord, Refusal, ShownFile, StepKind, StepRecord,
+    StepResult,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,8 @@ const COLUMNS: &str =
     "id,repository_root,purpose,commit_id,saved_at,path,finish_saved_at,head,from_id,parent_id";
 const STEP_COLUMNS: &str = "id,repository_root,kind,tree,purpose,saved_at,base_id,taken_id,\
                             commit_id,conflict,ignored,ended,shown_path,shown_length,shown_sha256";
+const LANDING_COLUMNS: &str =
+    "id,repository_root,join_id,tree,title,body,branch,saved_at,base_id,taken_id,commit_id,ended";
 
 impl SqliteRegistry {
     /// Make the tables of the orders where they are missing. Only the service calls this, so a
@@ -48,6 +51,20 @@ impl SqliteRegistry {
                    shown_path TEXT,
                    shown_length INTEGER,
                    shown_sha256 TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS typed_landings_1 (
+                   id TEXT PRIMARY KEY,
+                   repository_root TEXT NOT NULL,
+                   join_id TEXT NOT NULL,
+                   tree TEXT NOT NULL,
+                   title TEXT NOT NULL,
+                   body TEXT,
+                   branch TEXT NOT NULL,
+                   saved_at INTEGER NOT NULL,
+                   base_id TEXT NOT NULL,
+                   taken_id TEXT NOT NULL,
+                   commit_id TEXT,
+                   ended INTEGER
                  );",
             )
             .map_err(database_error)
@@ -63,6 +80,7 @@ impl OrderPort for SqliteRegistry {
                    (id,repository_root,purpose,commit_id,saved_at,from_id,parent_id)
                  SELECT ?1,?2,?3,?4,?5,?6,?7
                  WHERE NOT EXISTS (SELECT 1 FROM typed_steps_1 WHERE id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM typed_landings_1 WHERE id=?1)
                  ON CONFLICT(id) DO NOTHING",
                 params![
                     order.id.as_str(),
@@ -122,6 +140,7 @@ impl OrderPort for SqliteRegistry {
                    (id,repository_root,kind,tree,purpose,saved_at,base_id,taken_id)
                  SELECT ?1,?2,?3,?4,?5,?6,?7,?8
                  WHERE NOT EXISTS (SELECT 1 FROM typed_orders_1 WHERE id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM typed_landings_1 WHERE id=?1)
                  ON CONFLICT(id) DO NOTHING",
                 params![
                     step.id.as_str(),
@@ -193,6 +212,123 @@ impl OrderPort for SqliteRegistry {
             "record-shown",
         )
     }
+
+    fn save_landing(&self, landing: &LandRecord) -> Result<Option<LandRecord>, Refusal> {
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "INSERT INTO typed_landings_1
+                   (id,repository_root,join_id,tree,title,body,branch,saved_at,base_id,taken_id)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
+                 WHERE NOT EXISTS (SELECT 1 FROM typed_orders_1 WHERE id=?1)
+                   AND NOT EXISTS (SELECT 1 FROM typed_steps_1 WHERE id=?1)
+                 ON CONFLICT(id) DO NOTHING",
+                params![
+                    landing.id.as_str(),
+                    path_text(&landing.repository_root)?,
+                    landing.join.as_str(),
+                    landing.tree.as_str(),
+                    landing.title,
+                    landing.body,
+                    landing.branch,
+                    landing.saved_at,
+                    landing.base.as_str(),
+                    landing.taken.as_str(),
+                ],
+            )
+            .map_err(database_error)?;
+        find_landing(&connection, &landing.id)
+    }
+
+    fn find_landing(&self, id: &OrderName) -> Result<Option<LandRecord>, Refusal> {
+        find_landing(&*self.connection()?, id)
+    }
+
+    fn landed_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT commit_id FROM typed_landings_1
+                 WHERE (join_id=?1 OR tree=?1) AND commit_id IS NOT NULL
+                 ORDER BY rowid DESC",
+            )
+            .map_err(database_error)?;
+        let commits = statement
+            .query_map([of.as_str()], |row| row.get::<_, String>(0))
+            .map_err(database_error)?;
+        commits
+            .map(|commit| {
+                CommitId::new(commit.map_err(database_error)?).ok_or_else(|| {
+                    Refusal::new(
+                        "registry-order-invalid",
+                        format!("a commit that landed for {of} is not of its form"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn record_land_commit(&self, id: &OrderName, commit: &CommitId) -> Result<(), Refusal> {
+        changed(
+            self.connection()?.execute(
+                "UPDATE typed_landings_1 SET commit_id=?2 WHERE id=?1 AND ended IS NULL",
+                params![id.as_str(), commit.as_str()],
+            ),
+            "record-land-commit",
+        )
+    }
+
+    fn record_landed(&self, id: &OrderName, commit: &CommitId) -> Result<(), Refusal> {
+        changed(
+            self.connection()?.execute(
+                "UPDATE typed_landings_1 SET commit_id=?2,ended=1 WHERE id=?1 AND ended IS NULL",
+                params![id.as_str(), commit.as_str()],
+            ),
+            "record-landed",
+        )
+    }
+}
+
+/// The `land` saved under `name`.
+fn find_landing(connection: &Connection, name: &OrderName) -> Result<Option<LandRecord>, Refusal> {
+    let unreadable = |column: &'static str| {
+        Refusal::new(
+            "registry-order-invalid",
+            format!("the {column} of the landing {name} is not of its form"),
+        )
+    };
+    let commit = |column, value: String| CommitId::new(value).ok_or_else(|| unreadable(column));
+    let order = |column, value: String| OrderName::new(value).ok_or_else(|| unreadable(column));
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT {LANDING_COLUMNS} FROM typed_landings_1 WHERE id=?1"
+        ))
+        .map_err(database_error)?;
+    let mut rows = statement.query([name.as_str()]).map_err(database_error)?;
+    let Some(row) = rows.next().map_err(database_error)? else {
+        return Ok(None);
+    };
+    let text = |at: usize| row.get::<_, String>(at).map_err(database_error);
+    let text_or_none = |at: usize| row.get::<_, Option<String>>(at).map_err(database_error);
+    Ok(Some(LandRecord {
+        id: order("id", text(0)?)?,
+        repository_root: PathBuf::from(text(1)?),
+        join: order("join", text(2)?)?,
+        tree: order("tree", text(3)?)?,
+        title: text(4)?,
+        body: text_or_none(5)?,
+        branch: text(6)?,
+        saved_at: row.get(7).map_err(database_error)?,
+        base: commit("base", text(8)?)?,
+        taken: commit("commit of the join", text(9)?)?,
+        commit: text_or_none(10)?
+            .map(|value| commit("commit", value))
+            .transpose()?,
+        ended: row
+            .get::<_, Option<i64>>(11)
+            .map_err(database_error)?
+            .is_some(),
+    }))
 }
 
 /// The first `keep` or `join` that `condition` holds for, with `name` as its `?1`.
@@ -351,6 +487,70 @@ mod tests {
             ended: false,
             shown: None,
         }
+    }
+
+    #[test]
+    fn a_landing_keeps_its_text_and_its_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("registry.sqlite3");
+        let landing = |id: &str, join: &str| LandRecord {
+            id: name(id),
+            repository_root: PathBuf::from("/repository"),
+            join: name(join),
+            tree: name("change-17"),
+            title: "feat: one".into(),
+            body: Some("one\n\ntwo".into()),
+            branch: "refs/heads/main".into(),
+            saved_at: 9,
+            base: commit("a"),
+            taken: commit("b"),
+            commit: None,
+            ended: false,
+        };
+        let first = landing("land-1", "join-1");
+        {
+            let registry = SqliteRegistry::open(&path).unwrap();
+            registry.prepare_orders().unwrap();
+            registry.save_order(&order("first")).unwrap().unwrap();
+            let keep = step("keep-1", StepKind::Keep);
+            registry.save_step(&keep).unwrap().unwrap();
+            for id in ["change-17", "keep-1"] {
+                assert_eq!(registry.save_landing(&landing(id, "j")).unwrap(), None);
+            }
+            assert_eq!(registry.save_landing(&first).unwrap(), Some(first.clone()));
+            let mut again = landing("land-1", "join-2");
+            again.body = None;
+            assert_eq!(registry.save_landing(&again).unwrap(), Some(first.clone()));
+            let mut make = order("first");
+            make.id = name("land-1");
+            assert_eq!(registry.save_order(&make).unwrap(), None);
+            let step = step("land-1", StepKind::Join);
+            assert_eq!(registry.save_step(&step).unwrap(), None);
+        }
+        let registry = SqliteRegistry::open(&path).unwrap();
+        registry.prepare_orders().unwrap();
+        registry.save_landing(&landing("land-2", "join-2")).unwrap();
+        let commits = |of: &str| registry.landed_commits(&name(of)).unwrap();
+        assert_eq!(commits("change-17"), []);
+        for (id, digit) in [("land-2", "c"), ("land-1", "d")] {
+            let id = name(id);
+            registry.record_land_commit(&id, &commit(digit)).unwrap();
+        }
+        assert_eq!(commits("change-17"), [commit("c"), commit("d")]);
+        assert_eq!(commits("join-2"), [commit("c")]);
+        assert_eq!(commits("land-1"), []);
+        // The branch can hold the change by another commit than the one that was made for it.
+        registry.record_landed(&first.id, &commit("e")).unwrap();
+        assert!(registry.record_landed(&first.id, &commit("d")).is_err());
+        let other = registry.record_land_commit(&first.id, &commit("d"));
+        assert!(other.is_err(), "the first answer stays");
+        let read = registry.find_landing(&first.id).unwrap().unwrap();
+        let whole = LandRecord {
+            commit: Some(commit("e")),
+            ended: true,
+            ..first
+        };
+        assert_eq!(read, whole);
     }
 
     #[test]

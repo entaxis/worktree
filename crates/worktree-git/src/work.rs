@@ -47,7 +47,7 @@ const GIT_ENTRY: &str = ".git";
 /// What a commit is made of is on the disk before an answer names the commit.
 const DURABLE: [&str; 2] = ["-c", "core.fsync=committed,loose-object"];
 /// An index is one file, and no entry of it stands for a file that is left out of the tree.
-const WHOLE_INDEX: [&str; 4] = [
+pub(crate) const WHOLE_INDEX: [&str; 4] = [
     "-c",
     "core.splitIndex=false",
     "-c",
@@ -62,7 +62,8 @@ pub(crate) fn clear_copies(directory: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn remove_directory(path: &Path) -> IoResult<()> {
+/// Remove the directory `path` with all it holds, if it stands.
+pub(crate) fn remove_directory(path: &Path) -> IoResult<()> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -83,32 +84,32 @@ fn copy_failed(error: &Error) -> Refusal {
 }
 
 /// The refusal of what Git answered when it is not what it was asked for.
-fn not_understood(what: &str) -> Refusal {
+pub(crate) fn not_understood(what: &str) -> Refusal {
     Refusal::new("git-output-not-understood", what)
 }
 
 /// One command, `git -C <repository>`.
-fn git_in(repository: &Path) -> Command {
+pub(crate) fn git_in(repository: &Path) -> Command {
     let mut command = git();
     command.arg("-C").arg(repository).args(DURABLE);
     command
 }
 
 /// The one line Git answered, as a commit's or a tree's id.
-fn object_id(line: &[u8]) -> Result<CommitId, Refusal> {
+pub(crate) fn object_id(line: &[u8]) -> Result<CommitId, Refusal> {
     String::from_utf8(line.trim_ascii_end().to_vec())
         .ok()
         .and_then(CommitId::new)
         .ok_or_else(|| not_understood("Git named no object by its full id"))
 }
 
-/// Make `commit` with the files of `tree`.
-fn commit_tree(commit: &NewCommit<'_>, tree: &CommitId) -> Result<CommitId, Refusal> {
+/// Make `commit` with the files of `tree`. Git takes the message as it is, from its standard input.
+pub(crate) fn commit_tree(commit: &NewCommit<'_>, tree: &str) -> Result<CommitId, Refusal> {
     let date = format!("@{} +0000", commit.at);
     let mut command = git_in(commit.repository);
     command
         .args(["-c", "i18n.commitEncoding=UTF-8", "commit-tree"])
-        .args(["--no-gpg-sign", tree.as_str()])
+        .args(["--no-gpg-sign", tree])
         .args(["-p", commit.parent.as_str()]);
     for (name, value) in [
         ("GIT_AUTHOR_NAME", commit.author.name()),
@@ -157,7 +158,7 @@ fn leads_to_another(repository: &Path, name: &str) -> Result<bool, Refusal> {
 
 /// The refusal of the ref `name` when a lock file of Git stands beside it. Whether the Git process
 /// that made the file still runs, and whose it was, the file does not say, so it stays.
-fn ref_lock(repository: &Path, name: &str) -> Result<Option<Refusal>, Refusal> {
+pub(crate) fn ref_lock(repository: &Path, name: &str) -> Result<Option<Refusal>, Refusal> {
     let lock =
         ProcessGit::absolute_git_path(repository, "--git-common-dir")?.join(format!("{name}.lock"));
     Ok(ProcessGit::path_exists(&lock)?
@@ -607,7 +608,7 @@ impl WorkPort for ProcessGit {
         }
         copy.hand_over(commit.repository)?;
         Ok(StepResult {
-            commit: commit_tree(commit, &files)?,
+            commit: commit_tree(commit, files.as_str())?,
             conflict: false,
             ignored: Some(ignored),
         })
@@ -639,7 +640,7 @@ impl WorkPort for ProcessGit {
         };
         let files = ended.taken.split(|octet| *octet == 0).next();
         Ok(StepResult {
-            commit: commit_tree(commit, &object_id(files.unwrap_or_default())?)?,
+            commit: commit_tree(commit, object_id(files.unwrap_or_default())?.as_str())?,
             conflict,
             ignored: None,
         })

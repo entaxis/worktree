@@ -365,6 +365,18 @@ leases were looked at. `join` and `show` run in the primary checkout with the at
 and touch no file there. The row of a `make` holds the parent of everything kept from its tree, which for a
 tree that takes a conflict is the base of that join.
 
+A `land` has a row of its own (`orders/land.rs`), which holds the text and the two commits it takes from the
+join. The desk makes the commit, saves its id and lets `LandPort` move the base branch; the adapter does that in
+`landing.rs`. Where the primary checkout has the branch checked out, the files come first, then the index, then
+the ref, so the branch never goes back. The service holds Git's own `index.lock` all the while. The line in that file names the
+order and says whether files may have been written, so after a kill the same order knows its lock and takes back
+what the first try wrote, by content, before it looks again. Git's `read-tree -m -u` writes the files with an index
+beside that of the checkout; what it would write over without a word, a file Git ignores, is looked for before.
+`Orders::lock` tells a Git that outlived the service, as for a creation.
+
+`OrderVersion` is the version a line names. Both versions work on the same orders: `OrderMessage::check` reads a line
+by its version and `OrderAnswer::in_version` writes the answer in it, so the desk knows of none.
+
 `process::run` runs every Git call. In a process that serves orders it gives the call a time limit and a
 process group. The group's leader is a guard, this program started once more (`order-git`): it
 watches the service and Git through process descriptors and ends the group when the service is gone first.
@@ -503,7 +515,7 @@ in one transaction.
 | Inspection report | `worktree.inspection/2` | Proven recovery carries `kind` and `equivalent_commits`. |
 | Lifecycle hooks | 1 | Session start, heartbeat, and session end remain wire-compatible. |
 | Configuration and workspace policy | 1 | Existing activated profiles remain on schema version 1. |
-| Orders of a program | `orders/1` | One JSON object per line, with closed lists of states and refusals (`docs/orders.md`). |
+| Orders of a program | `orders/1`, `orders/2` | One JSON object per line, with closed lists of states and refusals (`docs/orders.md`). |
 
 Wire-shape changes require a new surface version. The agent skill and its interface metadata are
 deterministic generator output from `worktree skill`, whose source of truth is the CLI generator.

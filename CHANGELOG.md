@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `worktree serve` takes the order `land`: it makes one commit with the files and the parent of a `join` and the
+  title and the body the order names, and moves the base branch to it, from that parent alone. Where the primary
+  checkout has the branch checked out its files and its index move with it. A change of somebody or a file in the
+  way, a lock, an operation in progress or a branch that stands elsewhere refuses the order, and then neither the
+  branch nor a file has changed. The same order goes on after a kill and ends with the same commit. Off by
+  default: the new setting `land = true` allows it, and a settings file without it stays valid.
+- The order protocol has a second version, `orders/2`. It has `land`, says `landed` in a `look` at a tree and at a
+  `join`, and takes longer lines. `orders/1` stays as it was, and both are served. The registry gets the table
+  `typed_landings_1` at the next start of the service; its version does not change.
+- `b10x-worktree` has `land::LandPort` for an embedder, `DeskSettings` has the field `land`, and `OrderPort` five
+  methods more. In `b10x-worktree-domain` `OrderVersion` takes the place of `ORDER_PROTOCOL_VERSION` and
+  `ORDER_LINE_LIMIT`, and `OrderMessage::check` returns the version with the order.
+
 ## 0.25.0 — 2026-12-24
 
 - `worktree serve --settings <file>` takes typed orders of a program that has neither a shell nor Git:

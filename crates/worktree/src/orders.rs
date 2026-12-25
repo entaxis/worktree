@@ -1,5 +1,5 @@
-//! The orders of a program: make a tree, look what became of it, finish it, and in [`work`] keep,
-//! join and show what changed in it.
+//! The orders of a program: make a tree, look what became of it, finish it, in [`work`] keep, join
+//! and show what changed in it, and in [`land`] bring that to the base branch.
 //!
 //! The id of an order is its key. [`OrderDesk`] saves an order before it acts, answers a known one
 //! with its first answer, and takes up one that a kill interrupted. `docs/orders.md` lists every
@@ -12,17 +12,22 @@ use crate::{
     TreeBounds, WORKTREEKEEP_TOO_LARGE, WorktreeManager, require_canonical_policy,
 };
 use b10x_worktree_domain::{
-    CreateRequest, GitRevision, Lifecycle, MakeOrder, ORDER_OWNER, Order, OrderAnswer, OrderKind,
-    OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, ShownFile, StepRecord, StepResult,
-    WorkspacePolicy, WorktreeRecord,
+    CommitId, CreateRequest, GitRevision, LandRecord, Lifecycle, MakeOrder, ORDER_OWNER, Order,
+    OrderAnswer, OrderKind, OrderName, OrderRecord, OrderRefusal, OrderState, Refusal, ShownFile,
+    StepRecord, StepResult, WorkspacePolicy, WorktreeRecord,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub mod land;
 pub mod work;
 
+use land::{
+    BASE_IN_OTHER_TREE, BASE_MOVED, CHECKOUT_LOCKED, FILE_IN_THE_WAY, LANDING_FILES_FAILED,
+    LandPort,
+};
 use work::{
     KEEP_TOO_LARGE, KEEP_TOO_MANY_FILES, LINK_IN_TREE, MERGE_DRIVER_NOT_ALLOWED, NOTHING_TO_KEEP,
     REF_LOCKED, REPOSITORY_IN_TREE, SHOW_FILE_TOO_LARGE, SHOW_TOO_LARGE, WorkPort, WorkSettings,
@@ -31,7 +36,7 @@ use work::{
 /// Durable orders. Every method that returns has written what it says.
 pub trait OrderPort: Send + Sync {
     /// Save `order` unless its id is known, and return what is saved under the id: nothing when
-    /// that is a `keep` or a `join`.
+    /// that is another order than a `make`.
     fn save_order(&self, order: &OrderRecord) -> Result<Option<OrderRecord>, Refusal>;
     /// The order saved under `id`.
     fn find_order(&self, id: &OrderName) -> Result<Option<OrderRecord>, Refusal>;
@@ -42,7 +47,7 @@ pub trait OrderPort: Send + Sync {
     /// Record the commit the tree was finished at.
     fn record_finished(&self, id: &OrderName, head: &str) -> Result<(), Refusal>;
     /// Save `step` unless its id is known, and return what is saved under the id: nothing when
-    /// that is a `make`.
+    /// that is a `make` or a `land`.
     fn save_step(&self, step: &StepRecord) -> Result<Option<StepRecord>, Refusal>;
     /// The `keep` or the `join` saved under `id`.
     fn find_step(&self, id: &OrderName) -> Result<Option<StepRecord>, Refusal>;
@@ -54,6 +59,18 @@ pub trait OrderPort: Send + Sync {
     fn record_ended(&self, id: &OrderName) -> Result<(), Refusal>;
     /// Record the first file that shows a join.
     fn record_shown(&self, id: &OrderName, shown: &ShownFile) -> Result<(), Refusal>;
+    /// Save `landing` unless its id is known, and return what is saved under the id: nothing when
+    /// that is another order than a `land`.
+    fn save_landing(&self, landing: &LandRecord) -> Result<Option<LandRecord>, Refusal>;
+    /// The `land` saved under `id`.
+    fn find_landing(&self, id: &OrderName) -> Result<Option<LandRecord>, Refusal>;
+    /// The commits every `land` of the join or of the tree `of` made or ended with, whether or not a
+    /// branch holds them: that of the last one saved first.
+    fn landed_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal>;
+    /// Record the commit of a `land` that has not ended.
+    fn record_land_commit(&self, id: &OrderName, commit: &CommitId) -> Result<(), Refusal>;
+    /// Record that the base branch holds the change of a `land` with `commit`, which ends it.
+    fn record_landed(&self, id: &OrderName, commit: &CommitId) -> Result<(), Refusal>;
 }
 
 /// The archives of one tree that may be set aside before a `finish` of it is refused.
@@ -70,6 +87,8 @@ pub struct DeskSettings {
     pub tree: TreeBounds,
     /// The commits and the shown files.
     pub work: WorkSettings,
+    /// Whether a `land` may move the base branch, which is then a branch of the repository.
+    pub land: bool,
 }
 
 /// Carries out orders for the trees of one repository.
@@ -81,6 +100,7 @@ pub struct OrderDesk<G, R, C> {
     trees: NonZeroUsize,
     largest: TreeBounds,
     work: WorkSettings,
+    land: bool,
     running: Mutex<BTreeSet<OrderName>>,
     placed: Mutex<BTreeSet<OrderName>>,
     holding: Mutex<BTreeSet<OrderName>>,
@@ -140,7 +160,9 @@ impl Stop {
             FILTER_IN_TREE => OrderRefusal::FilterInTree,
             FILTER_NOT_ALLOWED => OrderRefusal::FilterNotAllowed,
             TIME_LIMIT => OrderRefusal::TimeLimit,
-            GIT_WITHOUT_ANSWER | GIT_UNAVAILABLE => OrderRefusal::ServiceFailed,
+            GIT_WITHOUT_ANSWER | GIT_UNAVAILABLE | LANDING_FILES_FAILED => {
+                OrderRefusal::ServiceFailed
+            }
             TREE_TOO_LARGE => OrderRefusal::TreeTooLarge,
             TREE_PATHS_TOO_LARGE => OrderRefusal::TreePathsTooLarge,
             TREE_TOO_DEEP => OrderRefusal::TreeTooDeep,
@@ -157,6 +179,10 @@ impl Stop {
             REF_LOCKED => OrderRefusal::RefLocked,
             SHOW_FILE_TOO_LARGE => OrderRefusal::ShowFileTooLarge,
             SHOW_TOO_LARGE => OrderRefusal::ShowTooLarge,
+            BASE_MOVED => OrderRefusal::BaseMoved,
+            BASE_IN_OTHER_TREE => OrderRefusal::BaseInOtherTree,
+            CHECKOUT_LOCKED => OrderRefusal::CheckoutLocked,
+            FILE_IN_THE_WAY => OrderRefusal::FileInTheWay,
             _ => otherwise,
         };
         Self::Refused(name, refusal)
@@ -169,12 +195,13 @@ impl Stop {
 
 impl<G, R, C> OrderDesk<G, R, C>
 where
-    G: GitPort + WorkPort,
+    G: GitPort + WorkPort + LandPort,
     R: RegistryPort + OrderPort,
     C: Clock,
 {
     /// A desk for the repository at `repository`. There is no desk while a content filter or a
-    /// merge driver is set there that the Git adapter does not allow.
+    /// merge driver is set there that the Git adapter does not allow, and none that may land on a
+    /// base that is no branch of the repository.
     ///
     /// `report` gets the reason behind a refusal, which the answer does not carry.
     pub fn new(
@@ -190,6 +217,9 @@ where
         git.resolve_revision(&repository, settings.base.as_str())?;
         git.require_filters(&repository, None)?;
         git.require_merge_drivers(&repository)?;
+        if settings.land {
+            git.require_branch(&repository, settings.base.as_str())?;
+        }
         Ok(Self {
             manager,
             policy,
@@ -198,6 +228,7 @@ where
             trees: settings.trees,
             largest: settings.tree,
             work: settings.work,
+            land: settings.land,
             running: Mutex::new(BTreeSet::new()),
             placed: Mutex::new(BTreeSet::new()),
             holding: Mutex::new(BTreeSet::new()),
@@ -214,6 +245,7 @@ where
             Order::Keep(step) => (OrderKind::Keep, step.id.clone()),
             Order::Join(step) => (OrderKind::Join, step.id.clone()),
             Order::Show(id) => (OrderKind::Show, id.clone()),
+            Order::Land(land) => (OrderKind::Land, land.id.clone()),
         };
         let answered = match order {
             Order::Make(make) => self.make(&make),
@@ -222,6 +254,7 @@ where
             Order::Keep(step) => self.keep(&step),
             Order::Join(step) => self.join(&step),
             Order::Show(id) => self.show(&id),
+            Order::Land(land) => self.land(&land),
         };
         answered.unwrap_or_else(|stop| match stop {
             Stop::Running => self.running_answer(kind, &id),
@@ -234,10 +267,15 @@ where
 
     fn running_answer(&self, kind: OrderKind, id: &OrderName) -> OrderAnswer {
         let registry = &self.manager.registry;
-        match (registry.find_order(id), registry.find_step(id)) {
-            (Ok(Some(saved)), _) => OrderAnswer::of(kind, &saved, OrderState::Running),
-            (_, Ok(Some(step))) => OrderAnswer::of_step(kind, &step, OrderState::Running),
-            _ => OrderAnswer::refused(Some(kind), Some(id), OrderRefusal::ServiceFailed),
+        let state = OrderState::Running;
+        if let Ok(Some(saved)) = registry.find_order(id) {
+            OrderAnswer::of(kind, &saved, state)
+        } else if let Ok(Some(step)) = registry.find_step(id) {
+            OrderAnswer::of_step(kind, &step, state)
+        } else if let Ok(Some(landing)) = registry.find_landing(id) {
+            OrderAnswer::of_landing(kind, &landing, state)
+        } else {
+            OrderAnswer::refused(Some(kind), Some(id), OrderRefusal::ServiceFailed)
         }
     }
 
@@ -339,7 +377,8 @@ where
         let saved = if let Some(saved) = registry.find_order(id).map_err(Stop::failed)? {
             saved
         } else {
-            if registry.find_step(id).map_err(Stop::failed)?.is_some() {
+            let (step, landing) = (registry.find_step(id), registry.find_landing(id));
+            if step.map_err(Stop::failed)?.is_some() || landing.map_err(Stop::failed)?.is_some() {
                 return Err(other());
             }
             // What the tree starts from is saved with the order, so it stays what it is.
@@ -467,6 +506,9 @@ where
     }
 
     fn look(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+        if let Some(landing) = self.saved_landing(id)? {
+            return self.look_at_landing(landing);
+        }
         if let Some(step) = self.saved_step(id)? {
             return self.look_at_step(step);
         }
@@ -476,7 +518,7 @@ where
         if state == OrderState::Finished && shown.head.is_none() {
             shown.head = self.own_record(&shown)?.and_then(|record| record.head);
         }
-        Ok(OrderAnswer::of(OrderKind::Look, &shown, state))
+        Ok(OrderAnswer::of(OrderKind::Look, &shown, state).with_landed(self.landed(id, None)?))
     }
 
     fn state(&self, saved: &OrderRecord) -> Result<OrderState, Stop> {

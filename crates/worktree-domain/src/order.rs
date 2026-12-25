@@ -1,15 +1,64 @@
 //! Typed orders of a program: the values `worktree serve` reads, keeps and answers.
 //!
 //! `docs/orders.md` is the protocol. An order names things only through [`OrderName`] and
-//! [`CommitId`], so nothing a caller wrote reaches Git or a path outside their alphabets.
+//! [`CommitId`], so nothing a caller wrote reaches a path or an argument of Git outside their
+//! alphabets. The title and the body of a `land` are text and no name: Git gets them as a message on
+//! its standard input.
 
 use crate::WorktreeId;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
-/// Version of the order protocol, `orders/1`.
-pub const ORDER_PROTOCOL_VERSION: u64 = 1;
+/// The versions of the order protocol, `orders/1` and `orders/2`. Both are served: the second has
+/// one order more and says more in a `look`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderVersion {
+    /// The first one.
+    One,
+    /// The one with `land`.
+    Two,
+}
+
+impl OrderVersion {
+    /// How a line of the second version starts that may be longer than one of the first.
+    const START_OF_TWO: &[u8] = br#"{"version":2,"#;
+
+    /// The version a line names as `number`.
+    pub const fn of(number: u64) -> Option<Self> {
+        match number {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            _ => None,
+        }
+    }
+
+    /// The number a line and an answer name it by.
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+
+    /// The version of a line that starts with `octets`, as far as its length goes: the first one
+    /// unless they say in their one shortest form that it is the second.
+    pub fn of_line(octets: &[u8]) -> Self {
+        if octets.starts_with(Self::START_OF_TWO) {
+            Self::Two
+        } else {
+            Self::One
+        }
+    }
+
+    /// The most octets one line of it holds, its line feed included.
+    pub const fn line_limit(self) -> usize {
+        match self {
+            Self::One => 4096,
+            Self::Two => 65_536,
+        }
+    }
+}
 
 /// The service an answer names: other services speak the same protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -18,14 +67,17 @@ enum OrderService {
     Worktree,
 }
 
-/// The most octets one line of the protocol holds, its line feed included.
-pub const ORDER_LINE_LIMIT: usize = 4096;
-
 /// The owner class of a tree made on an order.
 pub const ORDER_OWNER: &str = "typed-order";
 
 /// The longest id or purpose of an order.
 const ORDER_NAME_LIMIT: usize = 64;
+
+/// The most octets the title of a `land` has.
+const TITLE_LIMIT: usize = 200;
+
+/// The most octets the body of a `land` has.
+const BODY_LIMIT: usize = 8192;
 
 /// The id or the purpose of an order: 1 to 64 lowercase letters, digits and hyphens, the first
 /// one no hyphen.
@@ -100,11 +152,15 @@ pub enum OrderKind {
     Join,
     /// Write what a join changes into a file.
     Show,
+    /// Move the base branch to the change of a join.
+    Land,
 }
 
 impl OrderKind {
-    fn parse(value: &str) -> Option<Self> {
+    /// The order `value` names in `version`.
+    fn parse(value: &str, version: Option<OrderVersion>) -> Option<Self> {
         match value {
+            "land" if version == Some(OrderVersion::Two) => Some(Self::Land),
             "make" => Some(Self::Make),
             "look" => Some(Self::Look),
             "finish" => Some(Self::Finish),
@@ -131,6 +187,12 @@ pub struct OrderMessage {
     from: Option<String>,
     #[serde(default, deserialize_with = "written")]
     tree: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    join: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "written")]
+    body: Option<String>,
 }
 
 /// A field that a line may leave out and that is a string where it stands, never `null`.
@@ -138,11 +200,10 @@ fn written<'de, D: Deserializer<'de>>(field: D) -> Result<Option<String>, D::Err
     String::deserialize(field).map(Some)
 }
 
-/// The version alone, read from a line that is not of this version.
+/// The version alone, read from a line that is no order of a served version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct OrderMessageVersion {
-    /// The version the line names.
-    pub version: u64,
+    version: u64,
 }
 
 /// One checked order.
@@ -160,6 +221,8 @@ pub enum Order {
     Join(StepOrder),
     /// Write what the join of the id changes into a file.
     Show(OrderName),
+    /// Move the base branch to the change of a join.
+    Land(LandOrder),
 }
 
 /// Where a tree is to start.
@@ -191,13 +254,69 @@ pub struct StepOrder {
     pub tree: OrderName,
 }
 
+/// A `land`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandOrder {
+    /// The caller's id, which is the key of the order.
+    pub id: OrderName,
+    /// The id of the `join`.
+    pub join: OrderName,
+    /// The first line of the commit's message: one line of 1 to 200 octets.
+    pub title: String,
+    /// What the message says below it: 1 to 8192 octets in lines.
+    pub body: Option<String>,
+}
+
+/// Whether `value` is one line with something on it.
+fn is_title(value: &str) -> bool {
+    let ends_a_line =
+        |letter: char| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}');
+    (1..=TITLE_LIMIT).contains(&value.len())
+        && !value.trim().is_empty()
+        && !value.contains(ends_a_line)
+}
+
+/// Whether `value` is made of lines that hold no control character.
+fn is_body(value: &str) -> bool {
+    (1..=BODY_LIMIT).contains(&value.len())
+        && !value.contains(|letter: char| letter.is_control() && letter != '\n')
+}
+
 impl OrderMessage {
-    /// Check every value, or give the refusal's answer.
-    pub fn check(self) -> Result<Order, Box<OrderAnswer>> {
-        let kind = OrderKind::parse(&self.order);
+    /// Check every value, or give the refusal's answer. With it comes the version the answer is of.
+    pub fn check(self) -> (OrderVersion, Result<Order, Box<OrderAnswer>>) {
+        let version = OrderVersion::of(self.version);
+        let newer = self.join.is_some() || self.title.is_some() || self.body.is_some();
+        if newer && version != Some(OrderVersion::Two) {
+            return Self::unreadable(Some(OrderMessageVersion {
+                version: self.version,
+            }));
+        }
+        let checked = self.check_as(version);
+        (version.unwrap_or(OrderVersion::One), checked)
+    }
+
+    /// The answer to a line that is no message of this form, and what it says of its version.
+    pub fn unreadable(
+        named: Option<OrderMessageVersion>,
+    ) -> (OrderVersion, Result<Order, Box<OrderAnswer>>) {
+        let version = named.map_or(Some(OrderVersion::One), |named| {
+            OrderVersion::of(named.version)
+        });
+        let refusal = match version {
+            Some(_) => OrderRefusal::OrderNotReadable,
+            // It may hold fields this one does not know.
+            None => OrderRefusal::VersionNotSupported,
+        };
+        let answer = Box::new(OrderAnswer::refused(None, None, refusal));
+        (version.unwrap_or(OrderVersion::One), Err(answer))
+    }
+
+    fn check_as(self, version: Option<OrderVersion>) -> Result<Order, Box<OrderAnswer>> {
+        let kind = OrderKind::parse(&self.order, version);
         let id = OrderName::new(self.id);
         let refuse = |refusal| Err(Box::new(OrderAnswer::refused(kind, id.as_ref(), refusal)));
-        if self.version != ORDER_PROTOCOL_VERSION {
+        if version.is_none() {
             return refuse(OrderRefusal::VersionNotSupported);
         }
         let Some(kind) = kind else {
@@ -206,6 +325,32 @@ impl OrderMessage {
         let Some(id) = id.clone() else {
             return refuse(OrderRefusal::IdNotAllowed);
         };
+        let land = (self.join, self.title, self.body);
+        if kind == OrderKind::Land {
+            return match (land, self.purpose, self.commit, self.from, self.tree) {
+                ((Some(join), Some(title), body), None, None, None, None) => {
+                    let Some(join) = OrderName::new(join) else {
+                        return refuse(OrderRefusal::IdNotAllowed);
+                    };
+                    if !is_title(&title) {
+                        return refuse(OrderRefusal::TitleNotAllowed);
+                    }
+                    if !body.as_deref().is_none_or(is_body) {
+                        return refuse(OrderRefusal::BodyNotAllowed);
+                    }
+                    Ok(Order::Land(LandOrder {
+                        id,
+                        join,
+                        title,
+                        body,
+                    }))
+                }
+                _ => refuse(OrderRefusal::OrderNotReadable),
+            };
+        }
+        if land != (None, None, None) {
+            return refuse(OrderRefusal::OrderNotReadable);
+        }
         match (kind, self.purpose, self.commit, self.from, self.tree) {
             (OrderKind::Make, Some(purpose), commit, from, None)
                 if commit.is_some() != from.is_some() =>
@@ -267,6 +412,8 @@ pub enum OrderState {
     Conflict,
     /// The file stands.
     Shown,
+    /// The base branch holds the change.
+    Landed,
 }
 
 /// Every refusal of the protocol.
@@ -363,6 +510,24 @@ pub enum OrderRefusal {
     ShowTooLarge,
     /// The file could not be written.
     JoinNotShown,
+    /// The settings do not allow a `land`.
+    LandNotAllowed,
+    /// The title is not of its form.
+    TitleNotAllowed,
+    /// The body is not of its form.
+    BodyNotAllowed,
+    /// No `join` of the id in `join` was saved.
+    JoinUnknown,
+    /// The base branch is not at the commit the `join` was built on.
+    BaseMoved,
+    /// A linked tree has the base branch checked out.
+    BaseInOtherTree,
+    /// Git holds a lock in the primary checkout, or an operation is in progress there.
+    CheckoutLocked,
+    /// A change or a file of somebody stands where the change is to be written.
+    FileInTheWay,
+    /// Git did not write the files or did not move the branch.
+    BaseNotMoved,
     /// A Git call took longer than the settings allow.
     TimeLimit,
     /// The service could not read or write its state.
@@ -384,6 +549,8 @@ pub struct OrderAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     decided: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    join: Option<OrderName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tree: Option<OrderName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kept: Option<CommitId>,
@@ -392,7 +559,11 @@ pub struct OrderAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<CommitId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tip: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landed: Option<CommitId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignored: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -411,18 +582,21 @@ impl OrderAnswer {
     /// An answer with no field that hangs on what it answers.
     fn plain(ok: bool, order: Option<OrderKind>, id: Option<&OrderName>) -> Self {
         Self {
-            version: ORDER_PROTOCOL_VERSION,
+            version: OrderVersion::One.number(),
             service: OrderService::Worktree,
             ok,
             order,
             id: id.cloned(),
             state: None,
             decided: None,
+            join: None,
             tree: None,
             kept: None,
             base: None,
             commit: None,
+            branch: None,
             tip: None,
+            landed: None,
             ignored: None,
             head: None,
             path: None,
@@ -492,10 +666,46 @@ impl OrderAnswer {
         }
     }
 
+    /// The answer that the `land` of `record` is in `state`.
+    pub fn of_landing(order: OrderKind, record: &LandRecord, state: OrderState) -> Self {
+        let landed = state == OrderState::Landed;
+        Self {
+            state: Some(state),
+            decided: (state == OrderState::Interrupted).then_some(record.commit.is_some()),
+            join: Some(record.join.clone()),
+            tree: Some(record.tree.clone()),
+            base: Some(record.base.clone()),
+            commit: record.commit.clone().filter(|_| landed),
+            branch: landed.then(|| record.branch.clone()),
+            ..Self::plain(true, Some(order), Some(&record.id))
+        }
+    }
+
     /// The same with the commit the base branch is at now.
     #[must_use]
     pub fn with_tip(mut self, tip: CommitId) -> Self {
         self.tip = Some(tip);
+        self
+    }
+
+    /// The same with the commit the change came to the base branch with, if it did.
+    #[must_use]
+    pub fn with_landed(mut self, landed: Option<CommitId>) -> Self {
+        self.landed = landed;
+        self
+    }
+
+    /// The same as an answer of `version`. The first version has no `land`, so it says nothing of
+    /// one and knows no id of one.
+    #[must_use]
+    pub fn in_version(mut self, version: OrderVersion) -> Self {
+        if version == OrderVersion::One {
+            if self.join.is_some() {
+                return Self::refused(self.order, self.id.as_ref(), OrderRefusal::IdUnknown);
+            }
+            self.landed = None;
+        }
+        self.version = version.number();
         self
     }
 
@@ -682,9 +892,157 @@ impl StepRecord {
     }
 }
 
+/// One saved `land`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandRecord {
+    /// The caller's id.
+    pub id: OrderName,
+    /// The primary checkout of the repository.
+    pub repository_root: PathBuf,
+    /// The id of the `join`.
+    pub join: OrderName,
+    /// The id of the tree the join is of.
+    pub tree: OrderName,
+    /// The first line of the commit's message.
+    pub title: String,
+    /// What the message says below it.
+    pub body: Option<String>,
+    /// The full name of the base branch when the order was saved.
+    pub branch: String,
+    /// When the order was saved; the time of its commit.
+    pub saved_at: i64,
+    /// The commit the join was built on, which the branch moves from.
+    pub base: CommitId,
+    /// The commit of the join, whose files the commit has.
+    pub taken: CommitId,
+    /// The commit, once it is made.
+    pub commit: Option<CommitId>,
+    /// Whether the branch holds it, and so the order has its answer.
+    pub ended: bool,
+}
+
+impl LandRecord {
+    /// Whether the record is of an order with the content of `order`.
+    pub fn is_of(&self, order: &LandOrder) -> bool {
+        (&self.join, &self.title, &self.body) == (&order.join, &order.title, &order.body)
+    }
+
+    /// The message of its commit: the title, an empty line and the body, with a line feed at the
+    /// end.
+    pub fn message(&self) -> String {
+        let mut message = match &self.body {
+            Some(body) => format!("{}\n\n{body}", self.title),
+            None => self.title.clone(),
+        };
+        if !message.ends_with('\n') {
+            message.push('\n');
+        }
+        message
+    }
+
+    /// The first answer, once the order has ended.
+    pub fn answer(&self, order: OrderKind) -> Option<OrderAnswer> {
+        (self.ended && self.commit.is_some())
+            .then(|| OrderAnswer::of_landing(order, self, OrderState::Landed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_landing_is_answered_as_documented() {
+        let commit = |digit: &str| CommitId::new(digit.repeat(40)).unwrap();
+        let name = |value: &str| OrderName::new(value).unwrap();
+        let line = r#"{"version":2,"order":"land","id":"change-17-landed","join":"change-17-joined","title":"feat: one","body":"Read by two.\n"}"#;
+        let (version, order) = read(line);
+        let Ok(Order::Land(order)) = order else {
+            panic!("the order is of its form");
+        };
+        assert_eq!(version, OrderVersion::Two);
+        let mut landing = LandRecord {
+            id: order.id.clone(),
+            repository_root: PathBuf::from("/r"),
+            join: order.join.clone(),
+            tree: name("change-17"),
+            title: order.title.clone(),
+            body: order.body.clone(),
+            branch: "refs/heads/main".into(),
+            saved_at: 7,
+            base: commit("a"),
+            taken: commit("b"),
+            commit: None,
+            ended: false,
+        };
+        assert!(landing.is_of(&order));
+        assert_eq!(landing.message(), "feat: one\n\nRead by two.\n");
+        let text = |answer: OrderAnswer| {
+            serde_json::to_string(&answer.in_version(OrderVersion::Two)).unwrap()
+        };
+        let start = r#"{"version":2,"service":"worktree","ok":true"#;
+        let of = format!(
+            r#""join":"change-17-joined","tree":"change-17","base":"{}""#,
+            "a".repeat(40)
+        );
+        let open = |landing: &LandRecord| {
+            text(OrderAnswer::of_landing(
+                OrderKind::Look,
+                landing,
+                OrderState::Interrupted,
+            ))
+        };
+        let decided = |word: &str| {
+            format!(
+                r#"{start},"order":"look","id":"change-17-landed","state":"interrupted","decided":{word},{of}}}"#
+            )
+        };
+        assert_eq!(open(&landing), decided("false"));
+        landing.commit = Some(commit("c"));
+        assert_eq!(open(&landing), decided("true"));
+        assert_eq!(landing.answer(OrderKind::Land), None, "no branch holds it");
+        landing.ended = true;
+        let landed = landing.answer(OrderKind::Land).unwrap();
+        assert_eq!(
+            text(landed.clone()),
+            format!(
+                r#"{start},"order":"land","id":"change-17-landed","state":"landed",{of},"commit":"{}","branch":"refs/heads/main"}}"#,
+                "c".repeat(40)
+            )
+        );
+        // The first version knows nothing of it.
+        assert_eq!(
+            serde_json::to_string(&landed.in_version(OrderVersion::One)).unwrap(),
+            r#"{"version":1,"service":"worktree","ok":false,"order":"land","id":"change-17-landed","refusal":"id-unknown"}"#
+        );
+        for (title, body, message) in [
+            ("a", None, "a\n"),
+            ("a", Some("b"), "a\n\nb\n"),
+            ("# a", Some("\n# b\n\n"), "# a\n\n\n# b\n\n"),
+        ] {
+            landing.title = title.into();
+            landing.body = body.map(str::to_owned);
+            assert_eq!(landing.message(), message);
+            assert!(!landing.is_of(&order));
+        }
+    }
+
+    #[test]
+    fn a_line_may_be_longer_where_it_says_so_first() {
+        for (start, version) in [
+            (r#"{"version":2,"order":"land""#, OrderVersion::Two),
+            (r#"{"version":1,"order":"land""#, OrderVersion::One),
+            (r#"{ "version":2,"order":"land""#, OrderVersion::One),
+            (r#"{"version":20,"order":"land""#, OrderVersion::One),
+            (r#"{"version":2"#, OrderVersion::One),
+            ("", OrderVersion::One),
+        ] {
+            assert_eq!(OrderVersion::of_line(start.as_bytes()), version, "{start}");
+        }
+        assert_eq!(OrderVersion::One.line_limit(), 4096);
+        // Six octets for each one of the longest title and body, and the rest of the line.
+        assert!(OrderVersion::Two.line_limit() > 6 * (TITLE_LIMIT + BODY_LIMIT) + 4096);
+    }
 
     #[test]
     fn a_step_is_answered_as_documented() {
@@ -773,11 +1131,16 @@ mod tests {
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    fn read(line: &str) -> (OrderVersion, Result<Order, Box<OrderAnswer>>) {
+        match serde_json::from_str::<OrderMessage>(line) {
+            Ok(message) => message.check(),
+            Err(_) => OrderMessage::unreadable(serde_json::from_str(line).ok()),
+        }
+    }
+
     fn checked(line: &str) -> Result<Order, String> {
-        serde_json::from_str::<OrderMessage>(line)
-            .map_err(|_| "unreadable".to_owned())?
-            .check()
-            .map_err(|answer| serde_json::to_string(&answer).unwrap())
+        let (version, order) = read(line);
+        order.map_err(|answer| serde_json::to_string(&answer.in_version(version)).unwrap())
     }
 
     fn make(id: &str, purpose: &str, commit: &str) -> Result<Order, String> {
@@ -836,7 +1199,9 @@ mod tests {
             r#"{"version":1.0,"order":"look","id":"a"}"#,
             r#"{"version":1,"service":"worktree","order":"look","id":"a"}"#,
         ] {
-            assert_eq!(checked(line), Err("unreadable".into()), "{line}");
+            let answer =
+                r#"{"version":1,"service":"worktree","ok":false,"refusal":"order-not-readable"}"#;
+            assert_eq!(checked(line), Err(answer.into()), "{line}");
         }
         for (line, refusal) in [
             (
@@ -876,8 +1241,29 @@ mod tests {
                 "order-unknown",
             ),
             (
-                r#"{"version":2,"order":"look","id":"a"}"#,
+                r#"{"version":3,"order":"look","id":"a"}"#,
                 "version-not-supported",
+            ),
+            (r#"{"version":1,"order":"land","id":"a"}"#, "order-unknown"),
+            (
+                r#"{"version":2,"order":"land","id":"a","join":"b"}"#,
+                "order-not-readable",
+            ),
+            (
+                r#"{"version":2,"order":"land","id":"a","join":"../b","title":"c"}"#,
+                "id-not-allowed",
+            ),
+            (
+                r#"{"version":2,"order":"land","id":"a","join":"b","title":"c\nd"}"#,
+                "title-not-allowed",
+            ),
+            (
+                r#"{"version":2,"order":"land","id":"a","join":"b","title":"c","body":"d\te"}"#,
+                "body-not-allowed",
+            ),
+            (
+                r#"{"version":2,"order":"look","id":"a","title":"b"}"#,
+                "order-not-readable",
             ),
         ] {
             let answer = checked(line).unwrap_err();
