@@ -11,7 +11,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const TITLE: &str = "feat: the change of a program";
+pub(crate) const TITLE: &str = "feat: the change of a program";
 
 /// `line` in the version of the protocol that has `land`.
 pub(crate) fn two(line: &str) -> String {
@@ -22,7 +22,7 @@ fn text(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn land(id: &str, join: &str, title: &str, body: Option<&str>) -> String {
+pub(crate) fn land(id: &str, join: &str, title: &str, body: Option<&str>) -> String {
     let body = body.map_or_else(String::new, |body| format!(r#","body":{}"#, text(body)));
     format!(
         r#"{{"version":2,"order":"land","id":"{id}","join":"{join}","title":{}{body}}}"#,
@@ -31,7 +31,7 @@ fn land(id: &str, join: &str, title: &str, body: Option<&str>) -> String {
 }
 
 /// The landing of the join of the tree `id`, named after it.
-fn land_of(id: &str) -> String {
+pub(crate) fn land_of(id: &str) -> String {
     land(
         &format!("{id}-land"),
         &format!("{id}-join"),
@@ -40,14 +40,14 @@ fn land_of(id: &str) -> String {
     )
 }
 
-fn landed(order: &str, id: &str, base: &str, commit: &str) -> String {
+pub(crate) fn landed(order: &str, id: &str, base: &str, commit: &str) -> String {
     format!(
         r#"{{"version":2,"service":"worktree","ok":true,"order":"{order}","id":"{id}-land","state":"landed","join":"{id}-join","tree":"{id}","base":"{base}","commit":"{commit}","branch":"refs/heads/main"}}"#
     )
 }
 
 /// A world whose service may land on `main`, which the primary checkout has checked out.
-fn world() -> World {
+pub(crate) fn world() -> World {
     let world = World::new();
     world.change_setting(
         "base = 'refs/remotes/origin/main'",
@@ -56,13 +56,19 @@ fn world() -> World {
     world
 }
 
-fn tip(world: &World) -> String {
+pub(crate) fn tip(world: &World) -> String {
     git(&world.repository, &["rev-parse", "refs/heads/main"])
 }
 
 /// Make a tree at the tip of the base, write `files`, remove `gone`, keep it and join it. All of
 /// it is named after `id`.
-fn joined(world: &World, caller: &mut Caller, id: &str, files: &[(&str, &str)], gone: &[&str]) {
+pub(crate) fn joined(
+    world: &World,
+    caller: &mut Caller,
+    id: &str,
+    files: &[(&str, &str)],
+    gone: &[&str],
+) {
     let made = caller.answer(&make(id, "refresh", &tip(world)));
     assert_eq!(field(&made, "state"), "made", "{made}");
     let tree = world.tree(id);
@@ -84,13 +90,13 @@ fn joined(world: &World, caller: &mut Caller, id: &str, files: &[(&str, &str)], 
 }
 
 /// The change most cases land: one file changed, one added in a new directory, one removed.
-fn change(world: &World, caller: &mut Caller, id: &str) {
+pub(crate) fn change(world: &World, caller: &mut Caller, id: &str) {
     let files = [("source", "changed\n"), ("deep/added", "added\n")];
     joined(world, caller, id, &files, &["second"]);
 }
 
 /// Every file of the primary checkout, with its mode and what it holds.
-fn files(world: &World) -> String {
+pub(crate) fn files(world: &World) -> String {
     let mut lines = Vec::new();
     let mut pending = vec![world.repository.clone()];
     while let Some(directory) = pending.pop() {
@@ -117,7 +123,7 @@ fn files(world: &World) -> String {
 }
 
 /// All a person sees of the primary checkout and of the refs.
-fn picture(world: &World) -> String {
+pub(crate) fn picture(world: &World) -> String {
     let repository = &world.repository;
     let mut seen = files(world);
     for args in [
@@ -131,12 +137,12 @@ fn picture(world: &World) -> String {
     seen
 }
 
-fn index_lock(world: &World) -> PathBuf {
+pub(crate) fn index_lock(world: &World) -> PathBuf {
     world.repository.join(".git/index.lock")
 }
 
 /// Nothing of the service stays beside the index.
-fn assert_nothing_beside_the_index(world: &World) {
+pub(crate) fn assert_nothing_beside_the_index(world: &World) {
     let left: Vec<String> = std::fs::read_dir(world.repository.join(".git"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -146,20 +152,20 @@ fn assert_nothing_beside_the_index(world: &World) {
 }
 
 /// The order `line` with `id` is refused as `name`, and nothing of the checkout or a ref changes.
-fn refused(world: &World, caller: &mut Caller, id: &str, line: &str, name: &str) {
+pub(crate) fn refused(world: &World, caller: &mut Caller, id: &str, line: &str, name: &str) {
     let before = picture(world);
     assert_eq!(caller.answer(line), two(&refusal("land", id, name)));
     assert_eq!(picture(world), before, "{name}");
 }
 
 /// The landing of the tree `id` is refused as `name`, and changes nothing.
-fn refused_landing(world: &World, caller: &mut Caller, id: &str, name: &str) {
+pub(crate) fn refused_landing(world: &World, caller: &mut Caller, id: &str, name: &str) {
     refused(world, caller, &format!("{id}-land"), &land_of(id), name);
     assert_nothing_beside_the_index(world);
 }
 
 /// The landing of the tree `id` ends as it should, with the primary checkout on the base branch.
-fn lands(world: &World, caller: &mut Caller, id: &str) -> String {
+pub(crate) fn lands(world: &World, caller: &mut Caller, id: &str) -> String {
     let base = field(&caller.answer(&look(&format!("{id}-join"))), "base");
     let answer = caller.answer(&land_of(id));
     let commit = tip(world);
@@ -537,10 +543,8 @@ pub(crate) fn moved_base() {
     let of_main = advance(&world, "of-main", "of main\n");
     refused_landing(&world, &mut caller, "t", "base-moved");
     refused_landing(&world, &mut caller, "t", "base-moved");
-    let seen = caller.answer(&two(&look("t-land")));
-    assert_eq!(field(&seen, "state"), "interrupted", "{seen}");
-    assert_eq!(field(&seen, "decided"), "true", "{seen}");
-    assert_eq!(field(&seen, "commit"), "", "{seen}");
+    // Refused by the first look, so nothing was saved.
+    assert_eq!(caller.state(&two(&look("t-land"))), "id-unknown");
     // A branch that went back would move over more than the change.
     assert_eq!(caller.state(&join("again-join", "t")), "joined");
     let again = land("again-land", "again-join", TITLE, None);
@@ -574,6 +578,10 @@ pub(crate) fn moved_base() {
     held.read_to_end(&mut Vec::new()).unwrap();
     let name = two(&refusal("land", "again-land", "base-moved"));
     assert_eq!(caller.read().unwrap(), name);
+    let seen = caller.answer(&two(&look("again-land")));
+    assert_eq!(field(&seen, "state"), "interrupted", "{seen}");
+    assert_eq!(field(&seen, "decided"), "true", "{seen}");
+    assert_eq!(field(&seen, "commit"), "", "{seen}");
     assert_eq!(tip(&world), late);
     assert_eq!(files(&world), before);
     assert_eq!(git(&world.repository, &["status", "--porcelain"]), "");
@@ -711,7 +719,7 @@ pub(crate) fn late_change() {
         .unwrap();
     let mut caller = world.call(&service);
     caller.send(&land_of("t")).unwrap();
-    for call in ["the check", "the change"] {
+    for call in ["the look", "the check", "the change"] {
         let mut held = at_the_gate(&gate);
         if call == "the change" {
             write(&world.repository.join("source"), "of somebody\n");
@@ -857,28 +865,24 @@ pub(crate) fn changed_before_the_lock() {
             git(repository, &["switch", "--quiet", "main"]);
         }
         let gate = TcpListener::bind("127.0.0.1:0").unwrap();
-        // Each look asks once whether the branch holds the change, and has read the branch by then.
+        // The commit is made when nothing refused the order, and before the lock is taken.
         let service = world
-            .start("wait:-n", Some(gate.local_addr().unwrap()))
+            .start("wait:commit-tree", Some(gate.local_addr().unwrap()))
             .unwrap();
         let mut caller = world.call(&service);
         caller.send(&land_of("t")).unwrap();
-        let (mut before, mut moved) = (String::new(), String::new());
-        for look in ["the first", "the one under the lock"] {
-            let mut held = at_the_gate(&gate);
-            let first = look == "the first";
-            assert_eq!(index_lock(&world).exists(), !first, "{somebody}, {look}");
-            if first && somebody == "commits" {
-                advance(&world, "of-main", "of main\n");
-            } else if !first && somebody == "takes the branch away" {
-                let other = world.base().join("other");
-                let path = other.to_str().unwrap();
-                git(repository, &["worktree", "add", "--quiet", path, "main"]);
-            }
-            (before, moved) = (files(&world), tip(&world));
-            held.shutdown(Shutdown::Write).unwrap();
-            held.read_to_end(&mut Vec::new()).unwrap();
+        let mut held = at_the_gate(&gate);
+        assert!(!index_lock(&world).exists(), "{somebody}");
+        if somebody == "commits" {
+            advance(&world, "of-main", "of main\n");
+        } else {
+            let other = world.base().join("other");
+            let path = other.to_str().unwrap();
+            git(repository, &["worktree", "add", "--quiet", path, "main"]);
         }
+        let (before, moved) = (files(&world), tip(&world));
+        held.shutdown(Shutdown::Write).unwrap();
+        held.read_to_end(&mut Vec::new()).unwrap();
         let refused = two(&refusal("land", "t-land", name));
         assert_eq!(caller.read().unwrap(), refused, "{somebody}");
         assert_eq!(files(&world), before);
@@ -991,7 +995,7 @@ pub(crate) fn programs() {
 }
 
 /// How many commits with the title of the landing of `id` the repository holds.
-fn commits_of(world: &World, id: &str) -> usize {
+pub(crate) fn commits_of(world: &World, id: &str) -> usize {
     let repository = &world.repository;
     let format = "--batch-check=%(objecttype) %(objectname)";
     let objects = git(repository, &["cat-file", "--batch-all-objects", format]);
@@ -1007,7 +1011,7 @@ fn commits_of(world: &World, id: &str) -> usize {
 }
 
 /// Look until nothing runs for the landing of `id` any more.
-fn settled(caller: &mut Caller, id: &str) -> String {
+pub(crate) fn settled(caller: &mut Caller, id: &str) -> String {
     let patience = Instant::now() + PATIENCE;
     loop {
         let answer = caller.answer(&two(&look(&format!("{id}-land"))));
@@ -1059,7 +1063,7 @@ pub(crate) fn kills() {
 }
 
 /// Kill the service of `world` at `step` of the landing of `id`.
-fn killed(world: &World, step: &str, id: &str) {
+pub(crate) fn killed(world: &World, step: &str, id: &str) {
     let service = world.start(step, None).unwrap();
     assert_eq!(world.call(&service).ask(&land_of(id)), None, "{step}");
     service.ended();

@@ -55,9 +55,12 @@ pub(crate) const WHOLE_INDEX: [&str; 4] = [
     "core.sparseCheckout=false",
 ];
 
+/// The directory of the indexes with which an order looks at the primary checkout.
+pub(crate) const LOOKS: &str = "looks";
+
 /// Remove the copies an earlier service left when it was killed.
 pub(crate) fn clear_copies(directory: &Path) -> Result<(), Refusal> {
-    for copies in [COPIES, KEEP_FILES] {
+    for copies in [COPIES, KEEP_FILES, LOOKS] {
         remove_directory(&directory.join(copies)).map_err(|error| copy_failed(&error))?;
     }
     Ok(())

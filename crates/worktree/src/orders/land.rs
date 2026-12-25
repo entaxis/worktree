@@ -2,7 +2,8 @@
 //!
 //! A `land` makes one commit with the files and the parent of the join's commit and a text of the
 //! caller, and moves the base branch to it, from that parent alone. Everything the commit is made
-//! from is saved with the order, so the order ends with one commit however often it is sent. The
+//! from is saved with the order, so the order ends with one commit however often it is sent. An
+//! order is saved once nothing that stands refuses it, so one that is refused leaves nothing. The
 //! adapter brings the files and the branch along together, or leaves both as they were.
 
 use super::work::{Author, NewCommit, WorkPort, used_otherwise};
@@ -27,8 +28,8 @@ pub const FILE_IN_THE_WAY: &str = "file-in-the-way";
 /// Refusal code of a file of the service beside the index that cannot be read or written.
 pub const LANDING_FILES_FAILED: &str = "landing-files-failed";
 
-/// A branch to be moved.
-#[derive(Debug)]
+/// A branch to be moved to a commit that has the files of another one.
+#[derive(Debug, Clone, Copy)]
 pub struct LandRequest<'a> {
     /// The primary checkout of the repository.
     pub repository: &'a Path,
@@ -40,8 +41,8 @@ pub struct LandRequest<'a> {
     pub branch: &'a str,
     /// The commit it moves from.
     pub from: &'a CommitId,
-    /// The commit it moves to, whose one parent is `from`.
-    pub to: &'a CommitId,
+    /// A commit that a ref holds, with the files the branch moves to.
+    pub files: &'a CommitId,
 }
 
 /// The Git calls that bring a commit to the base branch.
@@ -59,12 +60,21 @@ pub trait LandPort: Send + Sync {
     ) -> Result<Option<CommitId>, Refusal>;
     /// Make `commit` with the files of the commit `taken`. Nothing holds it yet.
     fn land_commit(&self, commit: &NewCommit<'_>, taken: &CommitId) -> Result<CommitId, Refusal>;
-    /// Move a branch, and the files of the primary checkout where that has it checked out. The
-    /// same request goes on after a kill, and one that has ended changes nothing.
+    /// Take back what a killed [`move_branch`](Self::move_branch) to the commit `to` left in the
+    /// primary checkout, unless the branch moved. Where nothing is left, this changes nothing.
+    ///
+    /// Starts no program that a setting names, so no setting refuses it.
+    fn take_back(&self, request: &LandRequest<'_>, to: &CommitId) -> Result<(), Refusal>;
+    /// Refuse what would refuse the move as things stand. Writes and locks nothing in the
+    /// repository.
+    fn require_movable(&self, request: &LandRequest<'_>) -> Result<(), Refusal>;
+    /// Move a branch to the commit `to`, whose one parent is the commit it moves from, and the files
+    /// of the primary checkout where that has it checked out. Nothing of an earlier call for the
+    /// request is left there.
     ///
     /// With a refusal the branch and the files are what they were, except where what the refusal
     /// is about keeps the files from going back: then the checkout stays locked for this request.
-    fn move_branch(&self, request: &LandRequest<'_>) -> Result<(), Refusal>;
+    fn move_branch(&self, request: &LandRequest<'_>, to: &CommitId) -> Result<(), Refusal>;
 }
 
 impl Stop {
@@ -85,6 +95,14 @@ where
 {
     pub(super) fn land(&self, order: &LandOrder) -> Result<OrderAnswer, Stop> {
         if !self.land {
+            // What an earlier service was allowed to begin goes back all the same.
+            let begun = self
+                .saved_landing(&order.id)?
+                .filter(|saved| saved.is_of(order) && !saved.ended);
+            if let Some(begun) = begun {
+                let _turn = self.turn(&order.id)?;
+                self.take_back(&begun)?;
+            }
             return Err(Stop::because(
                 OrderRefusal::LandNotAllowed,
                 "land-not-in-settings",
@@ -96,25 +114,21 @@ where
         }
         let _turn = self.turn(&order.id)?;
         // Another connection may have ended the order since it was read.
-        let mut saved = self.landing(order)?;
-        if let Some(answer) = saved.answer(OrderKind::Land) {
+        let landing = self.landing(order)?;
+        if let Some(answer) = landing.answer(OrderKind::Land) {
             return Ok(answer);
         }
-        if saved.branch != self.base.as_str() {
+        self.take_back(&landing)?;
+        if landing.branch != self.base.as_str() {
             return Err(Stop::because(
                 OrderRefusal::BaseMoved,
                 "base-is-another-branch",
                 "the settings name another base branch than when the order was saved",
             ));
         }
-        // Without a commit no try has begun, so there is nothing to go on with.
-        let held = match &saved.commit {
-            Some(_) => None,
-            None => self.landed(&saved.join, None)?,
-        };
-        let commit = match held {
-            Some(held) => held,
-            None => self.bring(&saved)?,
+        let (mut saved, commit) = match self.landed(&landing.join, None)? {
+            Some(held) => (self.save(order, &landing)?, held),
+            None => self.bring(order, &landing)?,
         };
         self.manager
             .registry
@@ -129,41 +143,85 @@ where
         ))
     }
 
-    /// Make the commit of `saved` and move the branch to it, and return the commit with which the
-    /// branch holds the change then.
-    fn bring(&self, saved: &LandRecord) -> Result<CommitId, Stop> {
+    /// Make the commit of `landing` and move the branch to it. Returns what was saved for `order`,
+    /// and the commit with which the branch holds the change then.
+    fn bring(
+        &self,
+        order: &LandOrder,
+        landing: &LandRecord,
+    ) -> Result<(LandRecord, CommitId), Stop> {
         // The files come into the primary checkout, so a filter may be no file of it either.
         self.require_filters(&self.repository)
             .map_err(Stop::not_landed)?;
-        let commit = self.commit_of(saved)?;
-        let moved = self.manager.git.move_branch(&LandRequest {
-            repository: &self.repository,
-            id: &saved.id,
-            author: &self.work.author,
-            branch: &saved.branch,
-            from: &saved.base,
-            to: &commit,
-        });
-        match moved {
-            Ok(()) => Ok(commit),
-            // Somebody else may have brought the change there first.
-            Err(refusal) if refusal.code == BASE_MOVED => self
-                .landed(&saved.join, None)?
-                .ok_or_else(|| Stop::not_landed(refusal)),
-            Err(refusal) => Err(Stop::not_landed(refusal)),
+        let git = &self.manager.git;
+        if let Err(refusal) = git.require_movable(&self.request(landing)) {
+            let held = self.brought_by_others(landing, refusal)?;
+            return Ok((self.save(order, landing)?, held));
+        }
+        let saved = self.save(order, landing)?;
+        let commit = self.commit_of(&saved)?;
+        match git.move_branch(&self.request(&saved), &commit) {
+            Ok(()) => Ok((saved, commit)),
+            Err(refusal) => {
+                let held = self.brought_by_others(&saved, refusal)?;
+                Ok((saved, held))
+            }
         }
     }
 
-    /// The saved landing of `order`, saved now when its id is new.
+    /// The commit with which the branch holds the change of `landing`, when somebody else brought it
+    /// there first and `refusal` says no more than that.
+    fn brought_by_others(&self, landing: &LandRecord, refusal: Refusal) -> Result<CommitId, Stop> {
+        let held = if refusal.code == BASE_MOVED {
+            self.landed(&landing.join, None)?
+        } else {
+            None
+        };
+        held.ok_or_else(|| Stop::not_landed(refusal))
+    }
+
+    /// The branch to be moved for `landing`.
+    fn request<'a>(&'a self, landing: &'a LandRecord) -> LandRequest<'a> {
+        LandRequest {
+            repository: &self.repository,
+            id: &landing.id,
+            author: &self.work.author,
+            branch: &landing.branch,
+            from: &landing.base,
+            files: &landing.taken,
+        }
+    }
+
+    /// Take back what a killed try for `landing` left. Without a commit none has begun.
+    fn take_back(&self, landing: &LandRecord) -> Result<(), Stop> {
+        match &landing.commit {
+            Some(commit) => self
+                .manager
+                .git
+                .take_back(&self.request(landing), commit)
+                .map_err(Stop::not_landed),
+            None => Ok(()),
+        }
+    }
+
+    /// The landing of `order`: the saved one, or the one it is saved as when nothing refuses it.
     fn landing(&self, order: &LandOrder) -> Result<LandRecord, Stop> {
         let registry = &self.manager.registry;
-        let saved = match registry.find_landing(&order.id).map_err(Stop::failed)? {
-            Some(known) => known,
-            None => registry
-                .save_landing(&self.new_landing(order)?)
-                .map_err(Stop::failed)?
-                .ok_or_else(used_otherwise)?,
-        };
+        match registry.find_landing(&order.id).map_err(Stop::failed)? {
+            Some(saved) => self.own(order, saved),
+            None => self.new_landing(order),
+        }
+    }
+
+    /// Save `landing` for `order` unless it is saved, and return what is saved.
+    fn save(&self, order: &LandOrder, landing: &LandRecord) -> Result<LandRecord, Stop> {
+        let registry = &self.manager.registry;
+        let saved = registry.save_landing(landing).map_err(Stop::failed)?;
+        self.own(order, saved.ok_or_else(used_otherwise)?)
+    }
+
+    /// `saved`, unless its id was used for anything else than `order`.
+    fn own(&self, order: &LandOrder, saved: LandRecord) -> Result<LandRecord, Stop> {
         if saved.repository_root != self.repository {
             return Err(Stop::because(
                 OrderRefusal::IdTaken,
@@ -257,7 +315,13 @@ where
         }
         let tip = match tip {
             Some(tip) => tip.clone(),
-            None => self.base_tip()?,
+            None => match self.base_tip() {
+                // A branch that is not there holds nothing.
+                Err(Stop::Refused(_, refusal)) if refusal.code == "revision-not-found" => {
+                    return Ok(None);
+                }
+                tip => tip?,
+            },
         };
         let git = &self.manager.git;
         git.first_on(&self.repository, &commits, &tip)

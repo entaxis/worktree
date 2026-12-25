@@ -302,14 +302,14 @@ the base branch or not:
   commit, and a `join` with the kept commit it takes. A `make`, a `keep` and a `join` never share an id.
 - Their first answers are `kept`, `joined` and `conflict`. After a refusal the order stays open, `look` says
   `interrupted`, and the same order tries again. `start-unknown`, `tree-unknown` and `nothing-kept` come
-  before anything is saved, and leave the id free. So do `land-not-allowed`, `join-unknown`, `join-not-ready`
-  and `join-in-conflict`.
-- `land` is saved before the service acts, with the `join`, the title, the body, the time, the base branch and
-  the two commits it takes from the `join`. Its id is one nobody used, like that of every order. Its first
-  answer is `landed`.
-- A refused `land` stays open like any other saved order: it moves the branch later when it is sent again and
-  nothing stands against it any more. After `base-moved` that happens when the branch is at `base` again, so a
-  caller that joins anew does not send the old one again.
+  before anything is saved, and leave the id free. So does every refusal of a new `land` for what the service
+  finds when it looks: it leaves no saved order and no commit, and `look` says `id-unknown`.
+- `land` is saved once nothing refuses it and before the service acts, with the `join`, the title, the body, the
+  time, the base branch and the two commits it takes from the `join`. Its id is one nobody used, like that of every
+  order. Its first answer is `landed`.
+- A saved `land` that is refused stays open like any other saved order. Saved or not, a refused `land` moves the
+  branch later when it is sent again and nothing stands against it any more. After `base-moved` that happens when
+  the branch is at `base` again, so a caller that joins anew does not send the old one again.
 - A refusal is not the end of a saved order, and it has changed no branch and no file of the primary checkout;
   [Land](#land) names the one case in which files still have to go back. A refused `make` can leave a tree
   that is half made, and a refused `finish` an archive, with the one before it set aside; the same order goes
@@ -346,9 +346,8 @@ the base branch or not:
 
 `finish` refuses a live lease and a Git lock, writes an archive of whatever only the tree holds, changes
 and ignored files included, and marks the tree finished. It deletes nothing. The tree is removed by
-`worktree gc`, which an operator applies. A finished tree does not count among the `trees`, so nothing in the
-service bounds how many finished trees stand and how much of the disk they take: an operator runs `worktree gc` from
-time to time.
+`worktree gc`, which an operator applies. A finished tree does not count among the `trees` and stays on the disk
+until the operator removes it, so an operator runs `worktree gc` from time to time.
 
 It is `worktree finish --archive` with two differences:
 
@@ -561,8 +560,9 @@ fn main() {
 
 `land` brings the change of a `join` to the base branch. The service checks nothing of what the change does:
 whoever sends the order had that checked and read before. The order is refused as `land-not-allowed` unless the
-settings say `land = true`, and then nothing is looked at. The service knows one right alone, so with that setting
-every caller it accepts can land what it kept and joined.
+settings say `land = true`, and then nothing of the repository is looked at, but for what a killed `land` of the
+same id left: that goes back first. The service knows one right alone. An operator who sets `land = true` gives it
+to every program that holds the certificate of the service.
 
 It makes a new commit with the files and the only parent of the join's commit. The commit of the `join` stays
 what it was, held by its ref. A new one is made because its text can name who read the change, which nobody
@@ -579,7 +579,7 @@ knows before the `join` has ended.
   the commit of the `join`, the order is `landed` with that commit, as `look` names it. It makes no commit, moves
   nothing and looks at no file. The branch can have gone on since.
 - The branch is `base` of the settings as it was when the order was saved. With another one in the settings by
-  now the order is `base-moved`, and what a kill left of it stays until the settings name that branch again.
+  now the order is `base-moved`.
 - `land` looks at no tree. It works as well when the tree of the `join` is finished, gone or on lease.
 - No session holds a lease on the primary checkout: `worktree` gives leases on managed trees alone. So no lease
   stops a `land`. What a person works on there is seen by its changes and by Git's locks.
@@ -606,35 +606,50 @@ are looked at as for a `make`, and one with a command in the primary checkout is
 
 The files come first, then the index, then the branch, and each only when the one before is done. When one of them
 fails the service takes the files back, and the order is refused with the branch and the files as they were.
-It takes back what it wrote and nothing else, and knows that by the content: a file of the change that holds what
-the new commit has there, or the beginning of it. A file that somebody changed meanwhile stays as it is, and the order
+The way back starts no filter and needs neither a setting nor a commit: before the first file is written, the index
+as it was, the old files of the change and the new ones stand in the directory `worktree-land` beside the index.
+The service takes back what it wrote and nothing else, and knows that by the content: a file of the change that
+holds what the new commit has there, or the beginning of it. A file that somebody changed meanwhile stays as it is, and the order
 is `file-in-the-way`. A file in the place of an old one of the commit is then left there, and `git status` shows
 it as a change.
 
-From before the first look at the files until all agrees the service holds Git's lock on the index of the primary
-checkout, the file `index.lock` in the Git directory of the repository. A `git commit`, `git add` or `git switch` of
-a person ends meanwhile with `Unable to create '…/index.lock': File exists`. The file says whose it is:
+Meanwhile the service holds Git's lock on the index of the primary checkout, the file `index.lock` in the Git
+directory of the repository. A `git commit`, `git add` or `git merge` of a person ends then with
+`Unable to create '…/index.lock': File exists`. The file says whose it is:
 
 ```text
 worktree land change-17-landed
 files are being written
+index 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 ```
 
-The second line stands there once files may have been written. A program that writes in the checkout without Git is
+The second and the third line stand there while files may be on their way. The third one is the SHA-256 of the index
+as it was. A program that writes in the checkout without Git is
 not kept away. One that writes a file in the short time between the look and the write can meet Git there: Git
 looks once more at a file it knows, and at one that is new to it unless it is ignored.
 
-What is known without the lock refuses the order before the service asks for it: the form of the order, `land` in
-the settings, the `join`, `base-moved`, `base-in-other-tree`, an operation in progress, and a change with a link or
-a submodule. So such an order keeps nobody from working, however often it is sent, and is refused by the same name
-while somebody else holds the lock. Where the branch is, the service looks again under the lock. `file-in-the-way`
-is known only under it: a program that sends such an order again and again is in the way of a person each time, and
-better waits until the file is gone.
+The service looks at everything that can refuse the order before it takes the lock, and once more under it. So an
+order that is refused locks nothing, however often it is sent, unless something changed between the two looks.
+
+Git takes no lock on the index for `git switch -c <new>`, `git checkout -b <new>` and `git branch -m`, so a person can
+leave the base branch while the files are written. The service looks at what is checked out right before the branch
+moves and right after:
+
+- The person has a new branch: the files and the index go back to the old commit, where that branch is. The base
+  branch moves alone, and the order is `landed`.
+- A linked tree has the base branch by then: the files go back, and the order is `base-in-other-tree`.
+- The base branch has another name by then: the files go back, and the order is `base-moved`.
+
+What a person starts between that look and the move is not seen. A linked tree that takes the base branch then, or a
+new branch that is made then, keeps files of another commit than its own, and `git status` there lists the change.
+`git restore --staged --worktree .` brings the files to the branch, and with them whatever else is changed there.
 
 After a kill the same order goes on: it knows its own lock, takes back what the first try wrote, and starts
-again with the same commit, or finds the branch moved and only takes the lock away. If it is refused then, all
-is as it was before the first try. Where taking files back fails, for example on a full disk, the lock stays and
-the same order tries again.
+again with the same commit, or finds the branch moved and only takes the lock away. The files go back before
+anything refuses the order, `land-not-allowed` included, so all is then as it was before the first try. Where taking
+files back fails, for example on a full disk, or the kept index is not the one the lock names, the order is
+`service-failed`, the lock stays and the same order tries again. The standard error of the service says why, also
+when a lock could not be taken away.
 
 ### When the service does not come back
 
@@ -644,8 +659,9 @@ states. `git log` never shows half a change, because the branch moves last.
 | The branch is at | A person sees | Meaning |
 | --- | --- | --- |
 | the old commit | `index.lock` with one line | No file was changed. |
-| the old commit | `index.lock` with two lines; `git status` may list files of the change as modified, deleted or untracked, or list all of them as staged | The files are on their way to the new commit. |
+| the old commit | `index.lock` with three lines; `git status` may list files of the change as modified, deleted or untracked, or list all of them as staged | The files are on their way to the new commit. |
 | the new commit | `index.lock`, and nothing of the change in `git status` | All is done but the lock. |
+| the new commit | `index.lock` with three lines, and the primary checkout on a new branch at the old commit | The branch has moved. The files of the checkout are on their way back. |
 
 Until the lock is gone, Git refuses every command that writes the index. The best repair is the service itself:
 start it and send the same order again. `look` with its id says `interrupted` until then.
@@ -653,10 +669,11 @@ start it and send the same order again. `look` with its id says `interrupted` un
 By hand, with no service and no Git process at work in the repository:
 
 1. Read `index.lock`. When its first line does not name a `land`, it is not of this service.
-2. When the branch is at the new commit, delete `index.lock` and whatever beside it has a name that starts with
-   `worktree-land`. It is done.
-3. Otherwise delete the same, and look at `git status`. What it lists is the change of the order and whatever
-   somebody had changed before. `git show --stat <commit>` with the commit of the `join` names the files of the
+2. When the checkout is on the base branch and that is at the new commit, or when the file has one line, delete
+   `index.lock` and whatever beside it has a name that starts with `worktree-land`. It is done.
+3. Otherwise the files go back. When `worktree-land/before` is there and `sha256sum` says the third line of the lock
+   of it, move it to the place of the file `index`: what somebody had staged is in it. Then delete the same as in
+   step 2, and look at `git status`. `git show --stat <commit>` with the commit of the `join` names the files of the
    change. The service began only when these files were as in the old commit, so
    `git restore --source=HEAD --staged --worktree -- <file>` brings such a file back, and a new one is deleted.
    Every other file is somebody's.
@@ -694,8 +711,9 @@ The commit of each ended `keep` and `join` is held by a ref of the service in th
 - `commits` counts every ref below `refs/worktree-orders/`, conflicts included and whoever made it, and the
   `keep` and `join` being carried out. The service deletes none. An operator makes a place with
   `git update-ref -d refs/worktree-orders/<id>`.
-- The commit of a `land` gets no such ref and does not count: the base branch holds it. Between the commit and the
-  move nothing does. A `git gc` that takes it then costs nothing, because the same order makes the same commit again.
+- The commit of a `land` gets no such ref and does not count: the base branch holds it. The service makes it only
+  when nothing refuses the order, and between the commit and the move nothing holds it. A `git gc` that takes it then
+  costs nothing, because the same order makes the same commit again.
 
 ## What runs on the machine
 
@@ -779,11 +797,11 @@ order's time as its creation time; only a record with both is the order's own.
 | `show` wrote its file | a file without a saved answer | writes the same file and saves the answer |
 | `land` was saved | perhaps a commit no ref holds | makes the commit, which is the same one |
 | the commit of a `land` was saved | perhaps `index.lock`, no file changed | makes it again if it is gone, and moves files and branch |
-| `land` began with the files | `index.lock` with its second line, some or all files and perhaps the index of the new commit | takes them back, looks again, and moves files and branch |
+| `land` began with the files | `index.lock` with its three lines, some or all files and perhaps the index of the new commit | takes them back, looks again, and moves files and branch |
 | `land` moved the branch | branch, index and files at the new commit, perhaps `index.lock` | takes the lock away and saves the answer |
 
-What a killed `keep` or `finish` left in `worktree/orders/keeping/` and `worktree/orders/keep-files/` is
-deleted at the next start of the service.
+What a killed `keep`, `finish` or `land` left in `worktree/orders/keeping/`, `worktree/orders/keep-files/` and
+`worktree/orders/looks/` is deleted at the next start of the service.
 
 A tree is made when its record says so, and nothing in the tree says it instead: not that Git marks it as
 locked, nor that it does not.

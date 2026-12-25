@@ -366,13 +366,19 @@ and touch no file there. The row of a `make` holds the parent of everything kept
 tree that takes a conflict is the base of that join.
 
 A `land` has a row of its own (`orders/land.rs`), which holds the text and the two commits it takes from the
-join. The desk makes the commit, saves its id and lets `LandPort` move the base branch; the adapter does that in
-`landing.rs`. Where the primary checkout has the branch checked out, the files come first, then the index, then
-the ref, so the branch never goes back. What the refs say is looked at first, and again once the service holds
-Git's own `index.lock`, which it does from the first look at the files on. The line in that file names the order
-and says whether files may have been written, so after a kill the same order knows its lock and takes back
-what the first try wrote, by content, before it looks again. Git's `read-tree -m -u` writes the files with an index
-beside that of the checkout; what it would write over without a word, a file Git ignores, is looked for before.
+join. The desk first lets `LandPort` take back what a killed try left (`take_back`), so whatever refuses the order
+finds the checkout as it was. It then asks whether anything stands against the move (`require_movable`), which writes
+and locks nothing in the repository, and only then saves the row, makes the commit, saves its id and lets the port
+move the base branch (`move_branch`). The adapter does that in `landing.rs`. It looks at everything again once it
+holds Git's own `index.lock`. Where the primary checkout has the branch checked out, the files come first, then the
+index, then the ref, so the branch never goes back. The index, the old files and the new ones stand whole beside
+the index of the checkout before the lock says that files are written, with the digest of that index. The way back
+needs these alone: it runs no filter and no `checkout-index`, tells the files of the service by their content, and
+puts the index back last. The lock says that the files agree again before anything it needs is removed. `HEAD` is
+looked at right before the ref moves and right after, because Git switches to a new branch without the lock on the
+index; the service cannot hold `HEAD.lock` itself, since Git takes it to move the branch `HEAD` names. Git's
+`read-tree -m -u` writes the files with an index beside that of the checkout; what it would write over without a
+word, a file Git ignores, is looked for before.
 `Orders::lock` tells a Git that outlived the service, as for a creation.
 
 A `show` of files has no row: the commit its `from` left stays what it is. The adapter reads the trees of that commit

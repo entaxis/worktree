@@ -14,6 +14,8 @@ mod files;
 mod guard;
 #[path = "orders/land.rs"]
 mod land;
+#[path = "orders/landing.rs"]
+mod landing;
 #[path = "orders/work.rs"]
 mod work;
 
@@ -201,6 +203,74 @@ const CASES: &[(&str, fn())] = &[
         "git_that_still_writes_a_landing_is_not_doubled",
         land::still_writing,
     ),
+    (
+        "a_kill_on_the_way_back_loses_nothing",
+        landing::killed_twice,
+    ),
+    (
+        "a_copy_of_the_index_that_is_not_whole_is_refused",
+        landing::copy_not_whole,
+    ),
+    (
+        "a_file_cut_on_the_way_back_goes_back_whole",
+        landing::cut_on_the_way_back,
+    ),
+    (
+        "the_files_are_back_before_land_is_off",
+        landing::back_with_land_off,
+    ),
+    (
+        "the_files_are_back_before_a_filter_is_refused",
+        landing::back_with_a_filter,
+    ),
+    (
+        "the_files_are_back_without_their_filter",
+        landing::back_with_another_filter,
+    ),
+    (
+        "the_files_are_back_before_the_base_is_another",
+        landing::back_with_another_base,
+    ),
+    (
+        "the_files_are_back_before_no_commit_is_made",
+        landing::back_without_a_commit,
+    ),
+    (
+        "a_branch_made_during_a_landing_keeps_its_files",
+        landing::switched,
+    ),
+    (
+        "a_long_path_goes_back_or_is_not_written",
+        landing::long_path,
+    ),
+    (
+        "a_lock_that_stays_is_told_to_the_operator",
+        landing::lock_that_stays,
+    ),
+    (
+        "a_landing_with_a_file_in_the_way_locks_nothing",
+        landing::no_lock_for_a_refusal,
+    ),
+    ("a_refused_landing_leaves_nothing", landing::leaves_nothing),
+    (
+        "the_locks_count_for_a_base_checked_out_nowhere",
+        landing::locks_beside_the_branch,
+    ),
+    (
+        "a_missing_or_marked_file_is_in_the_way",
+        landing::missing_or_marked,
+    ),
+    ("a_landing_writes_files_alone", landing::no_files_alone),
+    (
+        "the_attributes_of_a_landing_are_its_own",
+        landing::attributes,
+    ),
+    ("a_landing_needs_no_tree", landing::tree_gone),
+    ("a_person_repairs_a_killed_landing", landing::by_hand_alone),
+    ("a_commit_git_gc_took_is_made_again", landing::commit_gone),
+    ("a_landing_at_its_time_limit_goes_back", landing::time_limit),
+    ("the_id_of_a_landing_is_no_start", landing::id_of_a_landing),
+    ("a_landing_takes_every_name", landing::strange_names),
     ("a_program_reads_files_of_a_commit", files::whole_way),
     ("files_are_read_where_an_order_left_them", files::starts),
     ("a_list_of_files_is_held_to_its_form", files::forms),
@@ -342,12 +412,16 @@ fn stand_in(args: &[OsString]) -> ExitCode {
             kill_the_service();
         }
         "dies" if args.iter().any(|arg| arg == when) => kill_the_service(),
-        "half-written"
+        "half-written" | "stuck-half-written"
             if ["read-tree", "-n"].map(|word| args.iter().any(|arg| arg == word))
                 == [true, false] =>
         {
             leave_half_written(args);
-            kill_the_service();
+            if what == "half-written" {
+                kill_the_service();
+            } else {
+                wait_for_the_test();
+            }
         }
         "fill" => {
             let (word, kind) = when.split_once(':').unwrap();

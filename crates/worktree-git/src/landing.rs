@@ -1,24 +1,28 @@
 //! Moving the base branch to a commit, and the files of the primary checkout with it.
 //!
 //! The files come first and the branch last, as in a fast-forward merge of Git's own, so the branch
-//! never has to go back. From the first look at the files to the last step the service holds the lock
-//! Git itself takes on an index, the file `index.lock`, with a line in it that names the order: no
-//! Git command of somebody else changes the index, commits or switches meanwhile, and after a kill
-//! the same order knows its own lock again and what it may find. What the refs and the two commits
-//! say is looked at before, so a refusal that needs no lock keeps nobody from working, and the refs
-//! are looked at again under it.
+//! never has to go back. All that can refuse an order is looked at before anything is written or
+//! locked, and once more under the lock Git itself takes on an index, the file `index.lock`: no Git
+//! command of somebody else changes the index, commits or merges while it stands. A line in it names
+//! the order, so after a kill the same order knows its own lock again.
 //!
 //! Git writes the files, with an index of the service beside the one of the checkout. It looks at
-//! nothing Git ignores, so what stands in the way is looked for here first. When the files or the
-//! branch cannot be brought to the commit, only what the service wrote is taken back: a file that
-//! holds the beginning of what the commit has there, or all of it. Everything else is somebody's.
+//! nothing Git ignores, so what stands in the way is looked for here first. Before the first file is
+//! written, the index, the old files and the new ones stand beside the index of the checkout, whole
+//! and on the disk, and the lock says so. The way back needs nothing else. Only what the service
+//! wrote is taken back: a file that holds the beginning of what the commit has there, or all of it.
+//! Everything else is somebody's.
+//!
+//! Git lets a person leave the branch for a new one while the index is locked, so what is checked
+//! out is looked at again right before the branch moves and right after.
 
 use crate::beneath::{Beneath, Reach, open_file, unreadable, walk};
 use crate::creation::CreationLock;
+use crate::digest::hash_reader;
 use crate::process::{self, Input, fed};
 use crate::work::{
-    WHOLE_INDEX, commit_tree, git_in, not_understood, object_id, private_directory, ref_lock,
-    remove_directory,
+    LOOKS, WHOLE_INDEX, commit_tree, git_in, not_understood, object_id, private_directory,
+    ref_lock, remove_directory,
 };
 use crate::{ProcessGit, path_from_git_bytes};
 use b10x_worktree::land::{
@@ -42,6 +46,11 @@ const WORK: &str = "worktree-land";
 const INDEX: &str = "index";
 const INDEX_LOCK: &str = "index.lock";
 const HEAD_LOCK: &str = "HEAD.lock";
+/// What stands in the directory of the service: the index as it was, the old files by their number
+/// in the change, and the new ones by their path.
+const BEFORE: &str = "before";
+const OLD: &str = "old";
+const NEW: &str = "new";
 /// The branch and the index are on the disk as well before an answer says so.
 const DURABLE_MOVE: [&str; 2] = ["-c", "core.fsync=committed,loose-object,reference,index"];
 /// The longest lock file that is read. One of the service is much shorter.
@@ -70,13 +79,17 @@ struct Change {
     new: Option<Entry>,
 }
 
-/// What differs between the commits of `request`. The new files are files, whatever else a tree of
-/// Git can hold.
+/// What differs between the old commit and the new files of `request`. Those are files, whatever
+/// else a tree of Git can hold.
 fn changes(request: &LandRequest<'_>) -> Result<Vec<Change>, Refusal> {
     let mut command = git_in(request.repository);
     command
         .args(["diff-tree", "-r", "-z", "--raw", "--no-abbrev"])
-        .args(["--no-renames", request.from.as_str(), request.to.as_str()]);
+        .args([
+            "--no-renames",
+            request.from.as_str(),
+            request.files.as_str(),
+        ]);
     let listing = ProcessGit::finished(&mut command)?;
     let mut fields = listing
         .split(|octet| *octet == 0)
@@ -198,64 +211,86 @@ fn begins(file: File, whole: File) -> IoResult<bool> {
     }
 }
 
-/// Copy an index to `to`, with its time: whether a file changed since an index was written, Git
-/// tells by that time too.
+/// Copy the index at `from` to `to`, with its time: whether a file changed since an index was
+/// written, Git tells by that time too. Somebody may put another index in its place meanwhile, so
+/// all of it is read from the one file.
 fn copy_index(from: &Path, to: &Path) -> IoResult<()> {
-    let time = std::fs::metadata(from)?.modified()?;
-    std::fs::copy(from, to)?;
-    File::options().write(true).open(to)?.set_modified(time)
+    let mut index = File::open(from)?;
+    let time = index.metadata()?.modified()?;
+    let mut copy = File::create_new(to)?;
+    std::io::copy(&mut index, &mut copy)?;
+    copy.set_modified(time)?;
+    copy.sync_all()
 }
 
-/// Git's lock on the index of the checkout, held by one order.
+/// Copy the regular file at `from` to `to`, where nothing stands. The new file has the mode of the
+/// old one before its first octet and the time after the last, so one that was cut is known.
+fn copy_file(from: &Path, to: &Path) -> IoResult<File> {
+    let mut old = open_file(from)?;
+    let facts = old.metadata()?;
+    let mut new = File::create_new(to)?;
+    new.set_permissions(facts.permissions())?;
+    std::io::copy(&mut old, &mut new)?;
+    new.set_modified(facts.modified()?)?;
+    Ok(new)
+}
+
+/// Whether the regular file at `path` is the one at `copy`, by its mode and its content.
+fn is_same(path: &Path, copy: &Path) -> IoResult<bool> {
+    let (one, other) = (open_file(path)?, open_file(copy)?);
+    let (facts, others) = (one.metadata()?, other.metadata()?);
+    Ok(facts.permissions() == others.permissions()
+        && facts.len() == others.len()
+        && begins(one, other)?)
+}
+
+/// Git's lock on the index of the checkout, held by one order until it is [released](Self::release).
 struct IndexLock {
     git_dir: PathBuf,
     /// The line that names the order.
     order: String,
     /// The file it is written in before it stands as the lock.
     beside: PathBuf,
-    /// Whether files of the checkout may have been written under it. Then it outlives this value.
-    written: bool,
 }
 
-/// What the lock of `order` holds once files may have been written.
-fn with_files(order: &str) -> String {
-    format!("{order}files are being written\n")
-}
+/// What the lock says after the line of the order once files may have been written: that, and the
+/// SHA-256 of the index as it was.
+const FILES: &str = "files are being written\nindex ";
 
 impl IndexLock {
-    /// The lock of `request`, of which nothing is known yet: dropping it takes nothing away.
     fn of(git_dir: &Path, request: &LandRequest<'_>) -> Self {
         Self {
             git_dir: git_dir.to_path_buf(),
             order: format!("worktree land {}\n", request.id),
             beside: git_dir.join(format!("{WORK}.{}", request.id)),
-            written: true,
         }
     }
 
-    /// The lock an earlier try for `request` left, when it stands.
-    fn left(git_dir: &Path, request: &LandRequest<'_>) -> Result<Option<Self>, Refusal> {
-        let mut lock = Self::of(git_dir, request);
+    /// The lock an earlier try for `request` left, when it stands, and the SHA-256 of the index as it
+    /// was when files may have been written.
+    fn left(
+        git_dir: &Path,
+        request: &LandRequest<'_>,
+    ) -> Result<Option<(Self, Option<String>)>, Refusal> {
+        let lock = Self::of(git_dir, request);
         // One that a kill left can be the lock itself by another name.
-        if let Err(error) = std::fs::remove_file(&lock.beside)
-            && error.kind() != ErrorKind::NotFound
-        {
-            return Err(failed(&lock.beside, &error));
-        }
+        lock.clear_beside()
+            .map_err(|error| failed(&lock.beside, &error))?;
         let mut held = String::new();
         let read = open_file(&lock.path())
             .and_then(|file| file.take(LOCK_LIMIT).read_to_string(&mut held));
-        let written = held == with_files(&lock.order);
-        if read.is_err() || !(written || held == lock.order) {
+        let Some(rest) = read.ok().and_then(|_| held.strip_prefix(&lock.order)) else {
             return Ok(None);
-        }
-        lock.written = written;
-        Ok(Some(lock))
+        };
+        let index = rest
+            .strip_prefix(FILES)
+            .and_then(|rest| rest.strip_suffix('\n'));
+        Ok((rest.is_empty() || index.is_some()).then(|| (lock, index.map(str::to_owned))))
     }
 
     /// Take the lock for `request`, of which no earlier try left one.
     fn take(git_dir: &Path, request: &LandRequest<'_>) -> Result<Self, Refusal> {
-        let mut lock = Self::of(git_dir, request);
+        let lock = Self::of(git_dir, request);
         let path = lock.path();
         let placed = lock.write(&lock.order).and_then(|()| {
             let placed = std::fs::hard_link(&lock.beside, &path);
@@ -263,14 +298,8 @@ impl IndexLock {
             placed
         });
         match placed {
-            Ok(()) => {
-                lock.written = false;
-                Ok(lock)
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(Refusal::new(
-                CHECKOUT_LOCKED,
-                format!("the file {} stands", path.display()),
-            )),
+            Ok(()) => Ok(lock),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(stands(&path)),
             Err(error) => Err(failed(&path, &error)),
         }
     }
@@ -279,73 +308,91 @@ impl IndexLock {
         self.git_dir.join(INDEX_LOCK)
     }
 
-    fn write(&self, line: &str) -> IoResult<()> {
+    fn clear_beside(&self) -> IoResult<()> {
+        match std::fs::remove_file(&self.beside) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, lines: &str) -> IoResult<()> {
+        self.clear_beside()?;
         let mut file = File::create_new(&self.beside)?;
-        file.write_all(line.as_bytes())?;
+        file.write_all(lines.as_bytes())?;
         file.sync_all()
     }
 
-    /// Say in the lock that files are written from now on.
-    fn begin_files(&mut self) -> Result<(), Refusal> {
-        self.write(&with_files(&self.order))
+    /// Let the lock say `lines`, all of them or what it said before.
+    fn say(&self, lines: &str) -> Result<(), Refusal> {
+        self.write(lines)
             .and_then(|()| std::fs::rename(&self.beside, self.path()))
-            .map_err(|error| failed(&self.path(), &error))?;
-        self.written = true;
-        Ok(())
+            .map_err(|error| failed(&self.path(), &error))
+    }
+
+    /// Say that files are written from now on, and that the index was the one with this SHA-256.
+    fn begin_files(&self, index: &str) -> Result<(), Refusal> {
+        self.say(&format!("{}{FILES}{index}\n", self.order))
+    }
+
+    /// Say that the files are again those of what is checked out. What the way back needs may go
+    /// from then on, and not before.
+    fn files_agree(&self) -> Result<(), Refusal> {
+        self.say(&self.order)
     }
 
     /// Give the index back to everybody.
-    fn release(&mut self) -> Result<(), Refusal> {
-        // Until it is gone, a later try finds the lock and comes here again.
-        self.written = true;
+    fn release(&self) -> Result<(), Refusal> {
         remove_directory(&self.git_dir.join(WORK))
             .and_then(|()| std::fs::remove_file(self.path()))
             .map_err(|error| failed(&self.path(), &error))
     }
 }
 
-impl Drop for IndexLock {
-    fn drop(&mut self) {
-        if !self.written {
-            let _ = self.release();
-        }
-    }
+/// The refusal of a lock that somebody holds in the checkout.
+fn stands(lock: &Path) -> Refusal {
+    Refusal::new(
+        CHECKOUT_LOCKED,
+        format!("the file {} stands", lock.display()),
+    )
 }
 
-/// Where the branch of an order is that can go on.
-enum Place {
-    /// It holds the commit already.
-    Moved,
-    /// The primary checkout has it checked out.
-    Here,
-    /// No checkout has it.
-    Nowhere,
+/// What a tree of the repository has checked out.
+#[derive(Default)]
+struct Tree {
+    /// The id of its commit.
+    commit: String,
+    /// The full name of its branch, where it is on one.
+    branch: String,
 }
 
-/// One order's work in the primary checkout.
-struct Landing<'a> {
+/// The primary checkout, as the order `request` finds it. Nothing here writes in it.
+struct Checkout<'a> {
     request: &'a LandRequest<'a>,
     /// The Git directory of the checkout, and so of the repository.
     git_dir: PathBuf,
-    /// Held by every Git process that writes in the checkout or in a ref.
-    running: &'a CreationLock,
 }
 
-impl Landing<'_> {
+impl<'a> Checkout<'a> {
+    fn of(request: &'a LandRequest<'a>) -> Result<Self, Refusal> {
+        Ok(Self {
+            request,
+            git_dir: ProcessGit::absolute_git_path(request.repository, "--git-dir")?,
+        })
+    }
+
     fn root(&self) -> &Path {
         self.request.repository
     }
 
-    /// The file or the directory `name` of the service beside the index.
-    fn work(&self, name: &str) -> PathBuf {
-        self.git_dir.join(WORK).join(name)
+    fn index(&self) -> PathBuf {
+        self.git_dir.join(INDEX)
     }
 
-    /// `git` in the checkout with the index `name` of the service, and the attributes of `commit`.
-    fn git_on(&self, name: &str, commit: &CommitId) -> Command {
+    /// `git` in the checkout with the index at `index`, and the attributes of `commit`.
+    fn git_on(&self, index: &Path, commit: &CommitId) -> Command {
         let mut command = git_in(self.root());
         command
-            .env("GIT_INDEX_FILE", self.work(name))
+            .env("GIT_INDEX_FILE", index)
             .args(DURABLE_MOVE)
             .args(["-c", "core.splitIndex=false"])
             .arg(format!("--attr-source={}", commit.as_str()));
@@ -367,21 +414,10 @@ impl Landing<'_> {
         )
     }
 
-    /// Whether the branch, which is at `at`, holds the commit. An earlier try moved it then, and
-    /// somebody may have gone on from there.
-    fn is_moved(&self, at: Option<&CommitId>) -> Result<bool, Refusal> {
-        at.map_or(Ok(false), |at| {
-            ProcessGit::commit_is_on(self.root(), self.request.to.as_str(), at.as_str())
-        })
-    }
-
-    /// Where the branch is. Refused where it cannot be moved from, whatever the files are.
-    fn place(&self) -> Result<Place, Refusal> {
-        let at = self.tip()?;
-        if self.is_moved(at.as_ref())? {
-            return Ok(Place::Moved);
-        }
-        if at.as_ref() != Some(self.request.from) {
+    /// Whether the checkout has the branch checked out. Refused where the branch cannot be moved
+    /// from, whatever the files are.
+    fn has_branch(&self) -> Result<bool, Refusal> {
+        if self.tip()?.as_ref() != Some(self.request.from) {
             return Err(self.moved());
         }
         if ProcessGit::operation_in_progress(&self.git_dir)? {
@@ -393,67 +429,39 @@ impl Landing<'_> {
         if let Some(refusal) = self.locked()? {
             return Err(refusal);
         }
-        Ok(if self.is_checked_out()? {
-            Place::Here
-        } else {
-            Place::Nowhere
-        })
-    }
-
-    fn carry(&self) -> Result<(), Refusal> {
-        let request = self.request;
-        let mut lock = if let Some(lock) = IndexLock::left(&self.git_dir, request)? {
-            lock
-        } else {
-            match self.place()? {
-                Place::Moved => return Ok(()),
-                Place::Here => drop(changes(request)?),
-                Place::Nowhere => {}
-            }
-            IndexLock::take(&self.git_dir, request)?
-        };
-        if lock.written {
-            if self.is_moved(self.tip()?.as_ref())? {
-                return lock.release();
-            }
-            self.take_back(&changes(request)?)?;
-            lock.written = false;
-        }
-        match self.place()? {
-            Place::Moved => return lock.release(),
-            Place::Here => {}
-            Place::Nowhere => {
-                self.move_ref()?;
-                return lock.release();
-            }
-        }
-        let changes = changes(request)?;
-        self.require_unchanged(&changes)?;
-        lock.begin_files()?;
-        let Err(reason) = self.write_files().and_then(|()| self.move_ref()) else {
-            return lock.release();
-        };
-        self.take_back(&changes)?;
-        lock.written = false;
-        // Git looks at the files once more before it writes, and somebody may have come meanwhile.
-        match self.require_unchanged(&changes) {
-            Err(refusal) if refusal.code == FILE_IN_THE_WAY && !without_answer(&reason) => {
-                Err(refusal)
-            }
-            _ => Err(reason),
-        }
+        self.is_checked_out()
     }
 
     /// The refusal of a lock file of Git on the branch or on what is checked out.
     fn locked(&self) -> Result<Option<Refusal>, Refusal> {
         let head = self.git_dir.join(HEAD_LOCK);
         if ProcessGit::path_exists(&head)? {
-            return Ok(Some(Refusal::new(
-                CHECKOUT_LOCKED,
-                format!("the file {} stands", head.display()),
-            )));
+            return Ok(Some(stands(&head)));
         }
         ref_lock(self.root(), self.request.branch)
+    }
+
+    /// What each tree of the repository has checked out, the primary checkout first.
+    fn trees(&self) -> Result<Vec<Tree>, Refusal> {
+        let mut command = git_in(self.root());
+        command.args(["worktree", "list", "--porcelain", "-z"]);
+        let listed = ProcessGit::finished(&mut command)?;
+        let mut trees: Vec<Tree> = Vec::new();
+        for field in listed.split(|octet| *octet == 0) {
+            let field = String::from_utf8_lossy(field);
+            if field.starts_with("worktree ") {
+                trees.push(Tree::default());
+            } else if let (Some(tree), Some((key, value))) =
+                (trees.last_mut(), field.split_once(' '))
+            {
+                match key {
+                    "HEAD" => value.clone_into(&mut tree.commit),
+                    "branch" => value.clone_into(&mut tree.branch),
+                    _ => {}
+                }
+            }
+        }
+        Ok(trees)
     }
 
     /// Whether the primary checkout has the branch checked out. Refused where a linked tree has it,
@@ -465,20 +473,11 @@ impl Landing<'_> {
                 format!("{} is checked out in {what}", self.request.branch),
             )
         };
-        let mut command = git_in(self.root());
-        command.args(["worktree", "list", "--porcelain", "-z"]);
-        let listed = ProcessGit::finished(&mut command)?;
-        let branch = format!("branch {}", self.request.branch);
-        let (mut tree, mut here) = (0, false);
-        // The first tree of the list is the primary checkout.
-        for field in listed.split(|octet| *octet == 0) {
-            if field.starts_with(b"worktree ") {
-                tree += 1;
-            } else if field == branch.as_bytes() && tree == 1 {
-                here = true;
-            } else if field == branch.as_bytes() {
-                return Err(elsewhere("a linked tree"));
-            }
+        let trees = self.trees()?;
+        let mut have = trees.iter().map(|tree| tree.branch == self.request.branch);
+        let here = have.next().unwrap_or(false);
+        if have.any(|has| has) {
+            return Err(elsewhere("a linked tree"));
         }
         let trees = self.git_dir.join("worktrees");
         let entries = match std::fs::read_dir(&trees) {
@@ -504,16 +503,23 @@ impl Landing<'_> {
         Ok(here)
     }
 
-    /// Copy the index of the checkout to `name`, and let Git look at the files again.
-    fn look_at_files(&self, name: &str) -> Result<(), Refusal> {
-        let index = self.git_dir.join(INDEX);
-        match copy_index(&index, &self.work(name)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(in_the_way(&index, "is missing, so nothing is checked out"));
+    /// Whether the checkout stands at the old commit.
+    fn is_at_old_commit(&self) -> Result<bool, Refusal> {
+        let trees = self.trees()?;
+        let first = trees.first();
+        Ok(first.is_some_and(|tree| tree.commit == self.request.from.as_str()))
+    }
+
+    /// Copy the index of the checkout to `index`, and let Git look at the files again.
+    fn look_at_files(&self, index: &Path) -> Result<(), Refusal> {
+        let own = self.index();
+        match copy_index(&own, index) {
+            Err(error) if error.kind() == ErrorKind::NotFound && !own.exists() => {
+                return Err(in_the_way(&own, "is missing, so nothing is checked out"));
             }
-            copied => copied.map_err(|error| failed(&index, &error))?,
+            copied => copied.map_err(|error| failed(index, &error))?,
         }
-        let mut command = self.git_on(name, self.request.from);
+        let mut command = self.git_on(index, self.request.from);
         command.args(["update-index", "-q", "--unmerged", "--refresh"]);
         let ended = process::run(&mut command, Input::Nothing, process::everything)?.answered()?;
         // Exit status 1 is Git's answer that a file differs. Which one, it says to the next call.
@@ -523,9 +529,9 @@ impl Landing<'_> {
         ended.success().map(drop)
     }
 
-    /// The files that differ from the index `name` of the service.
-    fn changed_files(&self, name: &str) -> Result<BTreeSet<PathBuf>, Refusal> {
-        let mut command = self.git_on(name, self.request.from);
+    /// The files that differ from the index at `index`.
+    fn changed_files(&self, index: &Path) -> Result<BTreeSet<PathBuf>, Refusal> {
+        let mut command = self.git_on(index, self.request.from);
         command.args(["diff-files", "-z", "--name-only", "--ignore-submodules=all"]);
         process::listing(&mut command)?
             .split(|octet| *octet == 0)
@@ -534,24 +540,12 @@ impl Landing<'_> {
             .collect()
     }
 
-    /// Make the directory of the service anew.
-    fn clear(&self) -> Result<(), Refusal> {
-        let work = self.git_dir.join(WORK);
-        remove_directory(&work)
-            .and_then(|()| private_directory(&work))
-            .map_err(|error| failed(&work, &error))
-    }
-
     /// Refuse a checkout that differs from the old commit in a file of `changes`, in its files or in
-    /// its index, or that holds anything where a new file is to stand. Leaves the index the change
-    /// is made with, and one as it was before.
-    fn require_unchanged(&self, changes: &[Change]) -> Result<(), Refusal> {
-        self.clear()?;
-        self.look_at_files(INDEX)?;
-        let index = self.git_dir.join(INDEX);
-        copy_index(&index, &self.work("before")).map_err(|error| failed(&index, &error))?;
-
-        let mut command = self.git_on(INDEX, self.request.from);
+    /// its index, or that holds anything where a new file is to stand. Leaves at `index` the index
+    /// the change is made with.
+    fn require_unchanged(&self, changes: &[Change], index: &Path) -> Result<(), Refusal> {
+        self.look_at_files(index)?;
+        let mut command = self.git_on(index, self.request.from);
         command.args(["ls-files", "-v", "-s", "-z"]);
         let listed = ProcessGit::finished(&mut command)?;
         let mut staged = BTreeMap::new();
@@ -562,7 +556,7 @@ impl Landing<'_> {
                 .ok_or_else(|| not_understood("Git listed an entry of an index without a path"))?;
             staged.insert(path_from_git_bytes(&entry[tab + 1..])?, &entry[..tab]);
         }
-        let touched = self.changed_files(INDEX)?;
+        let touched = self.changed_files(index)?;
         let gone: HashSet<&Path> = changes
             .iter()
             .filter(|change| change.new.is_none())
@@ -597,7 +591,7 @@ impl Landing<'_> {
             }
         }
         // Git looks for itself, and changes nothing yet.
-        let mut command = self.git_on(INDEX, self.request.to);
+        let mut command = self.git_on(index, self.request.files);
         ProcessGit::finished(self.read_tree(&mut command, &["-n"]))
             .map(drop)
             .map_err(|refusal| {
@@ -609,139 +603,13 @@ impl Landing<'_> {
             })
     }
 
-    /// Git's change from the old commit to the new one, in the index and in the files.
-    fn read_tree<'a>(&self, command: &'a mut Command, options: &[&str]) -> &'a mut Command {
+    /// Git's change from the old files to the new ones, in the index and in the checkout.
+    fn read_tree<'c>(&self, command: &'c mut Command, options: &[&str]) -> &'c mut Command {
         command
             .arg("read-tree")
             .args(options)
             .args(["-m", "-u", "--no-recurse-submodules"])
-            .args([self.request.from.as_str(), self.request.to.as_str()])
-    }
-
-    /// Write the files of the new commit, and the index that goes with them.
-    fn write_files(&self) -> Result<(), Refusal> {
-        let mut command = self.git_on(INDEX, self.request.to);
-        self.running.run(self.read_tree(&mut command, &[]))?;
-        let index = self.git_dir.join(INDEX);
-        std::fs::rename(self.work(INDEX), &index).map_err(|error| failed(&index, &error))
-    }
-
-    /// Move the branch from the old commit to the new one, if it is still there.
-    fn move_ref(&self) -> Result<(), Refusal> {
-        let request = self.request;
-        let mut command = git_in(self.root());
-        command
-            .args(DURABLE_MOVE)
-            .env("GIT_COMMITTER_NAME", request.author.name())
-            .env("GIT_COMMITTER_EMAIL", request.author.email())
-            .args(["update-ref", "-m"])
-            .arg(format!("worktree land {}", request.id))
-            .args(["--no-deref", request.branch])
-            .args([request.to.as_str(), request.from.as_str()]);
-        let Err(reason) = self.running.run(&mut command) else {
-            return Ok(());
-        };
-        // However the process ended, the branch says whether it moved.
-        match self.tip()? {
-            Some(at) if at == *request.to => Ok(()),
-            Some(at) if at == *request.from && without_answer(&reason) => Err(reason),
-            Some(at) if at == *request.from => Err(self.locked()?.unwrap_or(reason)),
-            _ => Err(self.moved()),
-        }
-    }
-
-    /// Make the index `name` of the service with `entries` alone.
-    fn index_of<'a>(
-        &self,
-        name: &str,
-        commit: &CommitId,
-        entries: impl Iterator<Item = (&'a Path, &'a Entry)>,
-    ) -> Result<(), Refusal> {
-        let mut lines = Vec::new();
-        for (path, entry) in entries {
-            lines.extend(format!("{} {} 0\t", entry.mode, entry.content).into_bytes());
-            lines.extend(path.as_os_str().as_encoded_bytes());
-            lines.push(0);
-        }
-        let mut command = self.git_on(name, commit);
-        command
-            .args(WHOLE_INDEX)
-            .args(["update-index", "-z", "--index-info"]);
-        process::run(&mut command, fed(lines), process::everything)?
-            .success()
-            .map(drop)
-    }
-
-    /// Bring the files of `changes` and the index back to the old commit. A file of somebody among
-    /// them stays, and an old one whose place it took is then missing.
-    ///
-    /// Where all is as it was, this changes nothing.
-    fn take_back(&self, changes: &[Change]) -> Result<(), Refusal> {
-        let index = self.git_dir.join(INDEX);
-        let before = self.work("before");
-        if ProcessGit::path_exists(&before)? {
-            std::fs::rename(&before, &index).map_err(|error| failed(&index, &error))?;
-        }
-        self.clear()?;
-        self.look_at_files("found")?;
-        let touched = self.changed_files("found")?;
-        let root = self.root();
-        let open: Vec<&Change> = changes
-            .iter()
-            .filter(|change| change.old.is_none() || touched.contains(&change.path))
-            .collect();
-        let mut written = Vec::new();
-        for change in &open {
-            if let Some(new) = &change.new
-                && self.file_stands(&change.path)?
-            {
-                written.push((change.path.as_path(), new));
-            }
-        }
-        if !written.is_empty() {
-            // What Git writes for the new contents, to compare it with what stands there.
-            let new = self.work("new");
-            private_directory(&new).map_err(|error| failed(&new, &error))?;
-            self.index_of("written", self.request.to, written.iter().copied())?;
-            let mut prefix = std::ffi::OsString::from("--prefix=");
-            prefix.push(&new);
-            prefix.push("/");
-            let mut command = self.git_on("written", self.request.to);
-            command
-                .args(WHOLE_INDEX)
-                .args(["checkout-index", "-q", "-a"]);
-            ProcessGit::finished(command.arg(prefix))?;
-            for (path, _) in written {
-                let unread = |error: Error| unreadable(&root.join(path), &error);
-                let place = Beneath::entry(root, path).map_err(unread)?;
-                let whole = open_file(&new.join(path)).map_err(unread)?;
-                let ours = open_file(place.address()).and_then(|file| begins(file, whole));
-                if ours.map_err(unread)? {
-                    std::fs::remove_file(place.address()).map_err(unread)?;
-                }
-            }
-        }
-        for change in open.iter().filter(|change| change.old.is_none()) {
-            remove_empty_above(root, &change.path);
-        }
-        let mut missing = Vec::new();
-        for change in &open {
-            if let Some(old) = &change.old
-                && self.nothing_stands(&change.path)?
-            {
-                missing.push((change.path.as_path(), old));
-            }
-        }
-        if !missing.is_empty() {
-            self.index_of("missing", self.request.from, missing.into_iter())?;
-            // Without `-f` Git writes over nothing and past no link.
-            let mut command = self.git_on("missing", self.request.from);
-            command
-                .args(WHOLE_INDEX)
-                .args(["checkout-index", "-q", "-a"]);
-            self.running.run(&mut command)?;
-        }
-        Ok(())
+            .args([self.request.from.as_str(), self.request.files.as_str()])
     }
 
     /// Whether a regular file stands at `path`, and no link or file on the way to it.
@@ -762,6 +630,325 @@ impl Landing<'_> {
     }
 }
 
+/// Why an order did not move its branch.
+enum Stop {
+    /// The files are those of what is checked out, so the lock can go.
+    Agreeing(Refusal),
+    /// Files may still have to go back, so the lock stays.
+    Open(Refusal),
+}
+
+impl From<Refusal> for Stop {
+    fn from(refusal: Refusal) -> Self {
+        Self::Agreeing(refusal)
+    }
+}
+
+/// One order's work in the primary checkout.
+struct Landing<'a> {
+    checkout: Checkout<'a>,
+    /// The commit the branch moves to.
+    to: &'a CommitId,
+    /// Held by every Git process that writes in the checkout or in a ref.
+    running: &'a CreationLock,
+}
+
+impl<'a> Landing<'a> {
+    fn of(
+        request: &'a LandRequest<'a>,
+        to: &'a CommitId,
+        running: &'a CreationLock,
+    ) -> Result<Self, Refusal> {
+        Ok(Self {
+            checkout: Checkout::of(request)?,
+            to,
+            running,
+        })
+    }
+
+    /// The file or the directory `name` of the service beside the index.
+    fn work(&self, name: &str) -> PathBuf {
+        self.checkout.git_dir.join(WORK).join(name)
+    }
+
+    /// The copy of the old file of the change `number`.
+    fn old(&self, number: usize) -> PathBuf {
+        self.work(OLD).join(number.to_string())
+    }
+
+    fn lock_failed(&self, error: &Error) -> Refusal {
+        failed(&self.checkout.git_dir.join(WORK), error)
+    }
+
+    /// Take back what a killed try left, and its lock with it.
+    fn settle(&self) -> Result<(), Refusal> {
+        let request = self.checkout.request;
+        let Some((lock, index)) = IndexLock::left(&self.checkout.git_dir, request)? else {
+            return Ok(());
+        };
+        if let Some(index) = index {
+            if !self.has_moved()? || self.checkout.is_at_old_commit()? {
+                self.take_back(&changes(request)?, &index)?;
+            }
+            lock.files_agree()?;
+        }
+        lock.release()
+    }
+
+    /// Whether the branch holds the commit. Nothing may hold that one, so it can be gone.
+    fn has_moved(&self) -> Result<bool, Refusal> {
+        let to = std::slice::from_ref(self.to);
+        match self.checkout.tip()? {
+            Some(at) => Ok(first_on(self.checkout.root(), to, &at)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
+    /// Move the branch, and the files with it where the checkout has it.
+    fn carry(&self) -> Result<(), Refusal> {
+        let lock = IndexLock::take(&self.checkout.git_dir, self.checkout.request)?;
+        match self.under(&lock) {
+            Ok(()) => lock.release(),
+            Err(Stop::Agreeing(reason)) => Err(match lock.release() {
+                Ok(()) => reason,
+                Err(kept) => and(reason, "the lock could not be taken away", &kept),
+            }),
+            Err(Stop::Open(reason)) => Err(reason),
+        }
+    }
+
+    fn under(&self, lock: &IndexLock) -> Result<(), Stop> {
+        if !self.checkout.has_branch()? {
+            return Ok(self.move_ref()?);
+        }
+        let changes = changes(self.checkout.request)?;
+        let work = self.checkout.git_dir.join(WORK);
+        remove_directory(&work)
+            .and_then(|()| private_directory(&work))
+            .map_err(|error| self.lock_failed(&error))?;
+        let index = self.work(INDEX);
+        self.checkout.require_unchanged(&changes, &index)?;
+        let before = self.keep(&changes)?;
+        lock.begin_files(&before)?;
+
+        let moved = self.write_files(&index).and_then(|()| {
+            // The files took a while, and nothing kept somebody from changing a ref.
+            self.checkout.has_branch()?;
+            self.move_ref()
+        });
+        let back = || {
+            self.take_back(&changes, &before)
+                .and_then(|()| lock.files_agree())
+                .map_err(|error| and(error, "the lock stays", &stands(&lock.path())))
+                .map_err(Stop::Open)
+        };
+        let Err(reason) = moved else {
+            // Who left the branch for a new one before it moved stands at the old commit with it.
+            return if self.checkout.is_at_old_commit().map_err(Stop::Open)? {
+                back()
+            } else {
+                lock.files_agree().map_err(Stop::Open)
+            };
+        };
+        back()?;
+        if without_answer(&reason) {
+            return Err(reason.into());
+        }
+        // Git looks at the files once more before it writes, and somebody may have come meanwhile.
+        let again = self.work("again");
+        match self.checkout.require_unchanged(&changes, &again) {
+            Err(refusal) if refusal.code == FILE_IN_THE_WAY => Err(refusal.into()),
+            _ => Err(reason.into()),
+        }
+    }
+
+    /// Put beside the index all the way back needs: the index, the old files, and the new ones as Git
+    /// writes them now. The way back then hangs on no setting, on no filter and on no commit that
+    /// nothing holds. Returns the SHA-256 of the index.
+    fn keep(&self, changes: &[Change]) -> Result<String, Refusal> {
+        let before = self.work(BEFORE);
+        let index = copy_index(&self.checkout.index(), &before)
+            .and_then(|()| hash_reader(File::open(&before)?))
+            .map_err(|error| self.lock_failed(&error))?;
+        private_directory(&self.work(OLD)).map_err(|error| self.lock_failed(&error))?;
+        let root = self.checkout.root();
+        for (number, Change { path, old, .. }) in changes.iter().enumerate() {
+            if old.is_some() {
+                let place = Beneath::entry(root, path)
+                    .map_err(|error| in_the_way(&root.join(path), &error.to_string()))?;
+                copy_file(place.address(), &self.old(number))
+                    .and_then(|copy| copy.sync_all())
+                    .map_err(|error| failed(&root.join(path), &error))?;
+            }
+        }
+        self.write_beside(changes)?;
+        Ok(index.0)
+    }
+
+    /// Let Git write the new files below the directory of the service.
+    fn write_beside(&self, changes: &[Change]) -> Result<(), Refusal> {
+        let new = self.work(NEW);
+        private_directory(&new).map_err(|error| self.lock_failed(&error))?;
+        let mut lines = Vec::new();
+        for Change { path, new, .. } in changes {
+            if let Some(Entry { mode, content }) = new {
+                lines.extend(format!("{mode} {content} 0\t").into_bytes());
+                lines.extend(path.as_os_str().as_encoded_bytes());
+                lines.push(0);
+            }
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let git = || {
+            let mut command = self
+                .checkout
+                .git_on(&self.work("written"), self.checkout.request.files);
+            command.args(WHOLE_INDEX);
+            command
+        };
+        process::run(
+            git().args(["update-index", "-z", "--index-info"]),
+            fed(lines),
+            process::everything,
+        )?
+        .success()?;
+        // The path from the root of the checkout is the shortest one, and a file can have a long one.
+        let mut prefix = std::ffi::OsString::from("--prefix=");
+        prefix.push(new.strip_prefix(self.checkout.root()).unwrap_or(&new));
+        prefix.push("/");
+        let mut command = git();
+        command.args(["checkout-index", "-q", "-a"]).arg(prefix);
+        self.running.run(&mut command)
+    }
+
+    /// Write the files of the new commit, and the index that goes with them.
+    fn write_files(&self, index: &Path) -> Result<(), Refusal> {
+        let request = self.checkout.request;
+        let mut command = self.checkout.git_on(index, request.files);
+        self.running
+            .run(self.checkout.read_tree(&mut command, &[]))?;
+        let own = self.checkout.index();
+        std::fs::rename(index, &own).map_err(|error| failed(&own, &error))
+    }
+
+    /// Move the branch from the old commit to the new one, if it is still there.
+    fn move_ref(&self) -> Result<(), Refusal> {
+        let request = self.checkout.request;
+        let mut command = git_in(request.repository);
+        command
+            .args(DURABLE_MOVE)
+            .env("GIT_COMMITTER_NAME", request.author.name())
+            .env("GIT_COMMITTER_EMAIL", request.author.email())
+            .args(["update-ref", "-m"])
+            .arg(format!("worktree land {}", request.id))
+            .args(["--no-deref", request.branch])
+            .args([self.to.as_str(), request.from.as_str()]);
+        let Err(reason) = self.running.run(&mut command) else {
+            return Ok(());
+        };
+        // However the process ended, the branch says whether it moved.
+        match self.checkout.tip()? {
+            Some(at) if at == *self.to => Ok(()),
+            Some(at) if at == *request.from && without_answer(&reason) => Err(reason),
+            Some(at) if at == *request.from => Err(self.checkout.locked()?.unwrap_or(reason)),
+            _ => Err(self.checkout.moved()),
+        }
+    }
+
+    /// Bring the files of `changes` back to the old commit, and the index to the one with the SHA-256
+    /// `before`. A file of somebody among them stays, and an old one whose place it took is then
+    /// missing.
+    ///
+    /// Nothing is touched unless all this needs is there. A kill at any point leaves what the next
+    /// call goes on from, and where all is as it was, this changes nothing.
+    fn take_back(&self, changes: &[Change], before: &str) -> Result<(), Refusal> {
+        let (index, copy) = (self.checkout.index(), self.work(BEFORE));
+        // The copy takes the place of the index last, so without one the files are back.
+        let copied = ProcessGit::path_exists(&copy)?;
+        let held = if copied { &copy } else { &index };
+        let (sha256, _) = open_file(held)
+            .and_then(hash_reader)
+            .map_err(|error| failed(held, &error))?;
+        if sha256 != before {
+            let what = Error::other("is not the index as it was, so nothing is taken back");
+            return Err(failed(held, &what));
+        }
+        for (number, change) in changes.iter().enumerate() {
+            let old = self.old(number);
+            if change.old.is_some() {
+                open_file(&old).map_err(|error| failed(&old, &error))?;
+            }
+        }
+        let root = self.checkout.root();
+        for (number, change) in changes.iter().enumerate() {
+            if self.checkout.file_stands(&change.path)? {
+                self.remove_own(number, change)
+                    .map_err(|error| failed(&root.join(&change.path), &error))?;
+            }
+        }
+        for change in changes.iter().filter(|change| change.old.is_none()) {
+            remove_empty_above(root, &change.path);
+        }
+        for (number, Change { path, old, .. }) in changes.iter().enumerate() {
+            if old.is_some() && self.checkout.nothing_stands(path)? {
+                put_back(root, path, &self.old(number))
+                    .map_err(|error| failed(&root.join(path), &error))?;
+            }
+        }
+        if copied {
+            std::fs::rename(&copy, &index).map_err(|error| failed(&index, &error))?;
+        }
+        Ok(())
+    }
+
+    /// Remove the file at the path of `change`, unless it is the old one or somebody's: it is of the
+    /// service when it holds the beginning of the new one, or of the old one on its way back.
+    fn remove_own(&self, number: usize, change: &Change) -> IoResult<()> {
+        let place = Beneath::entry(self.checkout.root(), &change.path)?;
+        let place = place.address();
+        let mut own = false;
+        if change.old.is_some() {
+            let old = self.old(number);
+            if is_same(place, &old)? {
+                return Ok(());
+            }
+            own = begins(open_file(place)?, open_file(&old)?)?;
+        }
+        if !own && change.new.is_some() {
+            let new = Beneath::entry(&self.work(NEW), &change.path)?;
+            own = begins(open_file(place)?, open_file(new.address())?)?;
+        }
+        if own {
+            std::fs::remove_file(place)?;
+        }
+        Ok(())
+    }
+}
+
+/// `reason` with what else the operator has to know.
+fn and(reason: Refusal, what: &str, other: &Refusal) -> Refusal {
+    let message = format!("{}; {what}: {}", reason.message, other.message);
+    Refusal::new(reason.code, message)
+}
+
+/// Write the old file from its `copy` to `path` below `root`, where nothing stands, and the
+/// directories above it. Nothing goes through a link.
+fn put_back(root: &Path, path: &Path, copy: &Path) -> IoResult<()> {
+    let mut above: Vec<&Path> = path.ancestors().skip(1).collect();
+    // The last of them is the root, an empty path.
+    above.pop();
+    for directory in above.into_iter().rev() {
+        let made =
+            Beneath::entry(root, directory).and_then(|place| std::fs::create_dir(place.address()));
+        match made {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    copy_file(copy, Beneath::entry(root, path)?.address()).map(drop)
+}
+
 /// Remove the directories above `path` that hold nothing, up to `root`.
 fn remove_empty_above(root: &Path, path: &Path) {
     for directory in path.ancestors().skip(1) {
@@ -775,6 +962,45 @@ fn remove_empty_above(root: &Path, path: &Path) {
             return;
         }
     }
+}
+
+/// The first of `commits` that is `tip` or an ancestor of it. One the repository has no more is
+/// none.
+fn first_on(
+    repository: &Path,
+    commits: &[CommitId],
+    tip: &CommitId,
+) -> Result<Option<CommitId>, Refusal> {
+    let answer = |command: &mut Command, lines: String| {
+        process::run(command, fed(lines.into_bytes()), process::everything)?
+            .success()
+            .map(|lines| String::from_utf8_lossy(&lines).into_owned())
+    };
+    let names = |commits: &[&CommitId]| -> String {
+        let lines = commits.iter().map(|commit| commit.as_str().to_owned());
+        lines.map(|line| line + "\n").collect()
+    };
+    let all: Vec<&CommitId> = commits.iter().collect();
+    let mut command = git_in(repository);
+    command.args(["cat-file", "--batch-check=%(objectname)"]);
+    // Git says `missing` behind the id of one it does not have, and walks from none.
+    let found = answer(&mut command, names(&all))?;
+    let found: HashSet<&str> = found.lines().collect();
+    let known: Vec<&CommitId> = all
+        .into_iter()
+        .filter(|commit| found.contains(commit.as_str()))
+        .collect();
+    if known.is_empty() {
+        return Ok(None);
+    }
+    let mut command = git_in(repository);
+    command.args(["rev-list", "--stdin"]);
+    let beyond = answer(&mut command, names(&known) + "^" + tip.as_str() + "\n")?;
+    let beyond: HashSet<&str> = beyond.lines().collect();
+    Ok(known
+        .into_iter()
+        .find(|commit| !beyond.contains(commit.as_str()))
+        .cloned())
 }
 
 impl LandPort for ProcessGit {
@@ -794,52 +1020,45 @@ impl LandPort for ProcessGit {
         commits: &[CommitId],
         tip: &CommitId,
     ) -> Result<Option<CommitId>, Refusal> {
-        let answer = |command: &mut Command, lines: String| {
-            process::run(command, fed(lines.into_bytes()), process::everything)?
-                .success()
-                .map(|lines| String::from_utf8_lossy(&lines).into_owned())
-        };
-        let names = |commits: &[&CommitId]| -> String {
-            let lines = commits.iter().map(|commit| commit.as_str().to_owned());
-            lines.map(|line| line + "\n").collect()
-        };
-        let all: Vec<&CommitId> = commits.iter().collect();
-        let mut command = git_in(repository);
-        command.args(["cat-file", "--batch-check=%(objectname)"]);
-        // Git says `missing` behind the id of one it does not have, and walks from none.
-        let found = answer(&mut command, names(&all))?;
-        let found: HashSet<&str> = found.lines().collect();
-        let known: Vec<&CommitId> = all
-            .into_iter()
-            .filter(|commit| found.contains(commit.as_str()))
-            .collect();
-        if known.is_empty() {
-            return Ok(None);
-        }
-        let mut command = git_in(repository);
-        command.args(["rev-list", "--stdin"]);
-        let beyond = answer(&mut command, names(&known) + "^" + tip.as_str() + "\n")?;
-        let beyond: HashSet<&str> = beyond.lines().collect();
-        Ok(known
-            .into_iter()
-            .find(|commit| !beyond.contains(commit.as_str()))
-            .cloned())
+        first_on(repository, commits, tip)
     }
 
     fn land_commit(&self, commit: &NewCommit<'_>, taken: &CommitId) -> Result<CommitId, Refusal> {
         commit_tree(commit, &format!("{}^{{tree}}", taken.as_str()))
     }
 
-    fn move_branch(&self, request: &LandRequest<'_>) -> Result<(), Refusal> {
+    fn take_back(&self, request: &LandRequest<'_>, to: &CommitId) -> Result<(), Refusal> {
         let running = self.orders()?.lock(&request.id.tree_id())?;
-        let landing = Landing {
-            request,
-            git_dir: Self::absolute_git_path(request.repository, "--git-dir")?,
-            running: &running,
-        };
-        let landed = landing.carry();
+        let done = Landing::of(request, to, &running).and_then(|landing| landing.settle());
         running.retire();
-        landed
+        done
+    }
+
+    fn require_movable(&self, request: &LandRequest<'_>) -> Result<(), Refusal> {
+        let checkout = Checkout::of(request)?;
+        let here = checkout.has_branch()?;
+        let lock = checkout.git_dir.join(INDEX_LOCK);
+        if ProcessGit::path_exists(&lock)? {
+            return Err(stands(&lock));
+        }
+        if here {
+            let changes = changes(request)?;
+            let place = self.orders()?.locks.join(LOOKS).join(request.id.as_str());
+            let unwritten = |error: Error| failed(&place, &error);
+            remove_directory(&place).map_err(unwritten)?;
+            private_directory(&place).map_err(unwritten)?;
+            let looked = checkout.require_unchanged(&changes, &place.join(INDEX));
+            remove_directory(&place).map_err(unwritten)?;
+            looked?;
+        }
+        Ok(())
+    }
+
+    fn move_branch(&self, request: &LandRequest<'_>, to: &CommitId) -> Result<(), Refusal> {
+        let running = self.orders()?.lock(&request.id.tree_id())?;
+        let done = Landing::of(request, to, &running).and_then(|landing| landing.carry());
+        running.retire();
+        done
     }
 }
 
@@ -903,7 +1122,7 @@ mod tests {
                 author: &author,
                 branch: "refs/heads/main",
                 from: &from.unwrap(),
-                to: &to.unwrap(),
+                files: &to.unwrap(),
             })
             .map(|changes| changes.len())
             .map_err(|refusal| refusal.code)
@@ -1036,43 +1255,127 @@ mod tests {
             author: &author,
             branch: "refs/heads/main",
             from: &commit,
-            to: &commit,
+            files: &commit,
         };
         let (one, two) = (of(0), of(1));
         let take = |request| IndexLock::take(git_dir, request).map_err(|refusal| refusal.code);
         let left = |request| IndexLock::left(git_dir, request).unwrap();
         let path = git_dir.join(INDEX_LOCK);
         assert!(left(&one).is_none());
-        drop(take(&one).unwrap());
+        take(&one).unwrap().release().unwrap();
         assert!(!path.exists());
 
         // An earlier try that wrote no file, and one that may have written some.
-        for files in [false, true] {
-            let beside = git_dir.join("worktree-land.one");
-            let mut lock = take(&one).unwrap();
-            if files {
-                lock.begin_files().unwrap();
+        for index in [None, Some("abc")] {
+            let lock = take(&one).unwrap();
+            if let Some(index) = index {
+                lock.begin_files(index).unwrap();
             }
-            std::mem::forget(lock);
-            std::fs::hard_link(&path, &beside).unwrap();
+            std::fs::hard_link(&path, git_dir.join("worktree-land.one")).unwrap();
             assert_eq!(take(&two).err().as_deref(), Some(CHECKOUT_LOCKED));
             assert!(left(&two).is_none());
-            let again = left(&one).unwrap();
-            assert_eq!(again.written, files);
-            drop(again);
-            assert_eq!(
-                path.exists(),
-                files,
-                "what was written has to go back first"
-            );
+            let (again, held) = left(&one).unwrap();
+            assert_eq!(held.as_deref(), index);
+            again.files_agree().unwrap();
+            let (again, held) = left(&one).unwrap();
+            assert_eq!(held, None);
+            again.release().unwrap();
+            assert_eq!(std::fs::read_dir(git_dir).unwrap().count(), 0);
         }
-        left(&one).unwrap().release().unwrap();
-        assert_eq!(std::fs::read_dir(git_dir).unwrap().count(), 0);
-        for foreign in ["", "worktree land one"] {
+        for foreign in [
+            "",
+            "worktree land one",
+            "worktree land one\nfiles are being written\n",
+            "worktree land one\nfiles are being written\nindex abc",
+        ] {
             std::fs::write(&path, foreign).unwrap();
             assert!(left(&one).is_none());
             assert!(take(&one).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
+        }
+    }
+
+    /// An order that was killed is taken up from every step, also from those no Git call stands
+    /// between.
+    #[test]
+    fn the_way_back_goes_on_from_every_step() {
+        const STEPS: usize = 9;
+        let author = b10x_worktree::work::Author::new("A".into(), "a@b".into()).unwrap();
+        let id = OrderName::new("one").unwrap();
+        for step in 0..STEPS {
+            let base = tempfile::tempdir().unwrap();
+            let root = &base.path().join("demo");
+            let (first, second) = repository(root);
+            write(&root.join("staged"), "staged\n");
+            done(root, &["add", "staged"]);
+            let own = root.join(".git");
+            let held = || {
+                (
+                    std::fs::read(root.join("folder/file")).unwrap(),
+                    std::fs::read(own.join(INDEX)).unwrap(),
+                    root.join("new").exists(),
+                )
+            };
+            let before = held();
+            let (from, to) = (CommitId::new(first), CommitId::new(second));
+            let (from, to) = (from.unwrap(), to.unwrap());
+            let orders = crate::creation::Orders {
+                locks: base.path().join("locks"),
+                programs: crate::creation::OrderPrograms::default(),
+            };
+            let running = orders.lock(&id.tree_id()).unwrap();
+            let request = LandRequest {
+                repository: root,
+                id: &id,
+                author: &author,
+                branch: "refs/heads/main",
+                from: &from,
+                files: &to,
+            };
+            let landing = Landing {
+                checkout: Checkout::of(&request).unwrap(),
+                to: &to,
+                running: &running,
+            };
+            let changes = changes(&request).unwrap();
+            let index = landing.work(INDEX);
+            let steps: [&mut dyn FnMut(); STEPS] = [
+                &mut || {
+                    IndexLock::take(&own, &request).unwrap();
+                    private_directory(&own.join(WORK)).unwrap();
+                },
+                &mut || {
+                    let checkout = &landing.checkout;
+                    checkout.require_unchanged(&changes, &index).unwrap();
+                    landing.keep(&changes).unwrap();
+                },
+                &mut || {
+                    let (lock, _) = IndexLock::left(&own, &request).unwrap().unwrap();
+                    let copy = std::fs::read(landing.work(BEFORE)).unwrap();
+                    lock.begin_files(&hash_reader(&*copy).unwrap().0).unwrap();
+                },
+                &mut || landing.write_files(&index).unwrap(),
+                &mut || std::fs::remove_file(root.join("folder/file")).unwrap(),
+                &mut || write(&root.join("folder/file"), "orig"),
+                &mut || {
+                    let copy = std::fs::read(landing.work(BEFORE)).unwrap();
+                    let sha256 = hash_reader(&*copy).unwrap().0;
+                    landing.take_back(&changes, &sha256).unwrap();
+                },
+                &mut || {
+                    let (lock, _) = IndexLock::left(&own, &request).unwrap().unwrap();
+                    lock.files_agree().unwrap();
+                },
+                &mut || std::fs::remove_dir_all(landing.work(OLD)).unwrap(),
+            ];
+            for run in steps.into_iter().take(step + 1) {
+                run();
+            }
+            landing.settle().unwrap();
+            assert_eq!(held(), before, "{step}");
+            for name in [INDEX_LOCK, WORK] {
+                assert!(!own.join(name).exists(), "{step}: {name}");
+            }
         }
     }
 }

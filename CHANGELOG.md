@@ -5,9 +5,11 @@
 - `worktree serve` takes the order `land`: it makes one commit with the files and the parent of a `join` and the
   title and the body the order names, and moves the base branch to it, from that parent alone. Where the primary
   checkout has the branch checked out its files and its index move with it. A change of somebody or a file in the
-  way, a lock, an operation in progress or a branch that stands elsewhere refuses the order, and then neither the
-  branch nor a file has changed. The same order goes on after a kill and ends with the same commit. Off by
-  default: the new setting `land = true` allows it, and a settings file without it stays valid.
+  way, a lock, an operation in progress or a branch that stands
+  elsewhere refuses the order, and then neither the branch nor a file has changed, also when an earlier try was
+  killed. The service locks the index only when nothing refuses the order. The same order goes on after a kill and
+  ends with the same commit. Off by default: the new setting `land = true` allows it for every program that holds
+  the certificate of the service, and a settings file without it stays valid.
 - `landed` in a `look` of `worktree serve` names the commit with which the base branch holds the change of a `join`,
   whoever moved the branch: the one a `land` made, or the join's own. A `land` of a `join` that is there already
   answers `landed` with that commit and moves nothing.
@@ -17,8 +19,8 @@
 - `show` of `worktree serve` has a second form: with `from` and `files` it writes up to 32 whole files into one, as
   they are at the commit a `make`, a `keep` or a `join` left. It follows no link, runs no filter and saves nothing.
   The new setting `files_bytes` bounds that file, 400000 where it is left out.
-- A finished tree no longer counts against the setting `trees` of `worktree serve`. It stays on the disk until
-  `worktree gc` removes it, and the service bounds neither the number nor the size of finished trees.
+- A finished tree no longer counts against the setting `trees` of `worktree serve`. Finished trees stay on the disk
+  until the operator removes them with `worktree gc`.
 - The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, shows files
   of a commit, says `landed` in a `look` at a tree and at a `join`, and takes longer lines. `orders/1` stays as it
   was, and both are served. The registry gets the table `typed_landings_1` at the next start of the service; its
