@@ -1072,3 +1072,134 @@ pub(crate) fn still_writing() {
     drop(lock);
     lands(&world, &mut caller, "t");
 }
+
+/// Bring the commit of the join `id` to the base branch as a person does.
+fn brought(world: &World, caller: &mut Caller, id: &str) -> String {
+    let commit = field(&caller.answer(&look(id)), "commit");
+    git(
+        &world.repository,
+        &["merge", "--quiet", "--ff-only", &commit],
+    );
+    assert_eq!(tip(world), commit);
+    commit
+}
+
+/// A join has landed when the branch holds its change, whoever brought it there.
+pub(crate) fn by_somebody() {
+    let world = world();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let base = world.commit.clone();
+    change(&world, &mut caller, "t");
+    let has_landed = |caller: &mut Caller, id: &str| {
+        let first = caller.answer(&look(id));
+        assert_eq!(field(&first, "landed"), "", "{first}");
+        let seen = caller.answer(&two(&look(id)));
+        let landed = field(&seen, "landed");
+        let without = seen.replace(&format!(r#","landed":"{landed}""#), "");
+        assert_eq!(without, two(&first));
+        landed
+    };
+    for id in ["t", "t-join", "t-keep"] {
+        assert_eq!(has_landed(&mut caller, id), "", "{id}");
+    }
+
+    let one = brought(&world, &mut caller, "t-join");
+    assert_eq!(has_landed(&mut caller, "t-join"), one);
+    let later = advance(&world, "of-main", "of main\n");
+    for id in ["t", "t-join"] {
+        assert_eq!(has_landed(&mut caller, id), one, "{id}");
+    }
+    assert_eq!(has_landed(&mut caller, "t-keep"), "");
+
+    // The order has nothing to bring, so nothing stands in its way.
+    write(&world.repository.join("source"), "of somebody\n");
+    std::fs::write(index_lock(&world), "").unwrap();
+    let before = picture(&world);
+    let answer = caller.answer(&land_of("t"));
+    assert_eq!(answer, landed("land", "t", &base, &one));
+    assert_eq!(caller.answer(&land_of("t")), answer);
+    let seen = caller.answer(&two(&look("t-land")));
+    assert_eq!(seen, landed("look", "t", &base, &one));
+    assert_eq!(picture(&world), before);
+    assert_eq!(tip(&world), later);
+    assert_eq!(commits_of(&world, "t"), 0, "no commit is made");
+    std::fs::remove_file(index_lock(&world)).unwrap();
+
+    // A branch that went back holds it no more. The first answer stays, and a new order brings it.
+    git(&world.repository, &["reset", "--quiet", "--hard", &base]);
+    for id in ["t", "t-join"] {
+        assert_eq!(has_landed(&mut caller, id), "", "{id}");
+    }
+    assert_eq!(caller.answer(&land_of("t")), answer);
+    assert_eq!(tip(&world), base);
+    let again = caller.answer(&land("again", "t-join", TITLE, None));
+    let new = tip(&world);
+    let expected = landed("land", "t", &base, &new).replace("t-land", "again");
+    assert_eq!(again, expected);
+    assert_ne!(new, one);
+    for id in ["t", "t-join"] {
+        assert_eq!(has_landed(&mut caller, id), new, "{id}");
+    }
+
+    // Of a tree it is the last join that landed.
+    write(&world.tree("t").join("third"), "third\n");
+    assert_eq!(caller.state(&keep("t-keep-2", "t")), "kept");
+    assert_eq!(caller.state(&join("t-join-2", "t")), "joined");
+    assert_eq!(has_landed(&mut caller, "t"), new);
+    assert_eq!(has_landed(&mut caller, "t-join-2"), "");
+    let second = brought(&world, &mut caller, "t-join-2");
+    for (id, landed) in [("t", &second), ("t-join-2", &second), ("t-join", &new)] {
+        assert_eq!(&has_landed(&mut caller, id), landed, "{id}");
+    }
+    drop(caller);
+    drop(service);
+
+    // Somebody brings it while a killed landing is open.
+    let world = self::world();
+    change(&world, &mut world.call(&world.serve()), "t");
+    let before = files(&world);
+    killed(&world, "dies:update-ref", "t");
+    assert_ne!(files(&world), before);
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let one = field(&caller.answer(&look("t-join")), "commit");
+    git(
+        &world.repository,
+        &["update-ref", "refs/heads/main", &one, &world.commit],
+    );
+    settled(&mut caller, "t");
+    let answer = caller.answer(&land_of("t"));
+    assert_eq!(answer, landed("land", "t", &world.commit, &one));
+    assert_eq!(tip(&world), one);
+    assert_eq!(files(&world), before, "as if the order had not begun");
+    assert_nothing_beside_the_index(&world);
+}
+
+pub(crate) fn by_somebody_kills() {
+    let world = world();
+    kill_at_every_call(
+        &world,
+        "held",
+        |id| {
+            let service = world.serve();
+            let mut caller = world.call(&service);
+            joined(&world, &mut caller, id, &[("source", id)], &[]);
+            brought(&world, &mut caller, &format!("{id}-join"));
+        },
+        land_of,
+        |id, caller| {
+            let before = picture(&world);
+            settled(caller, id);
+            let join = caller.answer(&look(&format!("{id}-join")));
+            let (base, commit) = (field(&join, "base"), field(&join, "commit"));
+            let expected = landed("land", id, &base, &commit);
+            assert_eq!(caller.answer(&land_of(id)), expected);
+            assert_eq!(caller.answer(&land_of(id)), expected);
+            assert_eq!(tip(&world), commit);
+            assert_eq!(picture(&world), before);
+            assert_eq!(commits_of(&world, id), 0);
+            assert_nothing_beside_the_index(&world);
+        },
+    );
+}

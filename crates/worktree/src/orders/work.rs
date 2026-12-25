@@ -514,8 +514,12 @@ where
         }
     }
 
-    /// What became of a `keep` or a `join`.
-    pub(super) fn look_at_step(&self, mut step: StepRecord) -> Result<OrderAnswer, Stop> {
+    /// What became of a `keep` or a `join`, and whether that has `landed` when it is asked for.
+    pub(super) fn look_at_step(
+        &self,
+        mut step: StepRecord,
+        landed: bool,
+    ) -> Result<OrderAnswer, Stop> {
         let running = !step.ended && self.is_running(&step.id);
         if !running && !step.ended {
             // It may have come further between the two.
@@ -533,7 +537,11 @@ where
             StepKind::Keep => answer,
             StepKind::Join => {
                 let tip = self.base_tip()?;
-                let landed = self.landed(&step.id, Some(&tip))?;
+                let landed = if landed {
+                    self.landed(&step.id, Some(&tip))?
+                } else {
+                    None
+                };
                 answer.with_tip(tip).with_landed(landed)
             }
         })

@@ -211,8 +211,14 @@ pub struct OrderMessageVersion {
 pub enum Order {
     /// Make a tree.
     Make(MakeOrder),
-    /// Say what became of the id.
-    Look(OrderName),
+    /// Say what became of an id.
+    Look {
+        /// The id.
+        id: OrderName,
+        /// Whether the answer says what has landed. The first version has no word for it, so Git is
+        /// not asked then.
+        landed: bool,
+    },
     /// Finish the tree of the id.
     Finish(OrderName),
     /// Make a commit of what changed in a tree.
@@ -391,7 +397,10 @@ impl OrderMessage {
                     Order::Join(order)
                 })
             }
-            (OrderKind::Look, None, None, None, None) => Ok(Order::Look(id)),
+            (OrderKind::Look, None, None, None, None) => Ok(Order::Look {
+                id,
+                landed: version == Some(OrderVersion::Two),
+            }),
             (OrderKind::Finish, None, None, None, None) => Ok(Order::Finish(id)),
             (OrderKind::Show, None, None, None, None) => Ok(Order::Show(id)),
             _ => refuse(OrderRefusal::OrderNotReadable),

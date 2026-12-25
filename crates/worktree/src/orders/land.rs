@@ -251,7 +251,7 @@ where
         tip: Option<&CommitId>,
     ) -> Result<Option<CommitId>, Stop> {
         let registry = &self.manager.registry;
-        let commits = registry.landed_commits(of).map_err(Stop::failed)?;
+        let commits = registry.landing_commits(of).map_err(Stop::failed)?;
         if commits.is_empty() {
             return Ok(None);
         }

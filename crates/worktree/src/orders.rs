@@ -64,9 +64,10 @@ pub trait OrderPort: Send + Sync {
     fn save_landing(&self, landing: &LandRecord) -> Result<Option<LandRecord>, Refusal>;
     /// The `land` saved under `id`.
     fn find_landing(&self, id: &OrderName) -> Result<Option<LandRecord>, Refusal>;
-    /// The commits every `land` of the join or of the tree `of` made or ended with, whether or not a
-    /// branch holds them: that of the last one saved first.
-    fn landed_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal>;
+    /// The commits with which a branch can hold the change of the join or of the tree `of`, whether or
+    /// not one does. The join that ended last comes first, and of each join what a `land` made or ended
+    /// with, the last one saved first, and then its own commit.
+    fn landing_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal>;
     /// Record the commit of a `land` that has not ended.
     fn record_land_commit(&self, id: &OrderName, commit: &CommitId) -> Result<(), Refusal>;
     /// Record that the base branch holds the change of a `land` with `commit`, which ends it.
@@ -240,7 +241,7 @@ where
     pub fn answer(&self, order: Order) -> OrderAnswer {
         let (kind, id) = match &order {
             Order::Make(make) => (OrderKind::Make, make.id.clone()),
-            Order::Look(id) => (OrderKind::Look, id.clone()),
+            Order::Look { id, .. } => (OrderKind::Look, id.clone()),
             Order::Finish(id) => (OrderKind::Finish, id.clone()),
             Order::Keep(step) => (OrderKind::Keep, step.id.clone()),
             Order::Join(step) => (OrderKind::Join, step.id.clone()),
@@ -249,7 +250,7 @@ where
         };
         let answered = match order {
             Order::Make(make) => self.make(&make),
-            Order::Look(id) => self.look(&id),
+            Order::Look { id, landed } => self.look(&id, landed),
             Order::Finish(id) => self.finish(&id),
             Order::Keep(step) => self.keep(&step),
             Order::Join(step) => self.join(&step),
@@ -505,12 +506,12 @@ where
         }
     }
 
-    fn look(&self, id: &OrderName) -> Result<OrderAnswer, Stop> {
+    fn look(&self, id: &OrderName, landed: bool) -> Result<OrderAnswer, Stop> {
         if let Some(landing) = self.saved_landing(id)? {
             return self.look_at_landing(landing);
         }
         if let Some(step) = self.saved_step(id)? {
-            return self.look_at_step(step);
+            return self.look_at_step(step, landed);
         }
         let saved = self.saved(id)?;
         let state = self.state(&saved)?;
@@ -518,7 +519,8 @@ where
         if state == OrderState::Finished && shown.head.is_none() {
             shown.head = self.own_record(&shown)?.and_then(|record| record.head);
         }
-        Ok(OrderAnswer::of(OrderKind::Look, &shown, state).with_landed(self.landed(id, None)?))
+        let landed = if landed { self.landed(id, None)? } else { None };
+        Ok(OrderAnswer::of(OrderKind::Look, &shown, state).with_landed(landed))
     }
 
     fn state(&self, saved: &OrderRecord) -> Result<OrderState, Stop> {

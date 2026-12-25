@@ -184,13 +184,17 @@ A string escapes only what JSON demands.
 | `commit` | The kept commit. | The result; absent with `conflict`. | With `landed`: the commit with which the base branch holds the change. |
 | `branch` | | | With `landed`: the full name of the base branch. |
 | `tip` | | With `look`: the commit the base branch is at now. The result still fits when it equals `base`. | |
-| `landed` | | With `look`: the commit with which the base branch holds its change now, brought there by a `land`. Absent when it holds none. | |
+| `landed` | | With `look`: the commit with which the base branch holds its change now: one a `land` made, or the `commit` of the `join`. Absent when it holds neither. | |
 | `ignored` | How many ignored files stayed out of the commit. | | |
 | `path`, `length`, `sha256` | | With `show`: the file, its length in octets and its SHA-256. | |
 
-A `look` at a tree has `landed` too: the same of a `join` of this tree, and of several the one whose `land` was
-saved last. The branch holds a commit when it is there or went on after it. One that went back holds it no more, and
-`look` has no `landed` then. The answer to the `land` itself stays its first one.
+`landed` says what the branch holds, whoever brought it there: a `land`, or a person who moved the branch to the
+commit of the `join`. The branch holds a commit when it is there or went on after it. One that went back holds it no
+more, and `look` has no `landed` then. The answer to the `land` itself stays its first one. A change that came to the
+branch in any other commit, for example squashed or rebased, is not seen.
+
+A `look` at a tree has `landed` too: the same of a `join` of this tree, and of several that landed the one that ended
+last.
 
 | `state` | Answers | Meaning |
 | --- | --- | --- |
@@ -510,8 +514,9 @@ knows before the `join` has ended.
 - The branch moves from the join's `base` to the commit and from nowhere else, compared at the moment of the
   move. Where it stands elsewhere the order is `base-moved` and changes nothing. No other branch moves, nothing
   is forced, and no remote is asked or gets anything.
-- Where the branch holds the change already, by another `land` of the same `join`, the order is `landed` with that
-  commit and moves nothing.
+- Where the branch holds the change already, by another `land` of the same `join` or because somebody moved it to
+  the commit of the `join`, the order is `landed` with that commit, as `look` names it. It makes no commit, moves
+  nothing and looks at no file. The branch can have gone on since.
 - The branch is `base` of the settings as it was when the order was saved. With another one in the settings by
   now the order is `base-moved`, and what a kill left of it stays until the settings name that branch again.
 - `land` looks at no tree. It works as well when the tree of the `join` is finished, gone or on lease.
@@ -735,7 +740,8 @@ as it was, octet for octet:
 - Its lines and answers have `"version":1`, and a line has at most 4096 octets.
 - A `make` starts from a `keep` or from a `join` in conflict. The id of a `joined` one is `start-unknown`.
 - It has no `land`: that is `order-unknown`, and a line with `join`, `title` or `body` is `order-not-readable`.
-- An answer has no `landed`, `join` or `branch`. A `look` at the id of a `land` is `id-unknown`.
+- An answer has no `landed`, `join` or `branch`, and no `look` asks Git what has landed. A `look` at the id of a
+  `land` is `id-unknown`.
 
 Everything else on this page holds for both, and both work on the same orders: a tree made in one version is finished
 in the other. An id that a `land` has is `id-has-other-content` for an order of the first version too.

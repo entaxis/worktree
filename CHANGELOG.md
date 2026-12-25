@@ -8,8 +8,12 @@
   way, a lock, an operation in progress or a branch that stands elsewhere refuses the order, and then neither the
   branch nor a file has changed. The same order goes on after a kill and ends with the same commit. Off by
   default: the new setting `land = true` allows it, and a settings file without it stays valid.
+- `landed` in a `look` of `worktree serve` names the commit with which the base branch holds the change of a `join`,
+  whoever moved the branch: the one a `land` made, or the join's own. A `land` of a `join` that is there already
+  answers `landed` with that commit and moves nothing.
 - A `make` of `worktree serve` takes the id of a `join` that ended as `joined` in `from`, so a program can check
-  the joined commit in a tree before it lands. `OrderStart::From` in `b10x-worktree-domain` says whether it may.
+  the joined commit in a tree before it lands. `OrderStart::From` in `b10x-worktree-domain` says whether it may,
+  and `Order::Look` whether the answer says what has landed.
 - The order protocol has a second version, `orders/2`. It has `land`, starts a tree from a `joined` one, says
   `landed` in a `look` at a tree and at a `join`, and takes longer lines. `orders/1` stays as it was, and both
   are served. The registry gets the table `typed_landings_1` at the next start of the service; its version does not

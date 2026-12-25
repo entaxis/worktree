@@ -181,6 +181,11 @@ const CASES: &[(&str, fn())] = &[
     ("a_landing_starts_only_a_listed_filter", land::programs),
     ("land_goes_on_after_a_kill_at_every_git_call", land::kills),
     ("a_half_written_landing_goes_on", land::half_written),
+    ("a_join_somebody_brought_has_landed", land::by_somebody),
+    (
+        "a_landing_of_what_landed_goes_on_after_a_kill",
+        land::by_somebody_kills,
+    ),
     (
         "a_change_after_a_killed_landing_stays",
         land::changed_after_a_kill,
@@ -1431,7 +1436,7 @@ fn kill_at_every_call(
             let service = world.serve();
             again(&id, &mut world.call(&service));
         }
-        assert!(kills > 3, "{kills} kills {when} a call reached the order");
+        assert!(kills > 2, "{kills} kills {when} a call reached the order");
     }
 }
 

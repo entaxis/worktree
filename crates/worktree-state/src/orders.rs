@@ -244,13 +244,19 @@ impl OrderPort for SqliteRegistry {
         find_landing(&*self.connection()?, id)
     }
 
-    fn landed_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal> {
+    fn landing_commits(&self, of: &OrderName) -> Result<Vec<CommitId>, Refusal> {
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT commit_id FROM typed_landings_1
-                 WHERE (join_id=?1 OR tree=?1) AND commit_id IS NOT NULL
-                 ORDER BY rowid DESC",
+                "SELECT commit_id FROM (
+                   SELECT s.ended AS step,l.rowid AS landing,l.commit_id
+                   FROM typed_landings_1 l JOIN typed_steps_1 s ON s.id=l.join_id
+                   WHERE l.join_id=?1 OR l.tree=?1
+                   UNION ALL
+                   SELECT ended,0,commit_id FROM typed_steps_1
+                   WHERE (id=?1 OR tree=?1) AND kind='join' AND conflict=0 AND ended IS NOT NULL)
+                 WHERE commit_id IS NOT NULL
+                 ORDER BY step DESC,landing DESC",
             )
             .map_err(database_error)?;
         let commits = statement
@@ -261,7 +267,7 @@ impl OrderPort for SqliteRegistry {
                 CommitId::new(commit.map_err(database_error)?).ok_or_else(|| {
                     Refusal::new(
                         "registry-order-invalid",
-                        format!("a commit that landed for {of} is not of its form"),
+                        format!("a commit to land of {of} is not of its form"),
                     )
                 })
             })
@@ -533,14 +539,30 @@ mod tests {
         let registry = SqliteRegistry::open(&path).unwrap();
         registry.prepare_orders().unwrap();
         registry.save_landing(&landing("land-2", "join-2")).unwrap();
-        let commits = |of: &str| registry.landed_commits(&name(of)).unwrap();
-        assert_eq!(commits("change-17"), []);
+        let commits = |of: &str| registry.landing_commits(&name(of)).unwrap();
+        for (id, digit) in [("join-1", "1"), ("join-2", "2"), ("join-3", "3")] {
+            let join = step(id, StepKind::Join);
+            registry.save_step(&join).unwrap().unwrap();
+            let result = StepResult {
+                commit: commit(digit),
+                conflict: id == "join-3",
+                ignored: None,
+            };
+            registry.record_result(&join.id, &result).unwrap();
+            assert_eq!(commits(id), [], "it has not ended");
+            registry.record_ended(&join.id).unwrap();
+        }
+        assert_eq!(commits("change-17"), [commit("2"), commit("1")]);
+        assert_eq!(commits("join-3"), [], "a conflict");
         for (id, digit) in [("land-2", "c"), ("land-1", "d")] {
             let id = name(id);
             registry.record_land_commit(&id, &commit(digit)).unwrap();
         }
-        assert_eq!(commits("change-17"), [commit("c"), commit("d")]);
-        assert_eq!(commits("join-2"), [commit("c")]);
+        // The last join comes first, and of one join what was made for a landing.
+        let all = [commit("c"), commit("2"), commit("d"), commit("1")];
+        assert_eq!(commits("change-17"), all);
+        assert_eq!(commits("join-2"), all[..2]);
+        assert_eq!(commits("join-1"), all[2..]);
         assert_eq!(commits("land-1"), []);
         // The branch can hold the change by another commit than the one that was made for it.
         registry.record_landed(&first.id, &commit("e")).unwrap();
