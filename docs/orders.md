@@ -143,7 +143,7 @@ unfinished last line is no order.
 | `id` | all | 1 to 64 of `a`-`z`, `0`-`9` and `-`, the first one no `-`. It is the id of a `make`, a `keep`, a `join` or a `land`: the one the order is saved under, or for `look`, `finish` and `show` the one it asks about. The id of a `make` becomes the id of the tree. |
 | `purpose` | `make` | The same form as `id`. |
 | `commit` | `make` | The commit of the base branch the tree starts at, by its full id: 40 or 64 of `0`-`9` and `a`-`f`. |
-| `from` | `make` | The id of the `keep` or of the `join` in conflict the tree starts from, in place of `commit`. A `make` has one of the two; with both or with none it is `order-not-readable`. |
+| `from` | `make` | The id of the `keep` or of the `join` the tree starts from, in place of `commit`. See [What a tree starts from](#what-a-tree-starts-from). A `make` has one of the two; with both or with none it is `order-not-readable`. |
 | `tree` | `keep`, `join` | The id of the tree, which is that of its `make`. |
 | `join` | `land` | The id of the `join`. |
 | `title` | `land` | The first line of the commit's message: 1 to 200 octets, something else than white space among them, no control character and neither U+2028 nor U+2029. |
@@ -214,7 +214,7 @@ saved last. The branch holds a commit when it is there or went on after it. One 
 | `title-not-allowed`, `body-not-allowed` | `land` | The field is not of its form. |
 | `id-has-other-content` | `make`, `keep`, `join`, `land` | The id was used for another order, or for the same one with another purpose, start, tree, `join` or text. |
 | `id-taken` | `make`, `keep`, `join`, `land` | The id belongs to a tree of somebody else, or to an order for another repository. |
-| `start-unknown` | `make` | `from` is the id of no ended `keep` and of no `join` in conflict. |
+| `start-unknown` | `make` | `from` is the id of no ended `keep` and of no ended `join`. |
 | `commit-unknown` | `make` | The repository holds no commit of exactly this id. |
 | `commit-not-on-base` | `make` | The commit is not on the base branch. |
 | `too-many-trees` | `make` | As many trees stand as `trees` allows. The same order tries again. |
@@ -262,6 +262,25 @@ saved last. The branch holds a commit when it is there or went on after it. One 
 | `service-failed` | all | The service could not read or write its state, Git ended without an answer, or Git could not read the repository when it looked for a commit. The same order goes on. |
 
 Both lists are closed. A refusal carries no text besides its name.
+
+## What a tree starts from
+
+With `commit` a tree starts at a commit of the base branch. With `from` it starts at what an ended order left, on
+the base branch or not:
+
+| `from` is the id of | The tree starts at | The parent of what is kept from it |
+| --- | --- | --- |
+| a `keep` | the kept commit | the kept commit |
+| a `join` that ended as `joined` | the commit of the `join` | the commit of the `join` |
+| a `join` that ended in a `conflict` | the files with the marks | the `base` of the `join` |
+
+- A tree that starts from a `joined` one holds exactly what a `land` of that `join` would bring to the base
+  branch, so a program can check it there first. `look`, `finish` and `keep` work in it as in any other. A `join` of
+  what was kept from it has the change of both.
+- The tree keeps its start when the base branch moves, and when the `join` lands.
+- The ref of the order in `from` holds the commit, and the service deletes no such ref. See [Kept
+  commits](#kept-commits).
+- An order that has not ended, and the id of a `make` or a `land`, is `start-unknown`.
 
 ## What a repeated order does
 
@@ -714,6 +733,7 @@ The service answers a line in the version the line names. `orders/1` is what ver
 as it was, octet for octet:
 
 - Its lines and answers have `"version":1`, and a line has at most 4096 octets.
+- A `make` starts from a `keep` or from a `join` in conflict. The id of a `joined` one is `start-unknown`.
 - It has no `land`: that is `order-unknown`, and a line with `join`, `title` or `body` is `order-not-readable`.
 - An answer has no `landed`, `join` or `branch`. A `look` at the id of a `land` is `id-unknown`.
 

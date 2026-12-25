@@ -125,6 +125,11 @@ const CASES: &[(&str, fn())] = &[
         "a_tree_goes_on_from_a_kept_commit",
         work::from_a_kept_commit,
     ),
+    ("a_tree_starts_from_a_join", work::from_a_join),
+    (
+        "a_tree_from_a_join_goes_on_after_a_kill_at_every_git_call",
+        work::from_a_join_kills,
+    ),
     ("a_join_is_shown_as_one_file", work::shown),
     (
         "keep_goes_on_after_a_kill_at_every_git_call",

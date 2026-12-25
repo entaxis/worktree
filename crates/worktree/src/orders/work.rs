@@ -197,9 +197,9 @@ where
 {
     /// The commit a tree starts at, and the parent of what is kept from it.
     pub(super) fn start(&self, start: &OrderStart) -> Result<(CommitId, CommitId), Stop> {
-        let from = match start {
+        let (from, joined) = match start {
             OrderStart::Commit(commit) => return Ok((commit.clone(), commit.clone())),
-            OrderStart::From(from) => from,
+            OrderStart::From { id, joined } => (id, *joined),
         };
         let step = self
             .manager
@@ -210,17 +210,17 @@ where
         if let Some(step) = step
             && let Some(result) = step.result
         {
-            if step.kind == StepKind::Keep {
-                return Ok((result.commit.clone(), result.commit));
-            }
             if result.conflict {
                 return Ok((result.commit, step.base));
+            }
+            if step.kind == StepKind::Keep || joined {
+                return Ok((result.commit.clone(), result.commit));
             }
         }
         Err(Stop::because(
             OrderRefusal::StartUnknown,
             "start-not-kept",
-            "no kept commit and no conflict is known under the id in `from`",
+            "nothing a tree of this version can start from is known under the id in `from`",
         ))
     }
 

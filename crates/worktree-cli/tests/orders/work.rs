@@ -1,5 +1,6 @@
 //! A program keeps what changed in a tree, joins it with the base branch and has it shown.
 
+use super::land::two;
 use super::{
     Caller, World, at_the_gate, finish, git, kill_at_every_call, look, make, refusal,
     refused_start, set_mode,
@@ -1128,4 +1129,94 @@ pub(crate) fn settings() {
     }
     let (code, _) = start_with(&whole.replace("'Order Service'", "'Order <Service>'"));
     assert_eq!(code, "author-not-allowed");
+}
+
+/// A program checks what a join made, and goes on from it, in a tree of its own.
+pub(crate) fn from_a_join() {
+    let world = World::new();
+    let service = world.serve();
+    let mut caller = world.call(&service);
+    let repository = &world.repository;
+    let base = advance(&world, "of-main", "of main\n");
+    let one = joined(&world, &mut caller, "t", &[("source", "changed\n")]);
+    assert_eq!(field(&one, "base"), base);
+    let one = field(&one, "commit");
+
+    // The first version starts no tree there, and leaves the id free.
+    let first = make_from("check", "t-join");
+    assert_eq!(caller.state(&first), "start-unknown");
+    assert_eq!(caller.state(&look("check")), "id-unknown");
+    let made = caller.answer(&two(&first));
+    let tree = world.tree("check");
+    let start = r#"{"version":2,"service":"worktree","ok":true,"order":"make","id":"check""#;
+    let path = tree.display();
+    let expected = format!(r#"{start},"state":"made","commit":"{one}","path":"{path}"}}"#);
+    assert_eq!(made, expected);
+    assert_eq!(caller.answer(&two(&first)), made);
+    assert_eq!(two(&caller.answer(&first)), made, "it is the same order");
+    let seen = made.replace(r#""make""#, r#""look""#);
+    assert_eq!(caller.answer(&two(&look("check"))), seen);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), one);
+    assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+    for (path, held) in [("source", "changed\n"), ("of-main", "of main\n")] {
+        assert_eq!(std::fs::read_to_string(tree.join(path)).unwrap(), held);
+    }
+
+    // What is kept from it stands on the commit of the join, as on a kept one, and the next join
+    // has the change of both.
+    write(&tree.join("second"), "checked\n");
+    let kept = caller.answer(&keep("check-keep", "check"));
+    assert_eq!(field(&kept, "base"), one, "{kept}");
+    assert_eq!(parents(&world, &field(&kept, "commit")), one);
+    let later = advance(&world, "of-main", "later\n");
+    let both = caller.answer(&join("check-join", "check"));
+    assert_eq!(field(&both, "state"), "joined", "{both}");
+    let both = field(&both, "commit");
+    assert_eq!(parents(&world, &both), later);
+    for (path, held) in [
+        ("source", "changed"),
+        ("second", "checked"),
+        ("of-main", "later"),
+    ] {
+        assert_eq!(content(&world, &both, path), held);
+    }
+    assert_eq!(caller.state(&finish("check")), "finished");
+    let held = git(repository, &["rev-parse", "refs/worktree-orders/t-join"]);
+    assert_eq!(held, one, "the commit stays held");
+
+    // A tree starts from a join that ended, and from nothing else of an id.
+    let open = "UPDATE typed_steps_1 SET ended=NULL WHERE id='check-join'";
+    assert_eq!(world.registry().execute(open, []).unwrap(), 1);
+    for from in ["check-join", "check", "nobody"] {
+        let refused = caller.state(&two(&make_from("x", from)));
+        assert_eq!(refused, "start-unknown", "{from}");
+        assert_eq!(caller.state(&look("x")), "id-unknown", "{from}");
+    }
+}
+
+pub(crate) fn from_a_join_kills() {
+    let world = World::new();
+    let files = [("source", "changed\n")];
+    let one = joined(&world, &mut world.call(&world.serve()), "t", &files);
+    let one = field(&one, "commit");
+    let order = |id: &str| two(&make_from(id, "t-join"));
+    kill_at_every_call(
+        &world,
+        "of-join",
+        |_| {},
+        order,
+        |id, caller| {
+            let seen = caller.settled(id);
+            assert!(["id-unknown", "interrupted"].contains(&seen.as_str()));
+            let made = caller.answer(&order(id));
+            assert_eq!(field(&made, "state"), "made", "{made}");
+            assert_eq!(field(&made, "commit"), one);
+            let tree = world.tree(id);
+            assert_eq!(git(&tree, &["rev-parse", "HEAD"]), one);
+            assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+            let source = std::fs::read_to_string(tree.join("source")).unwrap();
+            assert_eq!(source, "changed\n");
+            assert_eq!(caller.answer(&order(id)), made);
+        },
+    );
 }

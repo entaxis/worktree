@@ -464,7 +464,10 @@ mod tests {
             MakeOrder {
                 id: name("change-17"),
                 purpose: name(purpose),
-                start: OrderStart::From(name("earlier")),
+                start: OrderStart::From {
+                    id: name("earlier"),
+                    joined: false,
+                },
             },
             commit("a"),
             commit("d"),

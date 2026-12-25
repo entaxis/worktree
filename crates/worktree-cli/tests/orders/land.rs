@@ -14,7 +14,7 @@ use std::time::Instant;
 const TITLE: &str = "feat: the change of a program";
 
 /// `line` in the version of the protocol that has `land`.
-fn two(line: &str) -> String {
+pub(crate) fn two(line: &str) -> String {
     line.replacen(r#""version":1"#, r#""version":2"#, 1)
 }
 

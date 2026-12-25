@@ -230,8 +230,14 @@ pub enum Order {
 pub enum OrderStart {
     /// At a commit of the base branch.
     Commit(CommitId),
-    /// At what the `keep` or the `join` of this id left.
-    From(OrderName),
+    /// At what an order left.
+    From {
+        /// The id of the `keep` or of the `join`.
+        id: OrderName,
+        /// Whether a `join` that made the one commit is a start too, and not only one in conflict.
+        /// The first version has no such start.
+        joined: bool,
+    },
 }
 
 /// What a tree is to be made from.
@@ -364,7 +370,10 @@ impl OrderMessage {
                         .ok_or(OrderRefusal::CommitNotAllowed),
                     (None, from) => from
                         .and_then(OrderName::new)
-                        .map(OrderStart::From)
+                        .map(|id| OrderStart::From {
+                            id,
+                            joined: version == Some(OrderVersion::Two),
+                        })
                         .ok_or(OrderRefusal::IdNotAllowed),
                 };
                 start.map_or_else(refuse, |start| {
@@ -761,7 +770,7 @@ impl OrderRecord {
             purpose: order.purpose,
             from: match order.start {
                 OrderStart::Commit(_) => None,
-                OrderStart::From(from) => Some(from),
+                OrderStart::From { id, .. } => Some(id),
             },
             commit,
             parent,
@@ -777,7 +786,7 @@ impl OrderRecord {
         self.purpose == order.purpose
             && match &order.start {
                 OrderStart::Commit(commit) => self.from.is_none() && self.commit == *commit,
-                OrderStart::From(from) => self.from.as_ref() == Some(from),
+                OrderStart::From { id, .. } => self.from.as_ref() == Some(id),
             }
     }
 
