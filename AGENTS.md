@@ -11,12 +11,7 @@ One safe lifecycle for Git worktrees: placement, leases, recovery proof and clea
 | Path | What |
 |---|---|
 | `crates/` | `b10x-worktree` library and `worktree` CLI binary (`worktree-cli`) |
-| `docs/` | Design, operation documents and `docs/agent-reference.md` |
 | `changes/` | Release change entries |
-
-## Docs
-
-- `docs/agent-reference.md` — full boundary, invariants, gate, forge and release completion reference.
 
 ## Commands
 
