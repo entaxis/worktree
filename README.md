@@ -19,7 +19,7 @@ Prebuilt, from the [latest release](https://github.com/entaxis/worktree/releases
 `SHA256SUMS`. Or build it:
 
 ```bash
-cargo install --git https://github.com/entaxis/worktree --tag 0.22.0 b10x-worktree-cli
+cargo install --git https://github.com/entaxis/worktree --tag 0.25.0 b10x-worktree-cli
 ```
 
 It needs Git 2.31 or later on `PATH`: the oldest that has `rev-parse --path-format=absolute`,
